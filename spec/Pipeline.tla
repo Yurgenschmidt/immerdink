@@ -54,6 +54,11 @@
 (*                    (role A) or ρ < n̂ (role B: rows r..n̂−1 are the next  *)
 (*                    block's first rows or the zeroed tail); K5 reads σ   *)
 (*                    and the flags there                                  *)
+(*        NoData (§6b.12, ⊆ Packed): the packed operand's FP64 pointer is  *)
+(*                    NULL. K5 reads no FP64 operand at all: a flagged     *)
+(*                    output (either side's flag) is written as NaN, all   *)
+(*                    others as before. C may then lie on the memory of    *)
+(*                    the missing tile ("aliasCA" / "aliasCB" harmless)    *)
 (*        launch limits (gridDim.z and gridDim.y splits), C must not alias *)
 (*        A or B, two                                                      *)
 (*        streams without events are a hazard                              *)
@@ -168,6 +173,7 @@ CONSTANTS
     FusedLarge,          \* v1.6: operands ⊆ {"A", "B"} scaled + packed by KL
     Packed,              \* D1: post-swap roles ⊆ {"A", "B"} read from a packed
                          \* operand (DESIGN §6b)
+    NoData,              \* §6b.12: packed roles whose FP64 pointer is NULL
     TwoStreams,          \* packs on a second stream (NOT v1; future option)
     UseEvents,           \* cross-stream event edges (only with TwoStreams)
     Bug,                 \* "none", one injected design-rule violation, or a
@@ -242,6 +248,9 @@ Bugs == {"none",
          "packedBStrideNh",\* D1: role B reads the pack with v1's RB block
                           \* stride n̂·k̂ (not r·k̂)
          "packedNoTail",  \* D1: the packed buffer has no zeroed tail
+         "noDataReads",   \* §6b.12: K5's native path ignores NoData
+         "noDataCrt",     \* §6b.12: a flagged output takes the CRT path when
+                          \* the data is missing
          "packInFlight",  \* D1: the pack is still being written when the
                           \* call starts (the caller's RAW edge missing)
          \* v1.13 §4b stage 2 (k̂ = ⌈k⌉_A with A = AlignK > AlignN: padding
@@ -703,6 +712,10 @@ WellFormed ==
     /\ Packed \subseteq {"A", "B"}
     /\ Packed # {} => ~K1Split /\ ~TwoStreams /\ ~KEmpty
     /\ FusedLarge \cap Packed = {}
+    \* §6b.12: only a packed operand, and never in mode DIRECT (the call is
+    \* rejected: IndexMap NoNullDeref).
+    /\ NoData \subseteq Packed /\ (NoData # {} => ~Direct)
+    /\ Bug \in {"noDataReads", "noDataCrt"} => NoData # {}
     /\ Bug \in {"packedWsFull", "packedK1", "packedPack", "packedReadsWs", "packedSigmaWs",
                 "packedBStrideNh", "packedNoTail", "packInFlight"} => Packed # {}
     /\ Bug \in {"packedBStrideNh", "packedNoTail"} => "B" \in Packed
@@ -726,7 +739,9 @@ Preconditions ==
     /\ TileN % AlignN = 0                      \* N tile: a multiple of 16
 \* Design rules (removing one is what the Bug-models do; Harmless deviations
 \* are allowed in positive models).
-DesignRules == (Bug = "none" \/ Bug \in Harmless) /\ (TwoStreams => UseEvents)
+\* §6b.12: C on the memory of an operand whose FP64 pointer is NULL is legal.
+ReuseOK == (Bug = "aliasCA" /\ "A" \in NoData) \/ (Bug = "aliasCB" /\ "B" \in NoData)
+DesignRules == (Bug = "none" \/ Bug \in Harmless \/ ReuseOK) /\ (TwoStreams => UseEvents)
 
 ASSUME WellFormed
 ASSUME EnforcePreconditions => Preconditions /\ DesignRules
@@ -760,8 +775,8 @@ inputs  == <<alpha0, beta0, flagA, flagB, pw>>
 
 Zero     == -1                            \* ra/rb tag of zero padding
 ErrKinds == {"stale", "gamma", "plane", "dup", "reuse", "oob", "readC", "readAB", "clobber",
-             "unwritten"}
-CTags    == {"orig", "zero", "betaC", "native", "crt"}
+             "unwritten", "nodata"}
+CTags    == {"orig", "zero", "betaC", "native", "crt", "nan"}
 
 Init ==
     /\ alpha0 \in BOOLEAN /\ beta0 \in BOOLEAN
@@ -1119,16 +1134,22 @@ K5AccSB(lam, j) == IF K5Pack("B") THEN AccPSig("B", lam, j) ELSE AccSB(lam, j)
 
 CrtStep(e) ==
     LET lam == e[1]  i == e[2]  j == e[3]
-        flag == K5FlagA(lam, i) \/ (Bug # "ignoreFB" /\ K5FlagB(lam, j))
+        flagged == K5FlagA(lam, i) \/ (Bug # "ignoreFB" /\ K5FlagB(lam, j))
+        \* §6b.12: flagged and an FP64 operand missing: NaN, nothing more read
+        nan  == flagged /\ NoData # {} /\ Bug \notin {"noDataReads", "noDataCrt"}
+        flag == flagged /\ ~(Bug = "noDataCrt")
         acc  == VecC(lam, i, j) \cup {K5AccFA(lam, i), K5AccFB(lam, j)}
-                \cup (IF flag THEN VecA(lam, i) \cup VecB(lam, j)
+                \cup (IF nan THEN {}
+                      ELSE IF flag THEN VecA(lam, i) \cup VecB(lam, j)
                       ELSE {K5AccSA(lam, i), K5AccSB(lam, j)} \cup {AccW(l, lam, i, j) : l \in Ls})
     IN
-    /\ WriteC(e, IF flag THEN "native" ELSE "crt")
+    /\ WriteC(e, IF nan THEN "nan" ELSE IF flag THEN "native" ELSE "crt")
     /\ Access(acc,
               CReadErr(e)
               \cup Stale("C" \notin vecV \/ K5JunkA(lam, i) \/ K5JunkB(lam, j))
-              \cup (IF flag THEN ReadAB \cup ClobA(lam, i) \cup ClobB(lam, j)
+              \cup (IF nan THEN {}
+                    ELSE IF flag THEN ReadAB \cup ClobA(lam, i) \cup ClobB(lam, j)
+                                 \cup (IF NoData # {} THEN {"nodata"} ELSE {})
                                  \cup Stale("A" \notin vecV \/ "B" \notin vecV)
                     ELSE (IF K5GammaA(lam, i) \/ K5GammaB(lam, j)
                           THEN {"gamma"} ELSE {})
@@ -1198,7 +1219,8 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 (* launch split and stream assignment.                                     *)
 Expected(e) ==
     IF alpha0 \/ k = 0 THEN (IF beta0 THEN "zero" ELSE "betaC")
-    ELSE IF UseDirect \/ flagA[<<e[1], e[2]>>] \/ flagB[<<e[1], e[3]>>] THEN "native"
+    ELSE IF UseDirect \/ flagA[<<e[1], e[2]>>] \/ flagB[<<e[1], e[3]>>]
+         THEN (IF NoData # {} THEN "nan" ELSE "native")
     ELSE "crt"
 
 -----------------------------------------------------------------------------
@@ -1273,6 +1295,8 @@ CorrectPath == \A e \in Elems : cw[e] >= 1 => cval[e] = Expected(e)
 \* §3.7 read rules.
 BetaZeroNoCRead   == "readC" \notin err
 AlphaZeroNoABRead == "readAB" \notin err
+\* §6b.12: the FP64 data of an operand in NoData is never read.
+NoDataNotRead     == "nodata" \notin err
 
 \* §4 "C may not alias A or B": no kernel reads an A row or B column that C
 \* has overwritten (K5's native path reads A and B while other K5 CTAs write C).

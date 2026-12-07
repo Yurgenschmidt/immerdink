@@ -539,7 +539,12 @@ def contract(A, B, C, alpha: float, beta: float, N: int, rounding: str = "RN",
     `ext_a` / `ext_b` (DESIGN v1.7 §6b, packed operands): (sigma, flags, planes) of A's rows
     (B's columns) read from a packed buffer instead of being computed here: planes[l][i][h],
     h < k, the int8 residues of every modulus l. A / B are then read only by the native path
-    of flagged elements."""
+    of flagged elements.
+    §6b.12 (issue 82): with ext_a (ext_b), A (B) may be None: the FP64 data does not exist.
+    An element whose row or column is flagged is then NaN. A flag of 2 (FLAG_NEVER_PACKED)
+    gives NaN in any case: that row's sigma and residues are stale bytes."""
+    assert alpha == 0.0 or k == 0 or ((A is not None or ext_a is not None) and
+                                      (B is not None or ext_b is not None))
     if m is None:
         m = len(A)
     if k is None:
@@ -559,7 +564,7 @@ def contract(A, B, C, alpha: float, beta: float, N: int, rounding: str = "RN",
         return [[(0.0 if beta == 0.0 else mul(beta, C[i][j])) for j in range(n)]
                 for i in range(m)]
 
-    Bt = [[B[h][j] for h in range(k)] for j in range(n)]   # columns of B
+    Bt = None if B is None else [[B[h][j] for h in range(k)] for j in range(n)]   # columns of B
 
     # K1: §3.1 + §3.2 (a packed operand brings its sigma and flags, §6b)
     srow = [scale_vector(A[i], plan, _rule) for i in range(m)] if ext_a is None else None
@@ -593,7 +598,10 @@ def contract(A, B, C, alpha: float, beta: float, N: int, rounding: str = "RN",
     Dm = [[None] * n for _ in range(m)]
     for i in range(m):
         for j in range(n):
-            if fA[i] or fB[j]:
+            if FLAG_NEVER_PACKED in (fA[i], fB[j]) or ((fA[i] or fB[j]) and
+                                                       (A is None or B is None)):
+                D = math.nan                          # §6b.12
+            elif fA[i] or fB[j]:
                 D = native_dot(A[i], Bt[j])
             else:
                 z = crt([Wplanes[l][i][j] for l in range(N)], plan)
@@ -892,6 +900,9 @@ def contract_tensor(A: Tensor, B: Tensor, C: Tensor, alpha: float, beta: float, 
     the plan's lowering adopts the packs' orders (lower_packed: PackMismatch on a key
     mismatch) and the emulated path reads sigma, the flags and the residues from the packed
     bytes (A / B themselves only on the native path of flagged elements).
+    §6b.12 (issue 82): buf = None is data = NULL. Where A / B are read (alpha != 0, k != 0) it
+    is InvalidValue unless that operand is packed and mode is EMULATE; flagged elements are
+    then NaN (contract()).
     §4b: k_align = the plan's K-alignment policy or forced A (None: K_ALIGN_POLICY); it changes
     no value (the in-line path is values-only), only which packs are compatible."""
     if not (N_MIN <= N <= N_MAX):
@@ -910,6 +921,10 @@ def contract_tensor(A: Tensor, B: Tensor, C: Tensor, alpha: float, beta: float, 
                                   k_align=k_align)
     else:
         view = lower(A.desc, B.desc, C.desc, mode, orders=orders)
+    for x, T in enumerate((A, B)):            # §6 null rule with §6b.12; before the empty output
+        if T.buf is None and alpha != 0.0 and view.k != 0 and (info is None or packs[x] is None
+                                                               or mode != EMULATE):
+            raise InvalidValue("null data of an operand that is read")
     out = list(C.buf)
     if trace is not None:
         trace.update(view=view, batches=[], kind="NOOP", packed=info)
@@ -926,11 +941,11 @@ def contract_tensor(A: Tensor, B: Tensor, C: Tensor, alpha: float, beta: float, 
         trace["kind"] = kind
 
     def gather_a(lam):
-        return [[opA.buf[opA.base + vec["A_bat"][lam] + vec["A_row"][i] + vec["A_k"][h]]
+        return None if opA.buf is None else [[opA.buf[opA.base + vec["A_bat"][lam] + vec["A_row"][i] + vec["A_k"][h]]
                  for h in range(k)] for i in range(m)]
 
     def gather_b(lam):
-        return [[opB.buf[opB.base + vec["B_bat"][lam] + vec["B_k"][h] + vec["B_col"][j]]
+        return None if opB.buf is None else [[opB.buf[opB.base + vec["B_bat"][lam] + vec["B_k"][h] + vec["B_col"][j]]
                  for j in range(n)] for h in range(k)]
 
     def c_off(lam, i, j):
@@ -983,6 +998,8 @@ def contract_tensor(A: Tensor, B: Tensor, C: Tensor, alpha: float, beta: float, 
 PACK_FORMAT_A16, PACK_FORMAT_A64 = 1, 2   # §6b.4 FORMAT word: k_hat = ceil(k)_16 / ceil(k)_64
 PACK_FORMAT_ALIGN = {PACK_FORMAT_A16: 16, PACK_FORMAT_A64: 64}
 ORDER_AUTO, ORDER_GIVEN = "AUTO", "GIVEN"
+# §6b.4 flag bytes: a finite row, a row with Inf / NaN, and (§6b.12) a row begun but not packed
+FLAG_GOOD, FLAG_NONFINITE, FLAG_NEVER_PACKED = 0, 1, 2
 
 
 def pack_format_for(k, policy=None):
@@ -1198,6 +1215,21 @@ def _x_vec(fused):
     return _radix_vec([(None, e, {"X": st}) for e, st in fused], "X")
 
 
+def _pack_row(out, v: PackView, plan: Plan, idx, row):
+    """Every byte of row idx = lambda r + rho of a pack (§6b.4): sigma, flag, and in each plane
+    k_hat bytes: the residues of `row` and the zero K padding."""
+    so, fo, ro = v.regs["sig"][0], v.regs["flag"][0], v.regs["res"][0]
+    sigma, flag, *_ = scale_vector(row, plan)
+    out[so + 2 * idx:so + 2 * idx + 2] = (sigma & 0xFFFF).to_bytes(2, "little")
+    out[fo + idx] = FLAG_NONFINITE if flag else FLAG_GOOD
+    q = [quantize(x, sigma, v.rounding) for x in row]
+    for l in range(v.N):
+        base = ro + (l * v.b * v.r + idx) * v.k_hat
+        out[base:base + v.k_hat] = bytes([residue(mu, ep, plan.p[l]) & 0xFF for mu, ep in q]
+                                         + [0] * (v.k_hat - v.k))
+    return sigma, flag
+
+
 def pack(X: Tensor, pd: PackDesc, trace: dict | None = None, fmt=None) -> bytearray:
     """imd_pack (§6b.1, §6b.4): the packed bytes of X (X.desc is the operand; pd.tensor must
     describe the same element map) in format fmt (§4b: 1 = A16, 2 = A64; None = the policy's
@@ -1210,38 +1242,122 @@ def pack(X: Tensor, pd: PackDesc, trace: dict | None = None, fmt=None) -> bytear
         return out
     plan = Plan(pd.N, v.k, pd.rounding)
     vL, vR, vK = _x_vec(v.fused["L"]), _x_vec(v.fused["R"]), _x_vec(v.fused["K"])
-    so, fo, ro = v.regs["sig"][0], v.regs["flag"][0], v.regs["res"][0]
-    plane = v.b * v.r * v.k_hat
     sig, flg = [], []
     for lam in range(v.b):
         for rho in range(v.r):
             row = [X.buf[X.base + vL[lam] + vR[rho] + vK[h]] for h in range(v.k)]
-            sigma, flag, *_ = scale_vector(row, plan)
-            idx = lam * v.r + rho
-            out[so + 2 * idx:so + 2 * idx + 2] = (sigma & 0xFFFF).to_bytes(2, "little")
-            out[fo + idx] = 1 if flag else 0
+            sigma, flag = _pack_row(out, v, plan, lam * v.r + rho, row)
             sig.append(sigma)
             flg.append(flag)
-            q = [quantize(x, sigma, pd.rounding) for x in row]
-            for l in range(pd.N):
-                base = ro + l * plane + idx * v.k_hat
-                for h, (mu, ep) in enumerate(q):
-                    out[base + h] = residue(mu, ep, plan.p[l]) & 0xFF
     if trace is not None:
         trace.update(view=v, sigma=sig, flags=flg)
     return out
 
 
+# §6b.12 Packing in pieces (issue 82; docs/NOTES-82.md, spec/PackPieces.tla): begin once per
+# fill, then one call per piece, a box of X held in its own buffer. X as a whole need not exist.
+
+PIECE_CUTS_K, PIECE_NOT_A_RUN = "CUTS_K", "NOT_A_RUN"     # why a box is not a legal piece
+
+
+class PieceRefused(Exception):
+    """A box that is not a legal piece: the reason (PIECE_*), the mode of X that has to be
+    complete and is not, and the smallest legal box around the requested one."""
+
+    def __init__(self, reason, mode, start, extent):
+        super().__init__(f"{reason}: mode {mode} must be complete")
+        self.reason, self.mode, self.start, self.extent = reason, mode, start, extent
+
+
+def _piece_parent(pd: PackDesc, fmt):
+    """The pack's view; InvalidValue if two elements of X share an address (C's rule, §5 row 4,
+    after the diagonal merge): the key would not fix the row order (PackPieces KeyFixesRows)."""
+    v = pack_lower(pd, fmt)
+    labs = list(v.ext)
+    if v.pack_bytes and not stride_rule(Desc([v.ext[l] for l in labs],
+                                             [v.stride[l] for l in labs], labs)):
+        raise InvalidValue("§6b.12: the strides of X do not give every element its own address")
+    return v
+
+
+def piece_layout(pd: PackDesc, start, extent, fmt=None):
+    """imd_pack_piece_layout: (first row, rows, workspace bytes) of the box [start, start +
+    extent) (per mode of X). An empty box or pack is legal and has no rows. InvalidValue: out
+    of range, or a repeated label with different ranges. PieceRefused: the rule (PackPieces
+    RunRule): every K label complete; over the kept labels R then L in the pack's order, first
+    fastest, every label faster than one with more than one index is complete."""
+    v = _piece_parent(pd, fmt)
+    X = pd.tensor
+    if not len(start) == len(extent) == len(X.extent):
+        raise InvalidValue("piece rank")
+    box = {}
+    for s, e, full, l in zip(start, extent, X.extent, X.label):
+        if s < 0 or e < 0 or s + e > full or box.setdefault(l, (s, e)) != (s, e):
+            raise InvalidValue("piece range")
+    if v.pack_bytes == 0 or 0 in extent:
+        return 0, 0, 0
+    kept = v.order["R"] + v.order["L"]
+    slow = max((d for d, l in enumerate(kept) if box[l][1] > 1), default=0)
+    need = v.order["K"] + kept[:slow]                     # the labels that must be complete
+    bad = next((l for l in need if box[l][1] != v.ext[l]), None)
+    if bad is not None:
+        full = [(0, v.ext[l]) if l in need else box[l] for l in X.label]
+        raise PieceRefused(PIECE_CUTS_K if bad in v.order["K"] else PIECE_NOT_A_RUN,
+                           X.label.index(bad), [s for s, _ in full], [e for _, e in full])
+    first, radix = 0, 1
+    for l in kept:
+        first += box[l][0] * radix
+        radix *= v.ext[l]
+    b, r = (math.prod(box[l][1] for l in v.order[c]) for c in "LR")
+    return first, b * r, pack_ws_bytes(b, r, v.k)
+
+
+def pack_begin(pd: PackDesc, out: bytearray, fmt=None):
+    """imd_pack_begin: every row's flag becomes 2 (never packed); the bytes that belong to no
+    row (alignment gaps, the tail after the last plane) become 0. The sigma and the residues
+    keep their old bytes: the pieces write them."""
+    v = _piece_parent(pd, fmt)
+    assert len(out) >= v.pack_bytes
+    if v.pack_bytes == 0:
+        return
+    rows = v.b * v.r
+    (so, _), (fo, _), (ro, _) = v.regs["sig"], v.regs["flag"], v.regs["res"]
+    for lo, hi in ((so + 2 * rows, fo), (fo + rows, ro), (ro + v.N * rows * v.k_hat, v.pack_bytes)):
+        out[lo:hi] = bytes(hi - lo)
+    out[fo:fo + rows] = bytes([FLAG_NEVER_PACKED]) * rows
+
+
+def pack_piece(P: Tensor, pd: PackDesc, start, out: bytearray, fmt=None):
+    """imd_pack_piece: encode the box of X at `start` held in P (P.desc: the box's extents, the
+    strides of P's own buffer, X's labels) into the rows it owns; no other byte is written.
+    The row order, the K order, k_hat and the distance between planes are the pack's."""
+    v = _piece_parent(pd, fmt)
+    if P.desc.label != pd.tensor.label:
+        raise InvalidValue("piece labels")
+    first, rows, _ = piece_layout(pd, start, P.desc.extent, fmt)
+    if rows == 0:
+        return
+    ext, st = {}, {}
+    for e, s, l in zip(P.desc.extent, P.desc.stride, P.desc.label):
+        ext[l], st[l] = e, st.get(l, 0) + s
+    vrow, vk = (_x_vec([(ext[l], st[l]) for l in labs])
+                for labs in (v.order["R"] + v.order["L"], v.order["K"]))
+    plan = Plan(pd.N, v.k, pd.rounding)
+    for i in range(rows):
+        _pack_row(out, v, plan, first + i, [P.buf[P.base + vrow[i] + h] for h in vk])
+
+
 def pack_rows(v: PackView, data, lam, rows):
     """(sigma, flags, planes[l][rho][h]) of batch lambda's rows rho < rows of a pack, as
-    contract(ext_a / ext_b) takes them (h < k; the K padding is not read)."""
+    contract(ext_a / ext_b) takes them (h < k; the K padding is not read). The flags are the
+    flag bytes (FLAG_*)."""
     so, fo, ro = v.regs["sig"][0], v.regs["flag"][0], v.regs["res"][0]
     plane = v.b * v.r * v.k_hat
     sig, flg, planes = [], [], []
     for rho in range(rows):
         idx = lam * v.r + rho
         sig.append(int.from_bytes(data[so + 2 * idx:so + 2 * idx + 2], "little", signed=True))
-        flg.append(data[fo + idx] != 0)
+        flg.append(data[fo + idx])
     for l in range(v.N):
         pl = []
         for rho in range(rows):

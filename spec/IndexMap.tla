@@ -296,7 +296,7 @@ MkBag(P, F) == [t \in {F[p] : p \in P} |-> Cardinality({p \in P : F[p] = t})]
 \* ExtentSet, so the ASSUMEs in MC_IndexMap may evaluate descriptors whose
 \* extents lie outside the enumerated ExtentSet (e.g. extent 3 witnesses in
 \* an extent-2 model) without truncating their index boxes.
-MaxIdx(d) == SetMax(UNION {{d[X].e[p] : p \in 1..Len(d[X].e)} : X \in Tens} \cup {1}) - 1
+MaxIdx(d) == SetMax((UNION {{d[X].e[p] : p \in 1..Len(d[X].e)} : X \in Tens}) \cup {1}) - 1
 
 \* Address sentinel for a nonzero product that lands in an unscattered
 \* (padding) column of the u8 plane. Must never appear (EinsumPreserved).
@@ -854,15 +854,18 @@ XDef  == [mode |-> "EMULATE", nul |-> {}, a0 |-> FALSE, rn |-> TRUE, tn |-> 180,
 FarWs == 1024 * AlignWS
 
 \* Byte hull of X: [8*lo + mis, 8*hi + mis) from the element interval.
-BHull(d, x, X) ==
+\* HullAt: where X's elements are (or, for a null X, were); BHull: what the
+\* call is given, so a null pointer has no bytes (src/api.cpp byte_interval).
+HullAt(d, x, X) ==
     LET iv == Interval(d, X) IN
     IF iv[1] = iv[2] THEN <<0, 0>>
     ELSE <<8 * iv[1] + x.mis[X], 8 * iv[2] + x.mis[X]>>
+BHull(d, x, X) == IF X \in x.nul THEN <<0, 0>> ELSE HullAt(d, x, X)
 WsAddr(d, x) ==
     LET a == x.wsp[1] IN
     IF a = "far" THEN FarWs
-    ELSE IF x.wsp[2] = "after" THEN BHull(d, x, a)[2] + x.wsp[3]
-    ELSE BHull(d, x, a)[1] - WsSizeDesign(d, x.mode) + x.wsp[3]
+    ELSE IF x.wsp[2] = "after" THEN HullAt(d, x, a)[2] + x.wsp[3]
+    ELSE HullAt(d, x, a)[1] - WsSizeDesign(d, x.mode) + x.wsp[3]
 WsBytesArg(d, x) == Max(0, WsSizeDesign(d, x.mode) + x.dws)       \* ws_bytes (size_t)
 \* [ws, ws + workspace_size): the bytes the call actually uses.
 WsRange(d, x)    == <<WsAddr(d, x), WsAddr(d, x) + WsSizeImpl(d, x.mode)>>
@@ -874,11 +877,23 @@ WsHitR(d, x, r) == \E X \in Tens : Intersect(r, BHull(d, x, X))
 \* §6 1 (DESIGN v1.1 after M1): C must always be non-null; A and B only
 \* when alpha # 0 and k # 0 (otherwise they are never read); ws only when
 \* workspace_size > 0. sz is the workspace_size used for the test.
-NullBad(d, x, sz) ==
+\* §6b.12: a PACKED operand's FP64 data may be null when the plan's mode is
+\* EMULATE: only the native path of flagged outputs would read it, and those
+\* become NaN. The mode and the slot alone decide it, not the extents: with
+\* an empty output the rule is the same. Drops: "NoDataInline" (any operand
+\* of a plan with a packed slot), "NoDataDirect" (also in mode DIRECT),
+\* "NoDataStrict" (never: the rule before §6b.12).
+NoDataOK(x, p) ==
+    LET pkd == {X \in {"A", "B"} : IsPk(p[X])} IN
+    IF Drop = "NoDataStrict" \/ pkd = {} THEN {}
+    ELSE IF x.mode # "EMULATE" /\ Drop # "NoDataDirect" THEN {}
+    ELSE IF Drop = "NoDataInline" THEN {"A", "B"} ELSE pkd
+NullBad(d, x, p, sz) ==
     \/ "C" \in x.nul
-    \/ {"A", "B"} \cap x.nul # {} /\ ~x.a0 /\ UDims(d).k # 0
+    \/ ({"A", "B"} \cap x.nul) \ NoDataOK(x, p) # {} /\ ~x.a0 /\ UDims(d).k # 0
     \/ "ws" \in x.nul /\ sz > 0
-MisAl(d, x)   == (\E X \in Tens : x.mis[X] # 0) \/ WsAddr(d, x) % AlignWS # 0
+\* (a null pointer counts as aligned)
+MisAl(d, x)   == (\E X \in Tens \ x.nul : x.mis[X] # 0) \/ WsAddr(d, x) % AlignWS # 0
 
 -----------------------------------------------------------------------------
 (* Status: the implementation chain. Plan time (imd_plan_create, §5 rows  *)
@@ -916,8 +931,8 @@ StatusXP(d, x, p, off) ==
                ELSE WsRange(d, x)
         cNull  == <<on("Null") /\ CASE Drop = "NullStrict" -> x.nul # {}
                                      [] Drop = "NullWsLax"  ->
-                                          NullBad(d, [x EXCEPT !.nul = @ \ {"ws"}], 0)
-                                     [] OTHER -> NullBad(d, x, WsSizeImpl(d, x.mode)),
+                                          NullBad(d, [x EXCEPT !.nul = @ \ {"ws"}], p, 0)
+                                     [] OTHER -> NullBad(d, x, p, WsSizeImpl(d, x.mode)),
                     "INVALID_VALUE">>
         cEmpty == <<EmptyOut(d), "SUCCESS">>
         cAlias == <<(on("Aliasing") /\ CAliasB(d, x)) \/ (on("WsAlias") /\ WsHitR(d, x, wsr)),
@@ -1112,7 +1127,11 @@ OperandIndependence ==
 
 \* DESIGN §5 table / §4: C does not share an element with A or B.
 NoCAliasing ==
-    ok => el["C"] \cap (el["A"] \cup el["B"]) = {}
+    ok => \A X \in {"A", "B"} \ xa.nul : el["C"] \cap el[X] = {}
+\* witness (expected to FAIL): C is written where the FP64 tile of a packed
+\* operand was, which its missing data pointer allows (§6b.12)
+NeverReusesTile ==
+    ~(ok /\ low.kind = "GEMM" /\ ~xa.a0 /\ \E X \in xa.nul \cap {"A", "B"} : el["C"] \cap el[X] # {})
 
 \* DESIGN §5 table: the sorted-|stride| rule is SUFFICIENT for injectivity.
 \* Checked for all three tensors of every enumerated descriptor (accepted
@@ -1140,6 +1159,13 @@ KappaReject(d, x) ==
     LET k == PDims(d).k IN
     /\ x.mode = "EMULATE" /\ ~EmptyOut(d) /\ k >= 2 /\ x.rn
     /\ (x.tn - 1) * (x.tn - 1) < k
+\* §6 1 and §6b.12, written independently of NullBad: the pointers the call
+\* needs. C always; ws when the call uses workspace bytes; A and B when
+\* alpha # 0 and k # 0, except a packed operand of an EMULATE plan.
+Needed(d, x, p) ==
+    {"C"} \cup (IF WsSizeDesign(d, x.mode) > 0 THEN {"ws"} ELSE {})
+    \cup {X \in {"A", "B"} : /\ ~x.a0 /\ PDims(d).k # 0
+                             /\ ~(x.mode = "EMULATE" /\ IsPk(p[X]))}
 \* D1 (§6b.5): PACK_MISMATCH comes after §5 rows 1-5 and before the §3.2
 \* RN acceptance. (Its condition is the key check of each packed slot; the
 \* table checks its PLACE in the precedence.)
@@ -1153,7 +1179,7 @@ ReasonsP(d, x, p) ==
                       /\ (u.m > GemmMax \/ CeilQ(u.n) > GemmMax), "INVALID_VALUE">>,
        <<"PackCheck", PackMis(d, p),                             "PACK_MISMATCH">>,
        <<"Kappa",     KappaReject(d, x),                         "NOT_SUPPORTED">>,
-       <<"Null",      NullBad(d, x, WsSizeDesign(d, x.mode)),    "INVALID_VALUE">>,
+       <<"Null",      Needed(d, x, p) \cap x.nul # {},           "INVALID_VALUE">>,
        <<"-",         EmptyOut(d),                               "SUCCESS">>,
        <<"Aliasing",  CAliasB(d, x),                             "ALIASING">>,
        <<"WsAlias",   WsHitR(d, x, WsRangeD(d, x)),              "ALIASING">>,
@@ -1185,7 +1211,7 @@ StatusCorrect ==
     /\ ok => /\ ExtentsConsistent(desc)
              /\ ~Unsupported(desc)
              /\ Injective(desc, "C")
-             /\ el["C"] \cap (el["A"] \cup el["B"]) = {}
+             /\ \A X \in {"A", "B"} \ xa.nul : el["C"] \cap el[X] = {}
 
 \* DESIGN §5 step 8 (and §1.1: the k-bar order is a fixed function of the
 \* descriptors): within I, J and L the canonical order is non-decreasing in
@@ -1357,12 +1383,16 @@ KappaScope ==
 \* §6 1: no accepted call dereferences a null pointer: C whenever anything
 \* is done, ws whenever the call uses workspace bytes, A and B when they
 \* are read (GEMM / DIRECT with alpha # 0; alpha = 0 is C <- beta*C, DESIGN
-\* §4, so A and B are not read, cf. Pipeline AlphaZeroNoABRead).
+\* §4, so A and B are not read, cf. Pipeline AlphaZeroNoABRead). §6b.12: a
+\* GEMM reads a packed operand's pack, not its FP64 data (flagged outputs:
+\* NaN without the data, Pipeline NoDataNotRead); DIRECT reads both FP64.
 NoNullDeref ==
     ok /\ low.kind # "NOOP" =>
         /\ "C" \notin xa.nul
         /\ WsSizeImpl(desc, xa.mode) > 0 => "ws" \notin xa.nul
-        /\ low.kind \in {"GEMM", "DIRECT"} /\ ~xa.a0 => {"A", "B"} \cap xa.nul = {}
+        /\ low.kind = "DIRECT" /\ ~xa.a0 => {"A", "B"} \cap xa.nul = {}
+        /\ low.kind = "GEMM" /\ ~xa.a0 =>
+              \A X \in {"A", "B"} \cap xa.nul : IsPk(pk[X])
 
 \* §4 / §5 row 6: the workspace bytes the call uses, [ws, ws +
 \* workspace_size), share no byte with any element of A, B or C (the GEMM
@@ -1371,7 +1401,7 @@ ElemBytesHit(x, X, a, r) == LET lo == 8 * a + x.mis[X] IN lo < r[2] /\ r[1] < lo
 WsNoAlias ==
     ok /\ low.kind # "NOOP" =>
         LET r == WsRangeD(desc, xa) IN
-        \A X \in Tens : \A a \in el[X] : ~ElemBytesHit(xa, X, a, r)
+        \A X \in Tens \ xa.nul : \A a \in el[X] : ~ElemBytesHit(xa, X, a, r)
 
 \* §5 row 6 soundness: ALIASING is reported only when C's byte hull meets
 \* A's or B's, or [ws, ws + workspace_size) meets a byte hull (the tests
@@ -1384,7 +1414,7 @@ AliasingSound ==
 \* a multiple of AlignWS, is aligned in absolute terms).
 AlignedAccess ==
     ok /\ low.kind # "NOOP" =>
-        (\A X \in Tens : xa.mis[X] = 0) /\ WsAddr(desc, xa) % AlignWS = 0
+        (\A X \in Tens \ xa.nul : xa.mis[X] = 0) /\ WsAddr(desc, xa) % AlignWS = 0
 
 \* §6 5: an accepted call has ws_bytes >= workspace_size (DESIGN §4a).
 WsSufficient ==
@@ -1512,12 +1542,15 @@ ASSUME Drop \in {"none", "Extents", "RepeatC", "COnly", "CStride", "Aliasing",
                  \* D1
                  "PackFuseDefault", "KeyNoStrides", "KeyFuseCarriers", "PackNoAdopt",
                  "PackNoAdoptLower", "PackAfterKappa", "PackBStrideNh", "PackNoTail",
-                 "PackPartnerOnly", "PackOrderCheck"}
+                 "PackPartnerOnly", "PackOrderCheck",
+                 \* §6b.12
+                 "NoDataInline", "NoDataDirect", "NoDataStrict"}
 ASSUME Packing \in {"none", "A", "B", "AB"} /\ PackEnum \in {"plan", "classes", "strides", "all"}
-\* imd_contract_packed's execute-time checks are not modelled here: a packed
-\* model uses default execute arguments (workspace far away and large enough).
+\* Of imd_contract_packed's execute-time checks only the null rule and C's
+\* aliasing with the FP64 operands are modelled: a packed model has its
+\* workspace far away and large enough and aligned operands.
 ASSUME Packing # "none" =>
-          \A x \in Execs : x.nul = {} /\ x.wsp[1] = "far" /\ x.dws >= 0
+          \A x \in Execs : x.wsp[1] = "far" /\ x.dws >= 0
                            /\ x.mis = [X \in Tens |-> 0]
 ASSUME GemmMax >= 1 /\ AlignWS >= 8 /\ AlignWS % 8 = 0
 ASSUME \A x \in Execs :
