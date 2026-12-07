@@ -48,6 +48,8 @@
 //   imd_test_plan_seq(plan)
 //       the set the plan's launches run now: the forced one, else the plan's device-class default (which may carry bit 8,
 //       the limb CRT: sm_90 = 13); -1 for a null plan.
+//   imd_test_pack_seq(pack)
+//       the same for a pack handle: the set imd_pack runs; -1 for a null handle.
 //   imd_test_set_k5_one_elem(per_sm)
 //       K5 (j-bar fastest) takes one element per thread while b m n <= per_sm x SMs, else
 //       4 per thread with warp-transposed stores. per_sm -1 restores the production value;
@@ -226,6 +228,12 @@ IMD_API int imd_test_set_seq(int bits) {
 IMD_API int imd_test_get_seq(void) { return imd::detail::seq_override().load(); }
 IMD_API int imd_test_plan_seq(imd_plan_t plan) {
   const imd::detail::ExecPlan* e = imd::detail::exec_of(plan);
+  return e == nullptr ? -1 : imd::detail::seq_effective(e->seq, imd::detail::seq_override().load());
+}
+
+// The same for a pack handle: the set imd_pack runs.
+IMD_API int imd_test_pack_seq(imd_pack_t pack) {
+  const imd::detail::ExecPlan* e = imd::detail::exec_of_pack(pack);
   return e == nullptr ? -1 : imd::detail::seq_effective(e->seq, imd::detail::seq_override().load());
 }
 
