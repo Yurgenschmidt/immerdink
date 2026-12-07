@@ -1,0 +1,101 @@
+# Issue 82: pack an operand in pieces (design note)
+
+**What.** Encode ("pack") blocks of rows of an operand one after another into a single packed buffer, each from a small FP64 buffer, and contract without the FP64 operand.
+
+**Why.** Today the whole FP64 operand must be on the GPU to pack it, and must stay there for the contraction. FP64 operands take 24-49 % of the memory of the large coupled-cluster calls we looked at.
+
+This note is the contract between immerdink and its main caller, the planner ehrenfest2. Status: design, nothing is built. The split of decisions is agreed; function names and fields can change until the specification (`spec/PackPieces.tla` and the changes to the existing modules) is reviewed.
+
+## Terms
+
+- **Pack:** one FP64 operand already encoded for the INT8 GEMMs: for each row a scale and a flag byte, then N planes of INT8 residues. N is the number of moduli.
+- **Row:** all contracted elements that belong to one combination of kept and batch indices. A row has one scale, so it must be encoded whole.
+- **Piece:** a block of complete rows, held in its own small FP64 buffer on the GPU.
+- **In-line call:** today's `imd_contract`, which encodes both operands itself.
+
+## Who decides what
+
+| ehrenfest2 | immerdink |
+|---|---|
+| which tensor is packed, and N | the byte layout inside a pack |
+| g (residue planes per GEMM group), chosen per contraction; the same pack serves every g | kernel choice |
+| where the pack and the piece buffers live, and when they are freed | which piece boundaries are legal |
+| piece boundaries (among the legal ones) and their order | exact sizes and predicted times |
+| the storage layout (strides) of the tensor and of each piece buffer | correct results for every legal layout; which layouts are faster |
+| streams, events and all transfers | no transfers, GPU allocation or synchronization in these calls |
+
+## The calls
+
+    imd_pack_begin(pack, packed, packed_bytes, stream)                       once per fill
+    imd_pack_piece(pack, piece, X, packed, packed_bytes, ws, ws_bytes, stream)  once per piece
+    imd_contract_packed(...)   exists; new: data = NULL is allowed for an operand whose pack the plan reads
+
+`piece` holds the start, extent and buffer strides for each mode of the tensor. `X` points to the first element of the piece. The whole tensor never has to exist in memory; the pack descriptor only describes it.
+
+## The seven points
+
+**1. Is a split legal?** A host query, `imd_pack_piece_layout` (no GPU), answers yes, or no with the reason and the mode that caused it. Rule: a piece contains every contracted index, and its rows are consecutive in the pack. With the kept and batch labels listed from fastest to slowest in the pack's order, that means complete labels, then one range, then single indices. On "no", the query also returns the smallest legal block that contains the requested one.
+
+**2. Exact sizes before allocation.** Pack bytes: `imd_pack_layout` (exists). Workspace of a piece: `imd_pack_piece_layout` (new). Workspace of the contraction: `imd_workspace_size_packed` (exists).
+
+**3. Predicted time.** A new host query for `begin` and for a piece; `imd_perf_predict` for the contraction (exists). Limits today: only an RTX 4090 calibration ships, the model is about a third too low for one long pack read across rows, and it does not see whether the contracted index is contiguous. Until it is refitted per card, do not use it to choose piece layouts or to compare plans on H100 and H200.
+
+**4. What a pack is tied to.** N, rounding, the label classes and their orders, the extents, the strides in the descriptor, and the K alignment. A contraction that does not match returns `IMD_STATUS_PACK_MISMATCH` with a reason, as today. A pack is not tied to g, to the A or B role, or to the GPU class: the bytes are the same on every card. Use one descriptor for the pack and for the plan's operand, also when the tensor exists only in pieces. Its strides must give every element its own address; `begin`, `piece` and the query will refuse others, because two different row orders could otherwise look the same.
+
+**5. State rules.**
+- `begin` is required before every fill, including a refill. It marks every row "not packed".
+- Missing piece: every output that uses a missing row is NaN, whether or not FP64 data is passed. It is never a plausible number.
+- Order: any. Pieces with different rows may run on several streams, each with its own workspace.
+- Same rows sent twice: allowed if the second is ordered after the first; the last one counts. Overlapping pieces running at the same time are a caller error.
+- The FP64 buffer and the workspace of a piece may be reused once that piece's work on its stream has finished: later work on the same stream, or an event recorded after the call.
+- The caller must order `begin` before the pieces, all pieces before any contraction that reads the pack, and all such contractions before the next `begin`. **The library does not detect a violation, and the result can be a wrong finite number.**
+- The C library keeps no record of which pieces arrived. The Python wrapper does, and refuses to contract an incomplete pack.
+
+**6. Inf and NaN without the FP64 data.** Passing `data = NULL` is the opt-in. Outputs whose A row or B column is flagged become NaN; all others keep exactly the bits of the call with data. No status reports this, because the call returns before the GPU runs. To find out, check the result or a norm. To find the cause, read the pack's flag bytes, one per row at a public offset: 0 good, 1 held Inf or NaN, 2 never packed. An in-line operand that is flagged in the same output also leads to NaN. `data = NULL` is refused where the FP64 is always needed: in-line operands, and plans that run in native FP64.
+
+**7. The test that defines correct.** (a) `begin` plus pieces that cover the tensor writes the same bytes as one `imd_pack`. (b) The contraction gives the same output bits as the in-line call, except the NaN cases in point 6. In ehrenfest2: the same energies and amplitudes, bit for bit, at the same tiles.
+
+## The first user: two ladder intermediates
+
+"V" stands for two different tensors in ehrenfest2's H200 plans. Tests, the probe and the demonstration cover both.
+
+| plan | built as | read with | kept | contracted | contiguous form |
+|---|---|---|---|---|---|
+| dimer QZ, dimer TZ (N=8), benzene QZ (N=6) | V(a c b d) = B(a c Q) B(b d Q) | t2(i j c d) | a, b | c, d | (a b c d) |
+| benzene aug-QZ (N=8) | T(i j c b Q) = t2(i j c d) B(b d Q) | B(a c Q) | i, j, b | c, Q | (i j b c Q) |
+
+Both can be built in blocks along b. That needs b as the slowest row label of the pack, which the caller chooses with `IMD_PACK_ORDER_GIVEN` (exists, and stays).
+
+## Shapes that change from tile to tile
+
+- A pack handle and a plan belong to one shape. A contraction with other extents, also smaller ones, returns `PACK_MISMATCH`.
+- The memory can be reused: any packed buffer that is large enough serves a smaller pack after a new `begin`.
+- Cost per new shape on the RTX 4090, once the kernels are loaded: 1.3 us for a pack handle, 8.4 us for a packed plan (medians of 59 shapes). Older records show about 0.5 ms per plan on H200 and H100, possibly with first-use costs; the probe measures it there.
+- Any row count is legal. On H100 and H200, a pack in the GEMM's B role whose row count is not a multiple of 16 uses the older GEMM: the same bits, only slower, never an error. The time prediction does not show this today, because it does not model the fast GEMM.
+
+## Finding a broken order
+
+- On one stream, the GPU runs the calls in program order, so a contraction issued before the last piece gives NaN. Wrong finite numbers need work that overlaps: several streams, or a copy on another stream that refills a piece buffer too early.
+- To check, run once with a synchronization after every copy, piece and contraction, and compare with the normal run. Correct runs are bit-identical, so any difference is an ordering error. An error that does not show up in that run stays hidden.
+- Version 1 has no checking mode in the library: it does not see the caller's copies or events.
+
+## Storage layout
+
+Layout is a speed choice, never a requirement. ehrenfest2 should be able to optimize it, but cannot always guarantee a good one, and its support for choosing layouts may come later.
+
+- immerdink accepts any strides of a piece buffer. The packed bytes do not depend on them.
+- Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. The size of the effect for V is modelled, not measured; the planned cluster probe times both layouts.
+- The piece buffer may have another layout than the tensor, so one good layout there is enough, where ehrenfest2 can produce it.
+- The time prediction must learn to tell the layouts apart, so that a planner can choose. It cannot today.
+
+## Advice for callers
+
+- Keep the contracted indices contiguous in the piece buffer where possible.
+- Size pieces by rows (several hundred or more), not by a fixed count.
+- On H100 and H200, a pack used as the GEMM's B operand should have a multiple of 16 rows. Otherwise the fast GEMM is refused.
+- Create the pack handle while the GPU that will pack is current; this selects the kernels.
+
+## Open between the repos
+
+- The host API number. ehrenfest2 needs the options struct of API 16, which is only on the native-FP64 branch; `dev` is at 14. To be settled before this feature merges into `dev`.
+- The name. "Packed" already means symmetric storage in ehrenfest2, so "residue copy" is suggested there.
