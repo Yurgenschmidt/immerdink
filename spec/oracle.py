@@ -1328,14 +1328,14 @@ def pack_begin(pd: PackDesc, out: bytearray, fmt=None):
 
 
 def pack_piece(P: Tensor, pd: PackDesc, start, out: bytearray, fmt=None):
-    """imd_pack_piece: encode the box of X at `start` held in P (P.desc: the box's extents, the
-    strides of P's own buffer, X's labels) into the rows it owns; no other byte is written.
+    """imd_pack_piece: encode the box of X at `start` held in P (P.desc: the box's extents and
+    the strides of P's own buffer, mode p being mode p of X; its labels are not used) into the rows it owns; no other byte is written.
     The row order, the K order, k_hat and the distance between planes are the pack's."""
     v = _piece_parent(pd, fmt)
-    if P.desc.label != pd.tensor.label:
-        raise InvalidValue("piece labels")
+    if len(P.desc.extent) != len(pd.tensor.extent):
+        raise InvalidValue("piece rank")
     ext, st = {}, {}
-    for e, s, l in zip(P.desc.extent, P.desc.stride, P.desc.label):
+    for e, s, l in zip(P.desc.extent, P.desc.stride, pd.tensor.label):   # modes by position
         ext[l], st[l] = e, st.get(l, 0) + s
     if not P.desc.empty() and (any(abs(s) > INT64_MAX for s in st.values()) or sum(
             abs(s) * (e - 1) for e, s in zip(P.desc.extent, P.desc.stride)) > INT64_MAX):

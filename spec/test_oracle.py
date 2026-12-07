@@ -2639,6 +2639,48 @@ def test_pieces():
                        for p, (q, ref) in enumerate(zip(got, plain)))
             st["both"] += 1
 
+    # Labels are matched by mode position. One pack of B, made in pieces, serves both operands of
+    # V(a c b d) = B(a c Q) B(b d Q); then V, with equal extents of a and b, is packed in pieces
+    # along b or a (ORDER_GIVEN) and read under other label numbers: R(i a b) = t(i c d) V(a c b d).
+    def dense(ext, lab):                              # last mode fastest
+        return o.Desc(ext, [math.prod(ext[p + 1:]) for p in range(len(ext))], lab)
+
+    def filled(T, pd, boxes):
+        out = bytearray(rng.randbytes(o.pack_lower(pd).pack_bytes))
+        o.pack_begin(pd, out)
+        for s, e in boxes:
+            o.pack_piece(cut(T, s, e), pd, s, out)
+        return o.PackedOperand(pd, out)
+
+    a, b, c, d, q, i = range(6)
+    n, nc, nq = 3, 2, 5
+    TB = tensor_for(dense([n, nc, nq], [a, c, q]), rng)
+    pdB = o.PackDesc(dense([n, nc, nq], [71, 72, 73]), 9, "RN", o.ORDER_AUTO, [73], [])
+    pB = filled(TB, pdB, [([x, 0, 0], [1, nc, nq]) for x in range(n)])
+    Vd = dense([n, nc, n, nc], [a, c, b, d])
+    sides = [dense([n, nc, nq], lab) for lab in ([a, c, q], [b, d, q])]
+    V0 = o.Tensor([0.0] * (n * nc) ** 2, 0, Vd)
+    want = o.contract_tensor(*(o.Tensor(TB.buf, TB.base, x) for x in sides), V0, 1.0, 0.0, 9)
+    got = o.contract_tensor(*(o.Tensor(None, 0, x) for x in sides), V0, 1.0, 0.0, 9, packs=(pB, pB))
+    assert all(same_bits(x, y) for x, y in zip(got, want)), "one pack for both operands"
+    TV = tensor_for(Vd, rng)                          # not symmetric: an exchange of a, b shows
+    Tt = tensor_for(dense([4, nc, nc], [i, c, d]), rng)
+    R0 = o.Tensor([0.0] * (4 * n * n), 0, dense([4, n, n], [i, a, b]))
+    want = o.contract_tensor(Tt, TV, R0, 1.0, 0.0, 9)
+    for rows, cutmode in (([81, 83], 2), ([83, 81], 0)):          # the slowest row label is cut
+        pdV = o.PackDesc(dense([n, nc, n, nc], [81, 82, 83, 84]), 9, "RN", o.ORDER_GIVEN,
+                         [84, 82], [], rows=rows)
+        pV = filled(TV, pdV, [([x if p == cutmode else 0 for p in range(4)],
+                               [1 if p == cutmode else e for p, e in enumerate(Vd.extent)])
+                              for x in range(n)])
+        got = o.contract_tensor(Tt, o.Tensor(None, 0, Vd), R0, 1.0, 0.0, 9, packs=(None, pV))
+        assert all(same_bits(x, y) for x, y in zip(got, want)), "V in pieces"
+        # the documented limit: modes a and b exchanged in the plan's descriptor are not detected
+        ex = o.contract_tensor(Tt, o.Tensor(None, 0, o.Desc(Vd.extent, Vd.stride, [b, c, a, d])), R0,
+                               1.0, 0.0, 9, packs=(None, pV))
+        assert all(same_bits(ex[(r * n + x) * n + y], want[(r * n + y) * n + x])
+                   for r in range(4) for x in range(n) for y in range(n)) and ex != want
+
     # an empty piece is legal whatever its other ranges are; the overflow rule on its own strides
     pd = o.PackDesc(o.Desc([3, 4, 5], [1, 3, 12], [1, 2, 3]), 3, "RN", o.ORDER_AUTO, [3], [])
     assert o.piece_layout(pd, [0, 0, 1], [3, 0, 2]) == (0, 0, 0)

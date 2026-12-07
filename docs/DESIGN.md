@@ -2631,8 +2631,10 @@ after merging repeated labels → INVALID_VALUE **[spec: KeyFixesRows]**. `imd_p
 this and keeps accepting such tensors. The strides of a piece's own buffer are free.
 
 **One descriptor for the pack and the plan.** The plan must describe the operand with the same
-modes in the same order, with the same labels, extents and strides, as the pack descriptor. The
-key contains no labels. With `imd_pack` that is harmless, because the addresses in X decide which
+modes in the same order, with the same extents and strides, as the pack descriptor. The label
+numbers may differ: they are matched by mode position (§6b.11), one to one and with the same
+classes (kept, contracted, batch), so one pack of B serves both operands of
+V(a c b d) = B(a c Q) B(b d Q). The key contains no labels. With `imd_pack` that is harmless, because the addresses in X decide which
 element is which. Without X nothing does: pack X(a, b, k) with strides (1, 2, 4) in pieces, plan
 with X(b, a, k) and the same strides, and for equal extents of a and b the keys match while a and
 b are exchanged. **The library cannot detect this, and the result is a wrong finite number.**
