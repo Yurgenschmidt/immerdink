@@ -16,7 +16,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "spec"))
 import harness as hz  # noqa: E402
+import oracle as o  # noqa: E402
 
 LIMB_CRT = 8
 DEFAULTS = {(8, 9): 1, (9, 0): 1 | 2 | 4 | LIMB_CRT | 16 | 32 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768}   # keep equal to kSeqClasses in src/host/seq_config.hpp (tests/test_seq_table.cpp checks the same rows without a GPU)
@@ -43,12 +45,17 @@ def main():
          (("A", [16, 32], [1, 3]), ("B", [24, 32], [2, 3]), ("C", [16, 24], [1, 2]))}
     st, plan = lib.plan_create(T["A"], T["B"], T["C"], 8)
     assert st == "SUCCESS", st
+    # a pack handle must carry the same set: imd_pack runs KL too, and its bytes are the same under every set, so only this readback sees a pack left on the baseline
+    st, pack = lib.pack_create(hz.make_pack_desc(o.PackDesc(o.Desc([16, 32], hz.dense([16, 32]), [1, 3]), 8, "RN", o.ORDER_AUTO, [3], [])))
+    assert st == "SUCCESS", st
     bad = []
     try:
         lib.set_seq(-1)
         if os.environ.get("IMD_TEST_SEQ") in (None, ""):
             if lib.plan_seq(plan) != want_default:
                 bad.append(f"default set {lib.plan_seq(plan)}, expected {want_default} on sm_{major.value}{minor.value}")
+            if lib.pack_seq(pack) != want_default:
+                bad.append(f"default set of a pack {lib.pack_seq(pack)}, expected {want_default} on sm_{major.value}{minor.value}")
         # every combination of the bits 1 E1, 2 Q1, 4 F1, 16 klwarp, 32 klload, 64 klshape, 128 k5fin that is a set (Q1 needs E1, 128 needs F1; bit 8 is a class
         # default only) is forced and read back (issue 23); the KL bits and k5fin are kernel twins like Q1 / F1, so a build without the twins forces E1 and 0 only
         mask = 1 if args.no_seq_twins else 1 | 2 | 4 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768   # 256 klf64 (needs 16), 512 kllong, 1024 O1 (needs 1), 2048 fq (needs 1024), 4096 klcs, 8192 k5ro (needs 128), 16384 kff64, 32768 kfaff (issue 21)
@@ -58,8 +65,8 @@ def main():
             valid_sets += [b | kf for b in list(valid_sets) for kf in (16384, 32768, 49152)]
         for bits in valid_sets:
             lib.set_seq(bits)
-            if lib.plan_seq(plan) != bits or lib.get_seq() != bits:
-                bad.append(f"forced {bits}: the plan reports {lib.plan_seq(plan)}, the hook {lib.get_seq()}")
+            if lib.plan_seq(plan) != bits or lib.pack_seq(pack) != bits or lib.get_seq() != bits:
+                bad.append(f"forced {bits}: the plan reports {lib.plan_seq(plan)}, the pack {lib.pack_seq(pack)}, the hook {lib.get_seq()}")
         # rejected: Q1 without E1, k5fin without F1, bit 8, the twins' bits in a build without them, out of range
         rejected = [2, 6, 8, 9, 10, 13, 15, 18, 24, 114, 128, 129, 130, 136, 140, 144, 145, 255, 256, 512 | 256, 1024, 1024 | 2, 1024 | 512, 2048, 2049, 2048 | 439, 2048 | 1024, 8192, 8193, 8192 | 4, 8192 | 3895, 65536, 65536 | 8119, 65536 | 16384, 16384 | 8192, -2]
         if args.no_seq_twins:
@@ -108,6 +115,7 @@ def main():
     finally:
         lib.set_k5_crt(-1)
         lib.set_seq(int(os.environ["IMD_TEST_SEQ"]) if os.environ.get("IMD_TEST_SEQ") not in (None, "") else -1)
+        lib.pack_destroy(pack)
         lib.plan_destroy(plan)
     if bad:
         print("FAIL")

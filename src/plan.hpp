@@ -194,6 +194,7 @@ void test_k5_fin_counts(bool reset, int64_t* out);
 
 // The execution data of a plan (api.cpp), for the test hooks; nullptr for a null plan.
 const ExecPlan* exec_of(imd_plan_t plan);
+const ExecPlan* exec_of_pack(imd_pack_t pack);  // the launch data of imd_pack
 
 // A pack handle as plan creation's analysis sees it (api.cpp): its labels by position and its
 // lowering. The handle must be non-null and outlive the PackSource.
