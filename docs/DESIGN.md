@@ -2578,6 +2578,12 @@ removes both needs: X is encoded **piece** by piece, each from a small buffer, a
 contraction runs from the packed bytes alone. The agreement with the caller is
 docs/NOTES-82.md. The packed format, the key and the existing functions do not change.
 
+Words used here: a **mode** is one dimension of a tensor and its **label** the index name; the
+**execution mode** is the plan option EMULATE or DIRECT (native FP64). A **row** is all
+contracted elements of one combination of kept indices; σ is its power-of-two scale and k̂ its
+stored length, k rounded up to 16 or 64. **K5** is the kernel that turns residues back into FP64
+outputs. An operand is **in-line** when the contraction encodes it itself, else **packed**.
+
 **Functions.** The header gets them when they are implemented.
 ```c
 /* immerdink_host.h */
@@ -2588,17 +2594,19 @@ typedef struct {
   const int64_t* extent;    /* length per mode                                               */
   const int64_t* stride;    /* elements, any sign: the piece's own FP64 buffer               */
 } imd_piece_t;
-enum { IMD_PIECE_OK = 0, IMD_PIECE_INVALID = 1, IMD_PIECE_CUTS_K = 2, IMD_PIECE_NOT_A_RUN = 3 };
+enum { IMD_PIECE_OK = 0, IMD_PIECE_INVALID = 1, IMD_PIECE_CUTS_K = 2, IMD_PIECE_NOT_A_RUN = 3,
+       IMD_PIECE_PACK = 4 };  /* 4: the pack descriptor itself is refused; status says why   */
 typedef struct {
   uint32_t struct_size;     /* in                                                            */
   int32_t  status, reason;  /* as returned; IMD_PIECE_*                                      */
   int32_t  mode;            /* CUTS_K, NOT_A_RUN: a mode that must be complete, else -1      */
   int64_t  first_row, rows; /* the rows λ·r + ρ of the pack that the piece fills             */
   uint64_t ws_bytes;        /* workspace of imd_pack_piece; 0 for an empty piece             */
-  int64_t* legal_start;     /* in: NULL or rank entries, filled for CUTS_K and NOT_A_RUN with */
-  int64_t* legal_extent;    /*     the smallest legal piece that contains the request        */
 } imd_piece_layout_t;
-imd_status_t imd_pack_piece_layout(const imd_pack_desc_t*, const imd_piece_t*, imd_piece_layout_t* out);
+/* legal_start, legal_extent: NULL, or arrays of rank entries. For CUTS_K and NOT_A_RUN they get
+ * the smallest legal piece that contains the request; otherwise they are not written. */
+imd_status_t imd_pack_piece_layout(const imd_pack_desc_t*, const imd_piece_t*, imd_piece_layout_t* out,
+                                   int64_t* legal_start, int64_t* legal_extent);
 imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t*, const imd_piece_t*,   /* NULL: begin */
                                          const imd_perf_request_t*, const imd_perf_calib_t*, imd_perf_t* out);
 /* immerdink.h */
@@ -2622,6 +2630,13 @@ share an address, two different row orders can have equal keys. `imd_pack_begin`
 after merging repeated labels → INVALID_VALUE **[spec: KeyFixesRows]**. `imd_pack` does not need
 this and keeps accepting such tensors. The strides of a piece's own buffer are free.
 
+**One descriptor for the pack and the plan.** The plan must describe the operand with the same
+modes in the same order, with the same labels, extents and strides, as the pack descriptor. The
+key contains no labels. With `imd_pack` that is harmless, because the addresses in X decide which
+element is which. Without X nothing does: pack X(a, b, k) with strides (1, 2, 4) in pieces, plan
+with X(b, a, k) and the same strides, and for equal extents of a and b the keys match while a and
+b are exchanged. **The library cannot detect this, and the result is a wrong finite number.**
+
 **`imd_pack_begin`** sets the flag of every row to 2 ("never packed") and zeros the bytes that
 belong to no row (alignment gaps and the tail). It is required before every fill, also a refill:
 without it a forgotten piece keeps the old rows with good flags **[spec: MissingMarked]**.
@@ -2633,11 +2648,14 @@ rows, and no other byte **[spec: OwnRowsOnly]**. `X` points to the first element
 The orders of the labels, k̂ and the distance between planes (b·r·k̂) are those of the whole
 pack, never of the piece. Checks, in order:
   1. a NULL `pack`, `piece` or array, `struct_size`, rank, X's strides → INVALID_VALUE;
-  2. the range → INVALID_VALUE; CUTS_K or NOT_A_RUN → NOT_SUPPORTED;
-  3. an empty piece or pack → SUCCESS; otherwise NULL `X`, `packed` or `ws` → INVALID_VALUE;
-  4. ALIASING: the piece's buffer, `ws` and the whole packed range, pairwise;
-  5. MISALIGNED (as `imd_pack`);
-  6. `packed_bytes` below the whole pack, or `ws_bytes` below the piece's → INSUFFICIENT_WORKSPACE.
+  2. the range, and §5 row 5 (int64 overflow) on the piece's merged strides and address span →
+     INVALID_VALUE;
+  3. an empty piece or pack → SUCCESS, nothing touched, whatever its other ranges are;
+  4. CUTS_K or NOT_A_RUN → NOT_SUPPORTED;
+  5. NULL `X`, `packed` or `ws` → INVALID_VALUE;
+  6. ALIASING: the piece's buffer, `ws` and the whole packed range, pairwise;
+  7. MISALIGNED (as `imd_pack`);
+  8. `packed_bytes` below the whole pack, or `ws_bytes` below the piece's → INSUFFICIENT_WORKSPACE.
 
 After `begin` and pieces that cover X, the packed bytes equal those of one `imd_pack` of X, for
 every order of the pieces and with repeats **[spec: CoveredIsPack; oracle: test (14)]**.
@@ -2647,9 +2665,9 @@ non-zero bytes beyond the size the library knows → NOT_SUPPORTED. The output s
 `imd_pack_layout_t`: the library writes the fields that fit and does not read the rest.
 
 **Contracting without the data.** `data = NULL` in `imd_operand_t` is allowed for a packed
-operand of a plan whose mode is EMULATE. The mode and the slot decide this, not the extents, so
-an empty output changes nothing. It stays INVALID_VALUE for an in-line operand and for mode
-DIRECT, unless α = 0 or k = 0, where neither operand is read **[spec: IndexMap NoNullDeref]**.
+operand of a plan whose execution mode is EMULATE. Only these two facts decide it, not the
+extents, so an empty output changes nothing. It stays INVALID_VALUE for an in-line operand and in
+execution mode DIRECT, unless α = 0 or k = 0, where neither operand is read **[spec: IndexMap NoNullDeref]**.
 What an output becomes depends on the flags of its A row and B column, packed or in-line:
 
 | flags of the two sides | both `data` given | a `data` is NULL |
@@ -2660,15 +2678,17 @@ What an output becomes depends on the flags of its A row and B column, packed or
 
 NaN replaces the product: α and β then apply as usual, so the output is NaN. A 2 gives NaN even
 when the data is there: the native path could compute the value, but a forgotten piece must not
-go unnoticed. K5 therefore has to distinguish 2 from 1. **[spec: PackedOperand NoDataOutcome,
-NoMissingRead; Pipeline NoDataNotRead, CorrectPath]** A null pointer has no bytes in the
+go unnoticed. K5 therefore has to distinguish 2 from 1; today it only tests for zero. **[flags 0
+and 1: spec PackedOperand NoDataOutcome, NoMissingRead; Pipeline NoDataNotRead, CorrectPath. Flag
+2 without data: spec PackPieces Outcome. Flag 2 with data: oracle test (14) only]** A null pointer has no bytes in the
 ALIASING check, so C may use the memory X had **[spec: pos_nodata_reuse,
 neg_witness_reuse_tile]**.
 
 **What the caller orders** (by stream or event), in addition to §6b.7: filling a piece's buffer
 before the piece, and the piece before the buffer or its workspace is reused; `begin` before
-every piece; pieces that share a row one after the other; every piece before any contraction
-that reads the pack; every such contraction before the next `begin`. Pieces without a common row
+every piece of its fill; pieces that share a row one after the other; `begin` and every piece
+before any contraction that reads the pack; every earlier call on the packed buffer before the
+next `begin`, also the pieces of a fill that was given up. Pieces without a common row
 may run at the same time on several streams, each with its own workspace. Each of these edges is
 necessary, and with all of them no output is a wrong number **[spec: PackPieces OrderSpec
 NeverWrong, Outcome]**. `begin` protects against a forgotten piece, **not against a race**: a

@@ -2639,6 +2639,16 @@ def test_pieces():
                        for p, (q, ref) in enumerate(zip(got, plain)))
             st["both"] += 1
 
+    # an empty piece is legal whatever its other ranges are; the overflow rule on its own strides
+    pd = o.PackDesc(o.Desc([3, 4, 5], [1, 3, 12], [1, 2, 3]), 3, "RN", o.ORDER_AUTO, [3], [])
+    assert o.piece_layout(pd, [0, 0, 1], [3, 0, 2]) == (0, 0, 0)
+    buf = bytearray(o.pack_lower(pd).pack_bytes)
+    try:
+        o.pack_piece(o.Tensor([], 0, o.Desc([3, 4, 5], [1, 2**62, 3], [1, 2, 3])), pd, [0] * 3, buf)
+        raise AssertionError("overflowing piece strides accepted")
+    except o.InvalidValue:
+        pass
+
     # X whose elements share addresses: imd_pack accepts it, the piece calls refuse it
     Xs = o.Desc([2, 2, 3], [3, 3, 1], [1, 2, 3])
     pd = o.PackDesc(Xs, 3, "RN", o.ORDER_AUTO, [3], [])

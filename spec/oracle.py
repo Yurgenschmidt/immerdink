@@ -1334,12 +1334,15 @@ def pack_piece(P: Tensor, pd: PackDesc, start, out: bytearray, fmt=None):
     v = _piece_parent(pd, fmt)
     if P.desc.label != pd.tensor.label:
         raise InvalidValue("piece labels")
-    first, rows, _ = piece_layout(pd, start, P.desc.extent, fmt)
-    if rows == 0:
-        return
     ext, st = {}, {}
     for e, s, l in zip(P.desc.extent, P.desc.stride, P.desc.label):
         ext[l], st[l] = e, st.get(l, 0) + s
+    if not P.desc.empty() and (any(abs(s) > INT64_MAX for s in st.values()) or sum(
+            abs(s) * (e - 1) for e, s in zip(P.desc.extent, P.desc.stride)) > INT64_MAX):
+        raise InvalidValue("row 5: the piece's stride or span")
+    first, rows, _ = piece_layout(pd, start, P.desc.extent, fmt)
+    if rows == 0:
+        return
     vrow, vk = (_x_vec([(ext[l], st[l]) for l in labs])
                 for labs in (v.order["R"] + v.order["L"], v.order["K"]))
     plan = Plan(pd.N, v.k, pd.rounding)

@@ -43,7 +43,8 @@ EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
     Lay,   \* [shapes: set of [e: extents of R \o L, nr: labels in R, k], kal, nal, N, mut]
-    Ord,   \* [rows: row of each piece slot, fills, strm, bufs, ws, drop, skip, begin, early]
+    Ord,   \* [rows: row of each piece slot, fills, strm, bufs, ws, drop, skip, begin, early,
+           \*  nocon: fills that no contraction reads]
     Keys   \* [ext: set of extent sequences, str: set of strides, rule: BOOLEAN]
 
 VARIABLES
@@ -196,7 +197,7 @@ Cat(f, a, z) == IF a > z THEN <<>> ELSE SlotOps(f, a) \o Cat(f, a + 1, z)
 \* early: the contraction is issued before the last slot of its fill
 FillOps(f) ==
     LET n == Len(Ord.rows)
-        c == <<[op |-> "con", f |-> f, t |-> 0]>>
+        c == IF f \in Ord.nocon THEN <<>> ELSE <<[op |-> "con", f |-> f, t |-> 0]>>
         b == IF Ord.begin THEN <<[op |-> "begin", f |-> f, t |-> 0]>> ELSE <<>>
     IN b \o (IF Ord.early THEN Cat(f, 1, n - 1) \o c \o Cat(f, n, n) ELSE Cat(f, 1, n) \o c)
 RECURSIVE Fills(_)
@@ -220,7 +221,12 @@ Edge(n, i, j) ==                                      \* j, issued earlier, must
       [] n = "same_row"    -> a.op = "piece" /\ b.op = "piece" /\ Ord.rows[a.t] = Ord.rows[b.t]
       [] n = "piece>con"   -> a.op = "con" /\ b.op = "piece"
       [] n = "con>begin"   -> a.op = "begin" /\ b.op = "con"
-EdgeNames == {"begin>piece", "copy>piece", "piece>copy", "ws", "same_row", "piece>con", "con>begin"}
+      \* not implied by the others: a fill may send no piece at all ...
+      [] n = "begin>con"   -> a.op = "con" /\ b.op = "begin"
+      \* ... and a fill may be abandoned before any contraction reads it
+      [] n = "piece>begin" -> a.op = "begin" /\ b.op = "piece"
+EdgeNames == {"begin>piece", "copy>piece", "piece>copy", "ws", "same_row", "piece>con", "con>begin",
+              "begin>con", "piece>begin"}
 Pred(i) == {j \in 1..i-1 : \/ Strm(Ops[j]) = Strm(Ops[i])
                            \/ \E n \in EdgeNames \ Ord.drop : Edge(n, i, j)}
 Finished(i) == pc[i] = Steps(Ops[i])
@@ -273,7 +279,7 @@ OrderSpec == OrderInit /\ [][OrderNext \/ (OrderDone /\ UNCHANGED vars)]_vars /\
 NeverWrong == \A f \in 1..Ord.fills, p \in Rows : out[f][p] # "wrong"
 \* rows whose last slot was issued before the contraction are exact, the others NaN
 Late(f, p) == LastSlot(f, p) = 0 \/ (Ord.early /\ LastSlot(f, p) = Len(Ord.rows))
-Outcome == OrderDone => \A f \in 1..Ord.fills, p \in Rows : out[f][p] = IF Late(f, p) THEN "nan" ELSE "exact"
+Outcome == OrderDone => \A f \in (1..Ord.fills) \ Ord.nocon, p \in Rows : out[f][p] = IF Late(f, p) THEN "nan" ELSE "exact"
 OrderTermination == <>OrderDone
 \* witnesses (expected to fail)
 Running(i) == pc[i] > 0 /\ ~Finished(i)
