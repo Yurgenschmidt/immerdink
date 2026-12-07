@@ -160,6 +160,8 @@ class Library:
             self.lib.imd_test_get_seq.restype = C.c_int
             self.lib.imd_test_plan_seq.argtypes = [C.c_void_p]
             self.lib.imd_test_plan_seq.restype = C.c_int
+            self.lib.imd_test_pack_seq.argtypes = [C.c_void_p]
+            self.lib.imd_test_pack_seq.restype = C.c_int
             # Issue 22: the Hopper (wgmma) K4 backend (src/test_hooks.cpp)
             self.lib.imd_test_set_k4_backend.argtypes = [C.c_int]
             self.lib.imd_test_set_k4_backend.restype = C.c_int
@@ -300,6 +302,10 @@ class Library:
     def plan_seq(self, plan):
         """The sequence set the plan's launches run now (the forced one, else the device class's)."""
         return self.lib.imd_test_plan_seq(plan)
+
+    def pack_seq(self, pack):
+        """The sequence set imd_pack runs with this handle now (the forced one, else the device class's)."""
+        return self.lib.imd_test_pack_seq(pack)
 
     def set_seq(self, bits=-1):
         """Issue 21: the instruction-sequence set of later calls (1 E1 emitter, 2 Q1 quantize, 4 F1 finish, 16 klwarp, 32 klload, 64 klshape, 128 k5fin, 256 klf64, 512 kllong, 1024 O1, 2048 fq, 4096 klcs, 8192 k5ro, 16384 kff64, 32768 kfaff; -1 the device class's)."""

@@ -52,7 +52,7 @@ cudaError_t kernel_occupancy_w(int32_t kernel, int32_t w, int32_t* out);
 cudaError_t kernel_versions(int32_t kernel, int32_t w, int32_t* binary, int32_t* ptx);
 // The same for the launches without an IMD_PERF_KERNEL_* id (index 0 .. kExtraKernels - 1; cudaErrorInvalidValue
 // beyond). Their failing_kernel id in imd_device_info_t is IMD_PERF_KERNEL_COUNT + index.
-constexpr int32_t kExtraKernels = 21;  // 14..20: the HWGEMM modules (hwgemm.hpp hw_kernel_versions)
+constexpr int32_t kExtraKernels = 23;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions)
 cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx);
 
 // K0 (contract.cu): write the p.vec_count scatter vectors to `vec` from p.vec_desc, on
@@ -194,6 +194,7 @@ void test_k5_fin_counts(bool reset, int64_t* out);
 
 // The execution data of a plan (api.cpp), for the test hooks; nullptr for a null plan.
 const ExecPlan* exec_of(imd_plan_t plan);
+const ExecPlan* exec_of_pack(imd_pack_t pack);  // the launch data of imd_pack
 
 // A pack handle as plan creation's analysis sees it (api.cpp): its labels by position and its
 // lowering. The handle must be non-null and outlive the PackSource.
