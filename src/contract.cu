@@ -2828,12 +2828,15 @@ cudaError_t versions_of(Kernel kernel, int32_t* binary, int32_t* ptx) {
 }
 }  // namespace
 
-// Issue 23: the k5fin kernels exist only in a build with the sequence twins; without them the shipped K5 stands in (same module, same code version).
-template <bool Bfast>
+// Issue 23: the k5fin kernels, and (Ro, issue 21 k5ro) their FP64-finish twins, exist only in a build with the sequence
+// twins; without them the shipped K5 stands in (same module, same code version).
+template <bool Bfast, bool Ro = false>
 cudaError_t k5f_versions(int32_t* binary, int32_t* ptx) {
   constexpr int N = imd::constants::kNMin;
 #ifndef IMD_NO_SEQ_TWINS
-  if constexpr (Bfast) return versions_of(k5f_crt_bfast<N>, binary, ptx);
+  if constexpr (Bfast && Ro) return versions_of(k5r_crt_bfast<N>, binary, ptx);
+  else if constexpr (Ro) return versions_of(k5r_crt_n<N, 4>, binary, ptx);
+  else if constexpr (Bfast) return versions_of(k5f_crt_bfast<N>, binary, ptx);
   else return versions_of(k5f_crt_n<N, 4>, binary, ptx);
 #else
   if constexpr (Bfast) return versions_of(k5_crt_bfast<N>, binary, ptx);
@@ -2859,6 +2862,8 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 11: return versions_of(k23_pack_cap<2, 1>, binary, ptx);  // issue 21: the E1 K2/K3 instance held to 4 CTAs per SM
     case 12: return k5f_versions<true>(binary, ptx);   // issue 23: the k5fin K5 kernels (one n and one batch-fastest instance; same module as the shipped K5)
     case 13: return k5f_versions<false>(binary, ptx);
+    case 14: return k5f_versions<true, true>(binary, ptx);    // issue 21 k5ro: the FP64-finish twins of 12 and 13 (same module)
+    case 15: return k5f_versions<false, true>(binary, ptx);
     default: return cudaErrorInvalidValue;
   }
 }
