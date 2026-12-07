@@ -1,0 +1,39 @@
+# Calibration sweep of IMD_HWGEMM, the native FP64 tensor-core GEMM (issue 75, DESIGN §6i.5), for
+# H100 / H200; fitted by bench/hw_fit.py. Cases hwv_* are the hold-out: measured, never fitted.
+# The standard shapes also run cuBLAS DGEMM and cuTENSOR FP64 (compared per card). N is unused by
+# this mode; one value keeps one record per variant.
+# name | einsum spec (row-major operands) | extents | methods | N list | extra imd_bench args
+hw_occ     | ik,jk->ij | i=64,j=64,k=64                   | occupancy | 8 |
+# --- in place (no pack): squares, then short k (DRAM-limited) and few tiles (idle SMs)
+hw_sq512   | ik,jk->ij | i=512,j=512,k=512                | imd | 8 | --mode hwgemm --reps 200 --max-seconds 1
+hw_sq1024  | ik,jk->ij | i=1024,j=1024,k=1024             | imd,dgemm,cutensor | 8 | --mode hwgemm --reps 200 --max-seconds 1
+hw_sq2048  | ik,jk->ij | i=2048,j=2048,k=2048             | imd,dgemm,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hw_sq4096  | ik,jk->ij | i=4096,j=4096,k=4096             | imd,dgemm,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1 --k-slab 0,1024,256
+hw_sq8192  | ik,jk->ij | i=8192,j=8192,k=8192             | imd,dgemm,cutensor | 8 | --mode hwgemm --reps 20 --max-seconds 2
+hw_k16     | ik,jk->ij | i=8192,j=8192,k=16               | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hw_k48     | ik,jk->ij | i=8192,j=8192,k=48               | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hw_k128    | ik,jk->ij | i=8192,j=8192,k=128              | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hw_bigk    | ik,jk->ij | i=1024,j=1024,k=32768            | imd | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_skinny  | ik,jk->ij | i=16384,j=64,k=2048              | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hw_few     | ik,jk->ij | i=300,j=300,k=4096               | imd | 8 | --mode hwgemm --reps 200 --max-seconds 1
+# --- batches in place
+hw_b256    | lik,ljk->lij | l=1024,i=256,j=256,k=256      | imd,dgemm,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hw_b64     | lik,ljk->lij | l=8192,i=64,j=64,k=64         | imd,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1
+# --- one operand packed, both packed, scattered C; slabs separate the launch cost
+hw_pa1k    | kil,jkl->ij | i=1024,j=1024,k=16,l=64        | imd,cutensor | 8 | --mode hwgemm --reps 200 --max-seconds 1
+hw_pa4k    | kil,jkl->ij | i=4096,j=4096,k=64,l=64        | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1 --k-slab 0,1024,256
+hw_par4k   | kali,jkl->aij | a=64,i=64,j=4096,k=64,l=64   | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_pab2k   | kil,kjl->ij | i=2048,j=2048,k=32,l=64        | imd,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1 --vec generate,resident
+hw_pthin   | kil,jkl->ij | i=16384,j=64,k=64,l=64         | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+# k = 18 is packed as 32: the only fitted case where a pack writes more than it reads
+hw_podd    | kil,jkl->ij | i=16384,j=2048,k=2,l=9         | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hw_cc      | kjbc,kiac->abij | i=16,j=16,k=16,a=96,b=96,c=96 | imd,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1 --k-slab 0,512
+hw_bpack   | ikl,kjl->ijl | i=256,j=256,k=256,l=256       | imd,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1
+# --- hold-out
+hwv_sq3000 | ik,jk->ij | i=3000,j=3000,k=3000             | imd,dgemm,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hwv_sq6144 | ik,jk->ij | i=6144,j=6144,k=6144             | imd,dgemm,cutensor | 8 | --mode hwgemm --reps 20 --max-seconds 1
+hwv_k80    | ik,jk->ij | i=6000,j=10000,k=80              | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hwv_b200   | lik,ljk->lij | l=500,i=200,j=300,k=400       | imd,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1
+hwv_pa3k   | kil,jkl->ij | i=3000,j=3000,k=50,l=60        | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1 --k-slab 0,512
+hwv_cc2    | kjbc,kiac->abij | i=20,j=20,k=20,a=110,b=110,c=110 | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hwv_bpack  | ikl,kjl->ijl | i=200,j=400,k=300,l=100       | imd,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1

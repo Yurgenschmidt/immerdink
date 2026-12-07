@@ -83,6 +83,10 @@ if(Python3_FOUND)
   add_test(NAME hwgemm_perf
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hw_perf.py"
                    --host-lib "$<TARGET_FILE:immerdink_host>")
+  # issue #75: bench/hw_fit.py recovers known IMD_HWGEMM parameters from bench/sweep_hw_calib.txt. CPU only.
+  add_test(NAME bench_hw_fit_selftest
+           COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/bench/test_hw_fit.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
   # DESIGN v1.8 §6c: the performance model (calibration, features, rank). CPU only.
   add_test(NAME host_perf
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_host.py"
