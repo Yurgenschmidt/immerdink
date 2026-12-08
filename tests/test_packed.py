@@ -76,10 +76,19 @@ def packing_arg(descs):
     return arr, keep
 
 
-def device_pack(lib, cuda, od, data_want, pX, name, stream=None):
+def long_row_kl(seq, N):
+    """The one KL launch {(E, Kb): 1} of imd_pack under sequence set `seq` for rows of more than two chunks, k contiguous and the operand 16-byte
+    aligned: 4 values per thread; Kb bit 0 klwarp (16), 1 direct loads (kllong, 512), 2 klf64 (256), 3 klcs (4096: only with the other three, N <= 16)."""
+    kb = (1 if seq & 16 else 0) | (2 if seq & 512 else 0) | (4 if seq & 256 else 0)
+    return {(4, kb | (8 if kb == 7 and N <= 16 and seq & 4096 else 0)): 1}
+
+
+def device_pack(lib, cuda, od, data_want, pX, name, stream=None, long_rows=False):
     """imd_pack_create + imd_pack on the GPU into a guarded buffer; every byte == the
-    oracle's; no allocation; 2 launches (0 for an empty pack). Returns (handle, device
-    allocation, pack_bytes); the packed bytes start at alloc + GUARD."""
+    oracle's; no allocation; 2 launches (0 for an empty pack). `long_rows`: imd_pack must run
+    the long-row KL kernel of its sequence set (long_row_kl; the bytes cannot show which
+    kernel ran). Returns (handle, device allocation, pack_bytes); the packed bytes start at
+    alloc + GUARD."""
     desc = hz.make_pack_desc(od)
     st, h = lib.pack_create(desc)
     if st != "SUCCESS":
@@ -94,6 +103,8 @@ def device_pack(lib, cuda, od, data_want, pX, name, stream=None):
         cuda.memset(dP, 0xA5, pb + 2 * GUARD)
         cuda.memset(dW, 0x5A, pw + 2 * GUARD)
     try:
+        if long_rows and lib.has_test_hooks:
+            lib.kl_launch_counts(reset=True)
         allocs, launches = lib.alloc_count(), lib.launch_count()
         st = lib.pack(h, pX, dP.value + GUARD, pb, dW.value + GUARD if pw else None, pw, stream)
         if st != "SUCCESS":
@@ -102,6 +113,10 @@ def device_pack(lib, cuda, od, data_want, pX, name, stream=None):
             raise Fail(f"{name}: imd_pack allocated")
         if launches is not None and lib.launch_count() - launches != (2 if pb else 0):
             raise Fail(f"{name}: imd_pack launched {lib.launch_count() - launches} kernels")
+        if long_rows and lib.has_test_hooks:
+            seq, seen = lib.pack_seq(h), lib.kl_launch_counts(reset=True)
+            if seen != long_row_kl(seq, od.N):
+                raise Fail(f"{name}: KL launches {seen} under set {seq}, expected {long_row_kl(seq, od.N)}")
         cuda.sync()
         got = np.empty(pb + 2 * GUARD, dtype=np.uint8)
         cuda.download(got, dP)
@@ -137,9 +152,10 @@ def check_packed_bytes(cuda, dP, pb, data_want, name):
 
 def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, rounding="RN",
                     mode=o.EMULATE, which="A", order="desc_for", rng=None, verbose=False,
-                    full=True):
+                    full=True, long_rows=False):
     """One packed contraction on the GPU vs the oracle (see the module doc). `full`: every
-    vec mode, fused-path variant and K4 configuration (else the production rule only)."""
+    vec mode, fused-path variant and K4 configuration (else the production rule only).
+    `long_rows`: see device_pack."""
     rng = rng or random.Random(0)
     lens = [tc.buffer_for(d)[0] for d in (A, B, Cd)]
     for n_el in lens:
@@ -184,7 +200,7 @@ def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, 
         for x in (0, 1):
             if ods[x] is not None:
                 handles[x], dPs[x], pbs[x] = device_pack(lib, cuda, ods[x], datas[x], (pA, pB)[x],
-                                                         f"{name} [pack {'AB'[x]}]")
+                                                         f"{name} [pack {'AB'[x]}]", long_rows=long_rows)
         emulated = kind == "GEMM"
         fmodes = (-1, 0, 1, 2, 3) if (full and lib.has_test_hooks and emulated) else (-1,)
         if tc.QUICK:
@@ -359,7 +375,7 @@ def suite_packed(lib, cuda, verbose):
         return o.Desc(ext, tc.layout(rng, ext, order=order, neg=neg, pad=pad), lab)
 
     def run(name, A, B, Cd, which="AB", order="desc_for", N=9, rounding="RN", alpha=1.0,
-            beta=0.0, kind="phi", nonfinite=False, g=0, mode=o.EMULATE):
+            beta=0.0, kind="phi", nonfinite=False, g=0, mode=o.EMULATE, long_rows=False):
         TA, TB = tc.gen(rng, A.extent, kind), tc.gen(rng, B.extent, kind)
         if nonfinite:
             tc.inject(rng, TA, 0.02)
@@ -368,7 +384,7 @@ def suite_packed(lib, cuda, verbose):
             for od in ([order] if isinstance(order, str) else order):
                 run_packed_case(lib, cuda, f"{name} [{w} {od}]", A, B, Cd, TA, TB,
                                 tc.gen(rng, Cd.extent, "uniform"), alpha, beta, N, g, rounding,
-                                mode, w, od, rng, verbose)
+                                mode, w, od, rng, verbose, long_rows=long_rows)
 
     m, n, k, b = 5, 7, 19, 3
     both = ("A", "B", "AB")
@@ -402,10 +418,11 @@ def suite_packed(lib, cuda, verbose):
         which=both, order="auto", N=9, nonfinite=True)
     run("long k, 520-row B (KL along rows)", T([3, 2100], [I, K]), T([2100, 520], [K, J]), T([3, 520], [I, J]),
         which=both, order="auto", N=9)
-    # rows of more than two KL chunks (k_hat > 8192, k contiguous): imd_pack's long-row kernel (E = 4; with sm_90's pack bits, set 57271, Kb 15)
+    # rows of more than two KL chunks (k_hat > 8192, k contiguous): imd_pack's long-row kernel (E = 4; with sm_90's pack bits, set 57271, Kb 15),
+    # asserted from the launch counter
     for N_long in (8, 14):
         run(f"k = 8300 (KL long rows), N={N_long}", T([3, 8300], [I, K]), T([2, 8300], [J, K]), T([3, 2], [I, J]),
-            which="AB", order="auto", N=N_long, nonfinite=True)
+            which="AB", order="auto", N=N_long, nonfinite=True, long_rows=True)
     # m = n = 1, b = 3300, g = N = 20: 66000 batches (the K4 batch split) over pack planes
     run("kl,kl->l (b=3300)", T([3, 3300], [K, L]), T([3, 3300], [K, L]), T([3300], [L]),
         which="AB", order="auto", N=20, kind="uniform")
