@@ -245,7 +245,9 @@
 (* packed models use EMULATE / DIRECT only, see the ASSUME at the end).    *)
 (* Claims: every claim above in HWGEMM mode, plus InPlaceExact (the in-    *)
 (* place / affine-store address formula reproduces off_X on the whole      *)
-(* box), InPlaceUnitStride, HwAffineNoWs (fully affine: workspace 0).      *)
+(* box), InPlaceUnitStride, HwAffineNoWs (fully affine: workspace 0),      *)
+(* HwOrderExact (the row orders HWGEMM takes from an operand: HwOrders),   *)
+(* HwPairExact (the columns stored in pairs are neighbours in C).          *)
 (* HWGEMM rules a negative model drops:                                    *)
 (*  "AffineNoUnit"     in place without a unit stride (the layout guessed  *)
 (*                     from the smaller stride, assumed to be 1)           *)
@@ -253,6 +255,8 @@
 (*                     its first mode's stride                             *)
 (*  "HwGemmKappa"      the kappa >= T policy also applied in HWGEMM        *)
 (*  "HwGemmLimitNoK"   row 5 for HWGEMM without k <= GemmMax               *)
+(*  "HwOrderStaleFuse" a reordered row group keeps its old fused modes     *)
+(*  "HwOrderK"         K reordered like the rows                           *)
 (*  "HwGemmWsPadN"     PB sized with n̂ = ceil_Q(n) rows instead of n       *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, Bags, TLC
@@ -671,8 +675,64 @@ HwView(oi) ==
          bs |-> [X \in Tens |-> IF oi.fused["L"] = <<>> THEN 0 ELSE oi.fused["L"][1].s[X]],
          needVec |-> ~A.aff \/ ~B.aff \/ ~C.aff \/ ~bAff]
 
+\* IMD_HWGEMM's row orders (DESIGN §6i.2 "Row orders"). The lowering sorts
+\* I and J by C's strides, so an operand whose rows are contiguous in its OWN
+\* order can look permuted, and would be packed. The order of I and of J is
+\* free (OrderIndependent; it does not change the order in which a sum's
+\* products are added), so HWGEMM takes the operand's own order (|s_X|,
+\* |s_C|, position) exactly when that makes the operand affine. C is then
+\* stored through its scatter vectors, rebuilt in the new order. For J
+\* only if HwColumnsOK: a tile stores 64 or 128 neighbouring columns, and if
+\* C's neighbours are p columns apart, most stores write one element of a
+\* 32-byte sector. That costs about 6 times a packed element, on b m n
+\* elements (a share min(p, 64) / 64 of them), against a pack of b n k. K and
+\* L keep the lowering's order: K's decides the bits.
+\* Drop "HwOrderStaleFuse": the new order without new fused modes (the
+\* scatter vectors stay in the old order). Drop "HwOrderK": K is reordered
+\* like the rows.
+WithOrd(oi, g, o) ==
+    LET ok2(t) == \A X \in Car[g] : oi.ms[X, o[t]] = oi.ms[X, o[t - 1]] * oi.ext[o[t - 1]]
+        S    == {t \in 1..Len(o) : t = 1 \/ ~ok2(t)}
+        st0  == SortBy(S, [t \in S |-> <<t>>])
+        ns   == Len(st0)
+        last(j) == IF j < ns THEN st0[j + 1] - 1 ELSE Len(o)
+        md(t) == [X \in Tens |-> oi.ms[X, o[t]]]
+    IN  [oi EXCEPT !.ord[g] = o,
+                   !.unf[g] = [t \in 1..Len(o) |-> [e |-> oi.ext[o[t]], s |-> md(t)]],
+                   !.fused[g] = IF Drop = "HwOrderStaleFuse" THEN @ ELSE
+                      [j \in 1..ns |->
+                         [e |-> ProdOver(st0[j]..last(j), [t \in 1..Len(o) |-> oi.ext[o[t]]]),
+                          s |-> md(st0[j])]]]
+OperandOrd(oi, od, X, g) ==
+    SortBy(oi.grp[g], [l \in oi.grp[g] |->
+        <<Abs(oi.ms[X, l]), Abs(oi.ms["C", l]), 0, FirstPos(od, l)>>])
+\* Columns j, j + 1 (j even) are neighbours in C: J's first mode over C has
+\* stride 1 and an even extent, or no mode after it.
+HwPair(oi) == LET f == HwFm(oi, "C", "J") IN
+              f # <<>> /\ f[1][2] = 1 /\ (Len(f) = 1 \/ f[1][1] % 2 = 0)
+\* oi: the lowering's orders; o: the operand's order of J. fl: the label of J
+\* with C's smallest stride, p: the product of the extents ahead of it in o.
+\* Without a unit stride in J (batch fastest, or a gap) there is no neighbour
+\* to lose.
+HwColumnsOK(oi, o) ==
+    LET fl == oi.ord["J"][1]
+        at == CHOOSE t \in DOMAIN o : o[t] = fl
+        p  == ProdOver(1..(at - 1), [t \in DOMAIN o |-> oi.ext[o[t]]])
+    IN  Abs(oi.ms["C", fl]) # 1 \/ p = 1 \/ 3 * oi.m * Min(p, 64) <= 32 * oi.k
+HwReorder(oi, od, X, g) ==
+    LET t == WithOrd(oi, g, OperandOrd(oi, od, X, g)) IN
+    IF /\ ~HwAcc(oi, X, g, "K").aff /\ HwAcc(t, X, g, "K").aff
+       /\ g = "I" \/ HwColumnsOK(oi, t.ord["J"])
+    THEN t ELSE oi
+HwOrders(oi, od) ==
+    LET r == HwReorder(HwReorder(oi, od, "A", "I"), od, "B", "J")
+    IN  IF Drop = "HwOrderK" THEN WithOrd(r, "K", OperandOrd(r, od, "B", "K")) ELSE r
+\* The orders a call of this mode runs in.
+RunsHw(oi, mode) == mode = "HWGEMM" /\ oi.b * oi.m * oi.n # 0 /\ oi.k # 0 /\ oi.grp["K"] # {}
+ModeOrd(oi, od, mode) == IF RunsHw(oi, mode) THEN HwOrders(oi, od) ELSE oi
+
 LowerP(d, mode, sw, od, pks) ==
-    LET oi   == OrdInfo(d, sw, od, pks)
+    LET oi   == ModeOrd(OrdInfo(d, sw, od, pks), od, mode)
         labs == oi.labs  ext == oi.ext  grp == oi.grp  sz == oi.sz
         m == oi.m  n == oi.n  k == oi.k  b == oi.b  kh == oi.kh  nh == oi.nh
         ord == oi.ord  unf == oi.unf  fused == oi.fused
@@ -792,7 +852,7 @@ LowerP(d, mode, sw, od, pks) ==
          pg |-> pg, pread |-> pread, gatherEq |-> gatherEq, keyEq |-> oi.keyEq,
          slotKey |-> oi.slotKey, packKey |-> oi.packKey, partnerOnly |-> oi.partnerOnly,
          orderAgree |-> oi.orderAgree, mis |-> oi.mis,
-         hw |-> nv, hwA |-> hwA, hwB |-> hwB, inExact |-> inExact]
+         hw |-> nv, hwPair |-> HwPair(oi), hwA |-> hwA, hwB |-> hwB, inExact |-> inExact]
 
 -----------------------------------------------------------------------------
 (* Einsum reference (DESIGN §1).                                          *)
@@ -901,7 +961,7 @@ SizedCells(u, mode) == SizedCellsP(u, mode, {})
 \* lowering's orders: imd_workspace_size builds the same HwView), every
 \* EMULATE region 0. NOOP / SCALE / DIRECT as in SizedCellsP.
 HwCells(d) ==
-    LET u == PDims(d)  nv == HwView(OrdInfoTop(d, NoPk)) IN
+    LET u == PDims(d)  nv == HwView(ModeOrd(OrdInfoTop(d, NoPk), d, "HWGEMM")) IN
     [r \in RegNames |-> CASE r = "vec" -> IF nv.needVec THEN RegCells(u, r) ELSE 0
                           [] r = "PA"  -> IF nv.A.aff THEN 0 ELSE RegCells(u, r)
                           [] r = "PB"  -> IF nv.B.aff THEN 0 ELSE RegCells(u, r)
@@ -1374,10 +1434,13 @@ StatusCorrect ==
 \* fixed key (see CanonicalOrderExact). The "larger operand" is recomputed
 \* here from the post-swap m, n. (D1: not for the classes whose order a
 \* pack fixes, low.adopted; see AdoptedOrderExact.)
+\* (HWGEMM's reordered row groups are exempt here and in the next claim:
+\* HwOrderExact states their order.)
+HwMoved == IF low.kind = "HWGEMM" THEN {g \in {"I", "J"} : low.ord[g] # low.ord15[g]} ELSE {}
 CanonicalOrderSorted ==
     ok => LET bigX == IF low.m >= low.n THEN "A" ELSE "B"
               keyT(g) == IF g = "K" THEN bigX ELSE "C"
-          IN  \A g \in Grps \ low.adopted : \A t \in 1..(Len(low.ord[g]) - 1) :
+          IN  \A g \in Grps \ (low.adopted \cup HwMoved) : \A t \in 1..(Len(low.ord[g]) - 1) :
                 Abs(MS(low.d, keyT(g), low.ord[g][t]))
                   <= Abs(MS(low.d, keyT(g), low.ord[g][t + 1]))
 
@@ -1403,7 +1466,7 @@ CanonicalOrderExact ==
               lt(u, v) == \E t \in DOMAIN u : u[t] < v[t] /\ \A r \in 1..(t - 1) : u[r] = v[r]
           IN  \A g \in Grps :
                 /\ {low.ord[g][t] : t \in DOMAIN low.ord[g]} = low.grp[g]
-                /\ g \notin low.adopted =>
+                /\ g \notin low.adopted \cup HwMoved =>
                      \A t \in 1..(Len(low.ord[g]) - 1) :
                         lt(kk(g, low.ord[g][t]), kk(g, low.ord[g][t + 1]))
 
@@ -1457,7 +1520,7 @@ SwapMakesJFastest ==
             fl == desc.C.l[CHOOSE p \in S : TRUE]
         IN  Member(desc, fl) \in {{"A", "C"}, {"B", "C"}} =>
               /\ fl \in low.grp["J"]
-              /\ "J" \notin low.adopted =>
+              /\ "J" \notin low.adopted \cup HwMoved =>
                    /\ low.ord["J"][1] = fl
                    /\ Abs(low.vec["C", "J"][1] - low.vec["C", "J"][0]) = MinS(desc)
 
@@ -1557,6 +1620,44 @@ InPlaceUnitStride ==
         \A X \in Tens : low.hw[X].aff =>
             LET u == IF low.hw[X].lay = "ROW" THEN low.hw[X].fk ELSE low.hw[X].fr
             IN  u = <<>> \/ (Len(u) = 1 /\ u[1][2] = 1)
+
+\* DESIGN §6i.2 "Row orders". K and L keep the lowering's order. A row group
+\* leaves it only for an operand that is then in place. No operand that some
+\* order of its rows makes affine is packed (for J: if the column rule holds
+\* for every p; a reordered J obeys it, p read off C's scatter vector), so sorting
+\* by the operand's strides is enough and no search is needed. Affine is
+\* stated here on the strides, without HwAcc: the K modes fuse over X to one
+\* stride, the rows to another, both >= 0, one of them 1 (or a group empty).
+HwOrderExact ==
+    (ok /\ low.kind = "HWGEMM") =>
+      LET s(X, l) == MS(low.d, X, l)
+          chain(X, o) == \A t \in 2..Len(o) : s(X, o[t]) = s(X, o[t - 1]) * low.ext[o[t - 1]]
+          aff(X, o, q) == /\ chain(X, o) /\ chain(X, q)
+                          /\ o # <<>> => s(X, o[1]) >= 0
+                          /\ q # <<>> => s(X, q[1]) >= 0
+                          /\ o = <<>> \/ q = <<>> \/ s(X, o[1]) = 1 \/ s(X, q[1]) = 1
+          perms(S) == {f \in [1..Cardinality(S) -> S] : \A x, y \in DOMAIN f : x # y => f[x] # f[y]}
+      IN  /\ \A g \in {"K", "L"} : low.ord[g] = low.ord15[g]
+          /\ \A w \in {<<"A", "I">>, <<"B", "J">>} :
+               LET X == w[1]  g == w[2]  q == low.ord15["K"] IN
+               /\ low.ord[g] # low.ord15[g] => low.hw[X].aff /\ ~aff(X, low.ord15[g], q)
+               /\ g = "J" /\ low.ord[g] # low.ord15[g] =>
+                     LET v == low.vec["C", "J"]
+                         P == {j \in 1..(low.n - 1) : Abs(v[j] - v[0]) = 1}
+                     IN  P = {} \/ LET p == CHOOSE x \in P : \A y \in P : x <= y IN
+                                   p = 1 \/ 3 * low.m * Min(p, 64) <= 32 * low.k
+               /\ (g = "I" \/ 3 * low.m * low.n <= 32 * low.k) =>
+                     (low.hw[X].aff <=> \E o \in perms(low.grp[g]) : aff(X, o, q))
+
+\* The paired store's condition: whenever it is claimed, every pair of
+\* columns (j, j + 1), j even, is adjacent in C.
+HwPairExact ==
+    (ok /\ low.kind = "HWGEMM" /\ low.hwPair) =>
+        \A j \in 0..(low.n - 2) : j % 2 = 0 => low.vec["C", "J"][j + 1] = low.vec["C", "J"][j] + 1
+
+\* Expected to FAIL (witness models): a call whose I (J) order is the operand's.
+HwGemmNoReorderI == ~(ok /\ "I" \in HwMoved)
+HwGemmNoReorderJ == ~(ok /\ "J" \in HwMoved)
 
 \* NOTES-HWGEMM §4.2 "Fully affine A, B and C ... workspace 0".
 HwAffineNoWs ==
@@ -1731,13 +1832,13 @@ ASSUME Drop \in {"none", "Extents", "RepeatC", "COnly", "CStride", "Aliasing",
                  "PackPartnerOnly", "PackOrderCheck",
                  \* IMD_HWGEMM
                  "AffineNoUnit", "AffineMultiMode", "HwGemmKappa", "HwGemmLimitNoK",
-                 "HwGemmWsPadN"}
+                 "HwGemmWsPadN", "HwOrderStaleFuse", "HwOrderK"}
 ASSUME Packing \in {"none", "A", "B", "AB"} /\ PackEnum \in {"plan", "classes", "strides", "all"}
 \* imd_contract_packed's execute-time checks are not modelled here: a packed
 \* model uses default execute arguments (workspace far away and large enough).
 \* HWGEMM with int8 packs (accepted and ignored, as DIRECT) is not
-\* enumerated: whether a HWGEMM plan adopts the pack's orders is open
-\* (see HwCells: sizing assumes it does not).
+\* enumerated: a HWGEMM plan checks the packs' keys and then runs as if they
+\* were not there, in its own orders (DESIGN §6i.1; HwCells sizes it so).
 ASSUME Packing # "none" =>
           \A x \in Execs : x.mode # "HWGEMM" /\ x.nul = {} /\ x.wsp[1] = "far" /\ x.dws >= 0
                            /\ x.mis = [X \in Tens |-> 0]

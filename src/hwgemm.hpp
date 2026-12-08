@@ -79,6 +79,7 @@ struct HwOwnCall {
   double* C = nullptr;
   int64_t c_si = 0, c_sj = 0, c_bstride = 0;                 // affine C
   const int64_t *c_row = nullptr, *c_col = nullptr, *c_bat = nullptr;  // non-null: vectors
+  bool c_pair = false;  // columns (j, j + 1), j even, are neighbours in C (HwView::c_pair)
   double alpha = 1.0, beta = 0.0;
   int32_t tile = -1;
 };
@@ -106,8 +107,8 @@ imd_status_t hwgemm_pack(const HwPackCall& c, cudaStream_t stream);
 // bit comparison against stage 1's CUTLASS GemmUniversal); 0 (default): GemmUniversal.
 int& hw_own_override();
 // Test hook (imd_test_set_hw_own_vec2): 1 (default) lets the own kernel's epilogue store a
-// thread's two adjacent C columns as one 16-byte store when C is affine with unit column
-// stride (hw_own.cuh); 0: element-wise stores (the A/B timing; the values are the same).
+// thread's two C columns as one 16-byte store when they are neighbours in memory (HwView::c_pair,
+// hw_own.cuh); 0: element-wise stores (the A/B timing; the values are the same).
 bool& hw_own_vec2();
 
 // Device-status coverage (issue 18 D4, src/device_state.cpp): the code versions of one kernel

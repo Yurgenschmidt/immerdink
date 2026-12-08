@@ -84,6 +84,34 @@ CASES = [
      True, "GENERATE"),
     ("pack_b_swapped", "ik,jk->ji", dict(i=9, j=4, k=33), (None, [3, 12], None), (False, True),
      True, "GENERATE"),
+    # Row orders (DESIGN §6i.2). Default strides: the last index is the fastest. A holds its rows as
+    # (b, i, a), C as (i, b, a): A is contiguous in its own order, so it is read in place.
+    ("order_rows", "kaib,jk->abij", dict(k=7, a=2, i=3, b=5, j=4), None, (False, False), True,
+     "GENERATE"),
+    # both operands' free indices permuted in C: rows and columns reordered, nothing packed
+    ("order_both", "kaib,kcjd->abicdj", dict(k=70, a=2, i=3, b=5, c=2, j=3, d=2), None,
+     (False, False), True, "GENERATE"),
+    # Columns. C's fastest index is a, so the GEMM's B is the caller's A (rows b fastest, then a): in
+    # that order C's neighbours are p = 2 columns apart. Read in place while 3 m p <= 32 k, that is
+    # 6 c <= 224; packed beyond.
+    ("order_cols_37", "abk,ck->cba", dict(a=3, b=2, k=7, c=37), None, (False, False), True,
+     "GENERATE"),
+    ("order_cols_38", "abk,ck->cba", dict(a=3, b=2, k=7, c=38), None, (True, False), True,
+     "GENERATE"),
+    # p counts up to 64: b = 100, k = 7 gives 192 c <= 224, so c = 1 only
+    ("order_cols_p100", "abk,ck->cba", dict(a=3, b=100, k=7, c=1), None, (False, False), True,
+     "GENERATE"),
+    ("order_cols_p100_2", "abk,ck->cba", dict(a=3, b=100, k=7, c=2), None, (True, False), True,
+     "GENERATE"),
+    # d is the fastest index of both A and C (p = 1): in place for any m
+    ("order_cols_p1", "abdk,ck->cbad", dict(a=3, b=2, d=4, k=7, c=500), None, (False, False), True,
+     "GENERATE"),
+    # no unit stride among C's columns (the batch index l is C's fastest): nothing to lose
+    ("order_cols_batch", "lck,labk->cbal", dict(l=2, a=3, b=2, k=7, c=500), None, (False, False),
+     True, "GENERATE"),
+    # ring: K is split around free indices in both operands; no order of the rows helps
+    ("order_ring", "kjbc,kiac->abij", dict(k=3, c=4, a=5, b=6, i=2, j=3), None, (True, True), True,
+     "GENERATE"),
     ("pack_a_resident", "ik,jk->ij", dict(i=5, j=6, k=7), ([2, 10], None, None), (True, False),
      True, "RESIDENT"),
     ("scatter_resident", "ik,jk->ij", dict(i=5, j=6, k=7), (None, None, [14, 2]), (False, False),

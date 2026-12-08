@@ -326,6 +326,9 @@ imd_status_t imd::detail::pack_desc_for(const imd_tensor_t* A, const imd_tensor_
     if (const imd_status_t st = imd::detail::analyze(A, B, C, options, sel, &an);
         st != IMD_STATUS_SUCCESS)
       return st;
+    // A pack is for the emulated GEMM: its orders are the canonical ones, not HWGEMM's (§6i.2).
+    if (const imd_status_t st = imd::detail::lower(*A, *B, *C, &an.lowered); st != IMD_STATUS_SUCCESS)
+      return st;
     const imd::detail::Lowered& lw = an.lowered;
     const imd_tensor_t& X = operand == 0 ? *A : *B;
     const imd_tensor_t& P = operand == 0 ? *B : *A;

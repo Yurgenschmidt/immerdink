@@ -377,8 +377,9 @@ with mode EMULATE) and is not proposed here.
   per shape is a deliverable.
 - **Q6 (Eric, 2026-11-16):** rename the mode to `IMD_HWGEMM` and keep FP32 in view (§4.6):
   `struct_size`, `dtype` and `compute` go into the same `imd_options_t` break as `k_slab`.
-- **Q5 (reviewer: defer):** reusable FP64 packs later; HWGEMM accepts and ignores int8 packs
-  like DIRECT.
+- **Q5 (reviewer: defer):** reusable FP64 packs later; HWGEMM accepts and ignores int8 packs.
+  Their row, K and batch orders are ignored too (DESIGN §6i.1): a native plan given packs is the
+  plan without them.
 - **§4.5 (reviewer: sound in intent, with changes 1–6).**
 
 ## 7. Plan and gates
