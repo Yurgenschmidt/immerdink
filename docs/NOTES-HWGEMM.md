@@ -235,8 +235,8 @@ blocks; "width 8" walks C in strips of 8 tile columns, "width 1" is the plain or
 | 4096³ | H100 | 52.7 / 53.1 | 49.5 / 50.2 | 50.0 / 50.6 | 95 / 95 % |
 | 4096³ | H200 | 46.4 / 47.0 | 44.7 / 44.8 | 45.0 / 45.4 | 97 / 97 % |
 
-- **Prediction and why it was wrong.** Predicted 0 to +3 %, from the bytes saved against the HBM
-  bandwidth. Bandwidth is not the limiter at 8192³; power is. On H100 the rate per MHz hardly changes with
+- **Prediction and why it was wrong.** Predicted 0 to +3 %, because cuBLAS's own launches show a plain
+  grid without strips, so the order did not look like its advantage. That overlooked power, which is the limiter at 8192³. On H100 the rate per MHz hardly changes with
   the order, and the clock rises (TN 1605 → 1725 MHz): data that is not fetched again from HBM leaves more
   power for the cores (inferred; HBM traffic was not counted).
 - **Width.** 4 and 8 are within 3 % of each other; 8 is the better or equal one on most shapes. Width 2 gives little.
