@@ -88,7 +88,7 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 Layout is a speed choice, never a requirement. ehrenfest2 should be able to optimize it, but cannot always guarantee a good one, and its support for choosing layouts may come later.
 
 - immerdink accepts any strides of a piece buffer. The packed bytes do not depend on them.
-- Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. Exactly: the contracted indices form one block with stride 1, in the order the pack uses for them, and the piece starts at a 16-byte aligned address. On an H200, the contiguous layout saved 20 to 28 % of building and reading the two forms of V (three plans measured); H100 is not measured yet.
+- Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. Exactly: the contracted indices form one block with stride 1, in the order the pack uses for them, and the piece starts at a 16-byte aligned address. In three plans, the contiguous layout saved 20 to 28 % of the time to build and read the two forms of V on an H200, and 21 to 28 % on an H100 (two of the plans cut smaller there, to fit its memory).
 - The piece buffer may have another layout than the tensor, so one good layout there is enough, where ehrenfest2 can produce it.
 - With the H200 table, the time prediction tells the two layouts apart, so that a planner can choose.
 
