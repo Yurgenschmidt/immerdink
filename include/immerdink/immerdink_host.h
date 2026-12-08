@@ -72,7 +72,8 @@ extern "C" {
                                       imd_perf_calib_for_device, imd_perf_marks,
                                       IMD_PERF_MARK_*;
                                   18: packing in pieces (§6b.12, issue 82): imd_piece_t,
-                                      imd_pack_piece_layout, IMD_PIECE_* */
+                                      imd_pack_piece_layout, IMD_PIECE_*,
+                                      imd_perf_predict_pack_piece */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -846,6 +847,15 @@ IMD_API imd_status_t imd_perf_predict(const imd_tensor_t* A, const imd_tensor_t*
 IMD_API imd_status_t imd_perf_predict_pack(const imd_pack_desc_t* desc,
                                            const imd_perf_request_t* request,
                                            const imd_perf_calib_t* calib, imd_perf_t* out);
+
+/* Host API 18 (DESIGN §6b.12): predicted imd_pack_piece of one piece, or with piece NULL
+ * imd_pack_begin. Status: that of imd_pack_piece_layout (begin: of imd_pack_layout, and
+ * INVALID_VALUE for a tensor whose elements share addresses). pack_bytes: the whole pack's;
+ * pack_ws_bytes: the piece's workspace. An empty piece: no phases, time 0. Each piece is a launch of
+ * its own, so the sum over the pieces is the time of a fill that runs on one stream. */
+IMD_API imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t* desc, const imd_piece_t* piece,
+                                                 const imd_perf_request_t* request,
+                                                 const imd_perf_calib_t* calib, imd_perf_t* out);
 
 /* Host API 17 (DESIGN §6c.11): the marks of a prediction made with `calib` (NULL: the default one):
  * APPROXIMATE, OTHER_KERNELS and NOT_MEASURED. prediction NULL: those of the calibration alone.

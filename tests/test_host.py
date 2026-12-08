@@ -26,6 +26,7 @@ Suites:
 import argparse
 import itertools
 import ctypes as C
+import dataclasses
 import math
 import os
 import random
@@ -2618,6 +2619,54 @@ def suite_perf_sm90(cal):
     return count + 15
 
 
+def check_piece_predictions(cal):
+    """DESIGN §6b.12, imd_perf_predict_pack_piece: a piece costs what KL costs on its rows alone,
+    partly filled waves included; begin is one launch."""
+    h200 = host.Calibration.load(os.path.join(ROOT, "src/host/calib/h200_sm90.calib"))
+    # X(l, i, j, c, k): rows i, j, batch l, contracted c, k; contiguous, across rows, split
+    ext = (3, 40, 12, 8, 500)
+    for st in ((1920000, 48000, 4000, 500, 1), (240000, 6000, 1, 12, 480000 * 3), (1, 1500, 60000, 720000, 3)):
+        for N, (cname, c) in itertools.product((8, 14), (("4090", cal), ("h200", h200))):
+            what = f"piece prediction {st} N={N} {cname}"
+            X = host.Desc(ext, st, (9, 1, 2, 3, 4))
+            ps = host.PackSpec(X, N, "RN", "GIVEN", (4, 3), (9,), (2, 1))   # j fastest, then i, then l
+            whole, pack = host.predict_pack_piece(ps, (0,) * 5, ext, st, calib=c), host.predict_pack(ps, calib=c)
+            if whole.phase("pack KL") != pack.phase("pack KL") or whole.phase("call") != pack.phase("call") or \
+                    not whole.phase("pack prep").time_s <= pack.phase("pack prep").time_s or \
+                    (whole.pack_bytes, whole.pack_ws_bytes) != (pack.pack_bytes, pack.pack_ws_bytes):
+                raise Fail(f"{what}: one whole piece {whole}, imd_pack {pack}")
+            for start, e in (((1, 8, 0, 0, 0), (1, 16, 12, 8, 500)), ((2, 5, 3, 0, 0), (1, 1, 7, 8, 500)),
+                             ((1, 0, 0, 0, 0), (2, 40, 12, 8, 500))):
+                got = host.predict_pack_piece(ps, start, e, st, calib=c)
+                alone = host.predict_pack(dataclasses.replace(ps, tensor=host.Desc(e, st, X.label)), calib=c)
+                lay = host.pack_piece_layout(ps, start, e, st)
+                if [q.name for q in got.phases] != ["pack prep", "pack KL", "call"] or \
+                        got.phase("pack KL") != alone.phase("pack KL") or got.pack_bytes != pack.pack_bytes or \
+                        got.pack_ws_bytes != lay.ws_bytes or not 0 < got.time_s < pack.time_s:
+                    raise Fail(f"{what}: {start} {e}: {got}, alone {alone}")
+            b = host.predict_pack_begin(ps, calib=c)
+            if [q.name for q in b.phases] != ["pack prep", "call"] or b.kernel_launches != 1 or \
+                    b.pack_ws_bytes != 0 or b.pack_bytes != pack.pack_bytes or not 0 < b.time_s < whole.time_s:
+                raise Fail(f"{what}: begin {b}")
+    # H200, 132 SMs, rows of 3 x 4096 values: one block per SM and row, so 132 rows fill a wave
+    ps = host.PackSpec(host.Desc((1320, 12288), (12288, 1), (1, 3)), 8, contracted=(3,))
+    kl = {r: sum(host.predict_pack_piece(ps, (i, 0), (min(r, 1320 - i), 12288), calib=h200).phase("pack KL").time_s
+                 for i in range(0, 1320, r)) for r in (1320, 264, 132, 110)}
+    if not (close(kl[264], kl[1320], 1e-12) and close(kl[132], kl[1320], 1e-12) and
+            close(kl[110], 1.2 * kl[1320], 1e-12)):
+        raise Fail(f"piece prediction: waves {kl}")
+    empty = host.predict_pack_piece(ps, (5, 0), (0, 12288))
+    if empty.status != "SUCCESS" or empty.phases or empty.time_s != 0 or empty.pack_ws_bytes != 0:
+        raise Fail(f"piece prediction: empty {empty}")
+    shared = host.PackSpec(host.Desc((4, 5), (1, 1), (1, 3)), 8, contracted=(3,))
+    for got, want in ((host.predict_pack_piece(ps, (0, 0), (8, 100)), "NOT_SUPPORTED"),
+                      (host.predict_pack_piece(ps, (1319, 0), (2, 12288)), "INVALID_VALUE"),
+                      (host.predict_pack_piece(shared, (0, 0), (4, 5)), "INVALID_VALUE"),
+                      (host.predict_pack_begin(shared), "INVALID_VALUE"), (host.predict_pack(shared), "SUCCESS")):
+        if got.status != want:
+            raise Fail(f"piece prediction: {got.status}, want {want}")
+
+
 def suite_perf(args):
     host.load(args.host_lib)
     os.environ["IMMERDINK_HOST_LIB"] = args.host_lib
@@ -2873,6 +2922,7 @@ def suite_perf(args):
     if [q.name for q in pp.phases] != ["pack prep", "pack KL", "call"] or \
             pp.pack_bytes != lay.pack_bytes or pp.pack_ws_bytes != lay.pack_ws_bytes:
         raise Fail(f"predict_pack: {pp}")
+    check_piece_predictions(cal)
     # --- rank: exact footprints, budget, order --------------------------------------------
     n_rank = 0
     for spec, ext in (("ik,jk->ij", dict(i=2048, j=1000, k=3000)),

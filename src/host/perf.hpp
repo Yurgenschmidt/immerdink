@@ -50,6 +50,12 @@ IMD_HOST_INTERNAL void perf_contract_phases(const Analysis& an, const ExecPlan& 
 IMD_HOST_INTERNAL void perf_pack_phases(const PackLowered& pl, const imd_perf_calib_t& cal,
                                         PerfPhases* out);
 
+// The phases of imd_pack_begin, and of imd_pack_piece of a SUCCESS piece (none for an empty pack or piece).
+IMD_HOST_INTERNAL void perf_pack_begin_phases(const PackLowered& pl, const imd_perf_calib_t& cal,
+                                              PerfPhases* out);
+IMD_HOST_INTERNAL void perf_pack_piece_phases(const PieceLowered& pc, const imd_perf_calib_t& cal,
+                                              PerfPhases* out);
+
 // log2 T(N), exactly from the §2 table (not floor(log2 T)).
 IMD_HOST_INTERNAL double perf_log2_T(int N);
 
