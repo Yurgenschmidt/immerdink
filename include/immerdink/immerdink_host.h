@@ -629,8 +629,9 @@ IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
 enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
        IMD_PERF_MARK_OTHER_CARD = 2,    /* the table was measured on another card               */
        IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
-       IMD_PERF_MARK_NOT_MEASURED = 8   /* a phase of the prediction uses rates that were not
-                                           measured on the table's card                         */ };
+       IMD_PERF_MARK_NOT_MEASURED = 8   /* with the sm90 class: a phase of class pack, k4_*, direct
+                                           or beta, whose rates come from another card (K0's few
+                                           microseconds do not set it)                          */ };
 /* The shipped table for a card: the H200 table for compute capability 9.0 (H100, H200), else the
  * default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
  * functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or
@@ -840,7 +841,8 @@ typedef struct {
   int32_t packed;            /* bit 0 / bit 1: the caller's A / B packed (imd_pack_desc_for) */
   int32_t status;            /* plan-time status (imd_lowering / imd_lowering_packed)        */
   int32_t feasible;          /* 1: SUCCESS and total_bytes <= budget                         */
-  int32_t k4_config;         /* predicted K4 configuration                                   */
+  int32_t k4_config;         /* predicted K4 configuration (sm90 class: that of the mma.sync
+                                launches, if any; a request that forces it has no wgmma)     */
   int32_t dispatch;          /* IMD_DISPATCH_*                                               */
   double time_s;             /* the rank key: contract_s + pack_s / reuse                    */
   double contract_s;         /* imd_perf_predict                                             */

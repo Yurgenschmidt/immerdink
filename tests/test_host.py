@@ -2341,6 +2341,7 @@ def suite_perf_sm90(cal):
     for cc, sms, name, hopper, want in (
             ((9, 0), 132, "NVIDIA H100 80GB HBM3", True, {"APPROXIMATE", "OTHER_CARD"}),
             ((9, 0), 132, "NVIDIA H200 NVL", True, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H200", True, {"APPROXIMATE", "OTHER_CARD"}),
             ((8, 9), 128, "NVIDIA GeForce RTX 4090", False, set()),
             ((8, 9), 80, "NVIDIA GeForce RTX 4080", False, {"OTHER_CARD"}),
             ((12, 0), 170, "NVIDIA GeForce RTX 5090", False, {"OTHER_CARD"})):
@@ -2442,7 +2443,7 @@ def suite_perf_sm90(cal):
             raise Fail(f"sm90: mma.sync phase for {(b, m, n, k, N, g, pack_b)}")
         # (4) marks
         mk = host.perf_marks(p, calib=h200)
-        measured = not any(q.cls == "pack" for q in p.phases)
+        measured = not any(q.cls == "pack" or q.cls.startswith("k4_") for q in p.phases)
         if mk != ({"APPROXIMATE"} if measured else {"APPROXIMATE", "NOT_MEASURED"}):
             raise Fail(f"sm90 marks {mk}")
         seen |= {"mma" if mma else "wgmma", "groups" if g < N else "all", "pack" if pack_b else "inline"}
@@ -2482,7 +2483,48 @@ def suite_perf_sm90(cal):
     if host.perf_marks(calib=old) != {"APPROXIMATE", "OTHER_KERNELS"} or host.perf_marks() or \
             host.predict(d, N=8, calib=old) != host.predict(d, N=8, calib=h200):
         raise Fail("sm90.kernels mismatch")
-    return count + 4
+    # (7) the phases that use another card's rates are marked; K0 alone does not count
+    for kw in (dict(mode="DIRECT"), dict(alpha_zero=True), dict(k4_config=0)):
+        if "NOT_MEASURED" not in host.perf_marks(host.predict(d, N=8, calib=h200, **kw), calib=h200):
+            raise Fail(f"sm90: {kw} not marked NOT_MEASURED")
+    # (8) the keys shared with the other classes act on the sm90 phases too
+    def with_keys(**kv):
+        return host.Calibration.from_values(h200.meta, h200.params, extra={**h200.extra, **{
+            k.replace("__", "."): v for k, v in kv.items()}})
+    d2 = (host.Desc((1500, 2000), (2000, 1), (1, 3)), host.Desc((1500, 2000), (2000, 1), (2, 3)),
+          host.Desc((1500, 1500), (1500, 1), (1, 2)))
+    kl = {}
+    for drop in (0.0, 1.0):
+        c = with_keys(warm__l2_bytes=1e9, warm__l2byte=1e-4, warm__kl_drop=drop)
+        kl[drop] = [host.predict(d2, N=8, calib=c, cache=s).phase("KL A").time_s for s in ("COLD", "REPEAT")]
+    if not (kl[0.0][1] < kl[0.0][0] and kl[1.0][1] == kl[1.0][0] == kl[0.0][0]):
+        raise Fail(f"sm90: warm.kl_drop {kl}")
+    pw = with_keys(power__cap_w=560.0, power__clock_eff_mhz=1980.0, power__clock_min_mhz=1200.0, power__alu_pj=5.0)
+    ps = host.PackSpec(host.Desc((2000, 12800), (12800, 1), (1, 3)), 8, contracted=(3,))
+    if not host.predict_pack(ps, calib=pw).power_w > 0:
+        raise Fail("sm90: no encode energy")
+    # (9) hand-built structs: what is accepted can be written and read back
+    def accepted(change):
+        c = host.Calibration.parse(text)
+        change(c._raw)
+        try:
+            t = c.format()
+        except host.ImmerdinkError:
+            return False
+        return bytes(host.Calibration.parse(t)._raw) == bytes(c._raw)
+    f1 = host.Calibration.parse(text)
+    f1._raw.format = 1
+    if host.predict(d, N=8, calib=f1).status != "INVALID_VALUE":
+        raise Fail("sm90 rates accepted in a format-1 struct")
+    if not accepted(lambda r: setattr(r, "sm90_kernels", 1000000)):
+        raise Fail("sm90_kernels = 1000000 does not round trip")
+    for what, change in (("kernels", lambda r: setattr(r, "sm90_kernels", 1000001)),
+                         ("format 1", lambda r: setattr(r, "format", 1)),
+                         ("band", lambda r: r.band_class[15].__setitem__(0, 0.0)),
+                         ("rate", lambda r: r.param.__setitem__(94, -1.0))):
+        if accepted(change):
+            raise Fail(f"sm90: accepted a struct with a wrong {what}")
+    return count + 15
 
 
 def suite_perf(args):

@@ -1942,6 +1942,8 @@ there is no budget option (BENCHMARKS "Residue-group size g" gives the speed sid
   `warm.kl_drop` (§6c.9), but `param[IMD_PERF_PARAM_KL_DROP_SLOT]` (= 95, the last of the 96
   slots, unused before) is now meaningful: a caller that builds an `imd_perf_calib_t` by hand
   must zero `param` (memset the struct), or a stray value in that slot is read as the key.
+  **[v1.22]** The same holds for slots 90 to 94, the optional class `sm90` (§6c.11): a stray
+  value there makes the struct invalid or selects the H100 / H200 model.
 - `imd_lowering_t` is versioned by `struct_size`: an older caller's smaller struct gets the
   fields it knows; a newer caller's larger struct keeps its unknown trailing fields
   untouched. Callers check `imd_host_api_version() >= ` the version they need.
@@ -4553,8 +4555,9 @@ takes as long as a full one):
 - **GEMM waves.** `ceil(T / S)` with `T = 2 ceil(ceil(m / 128) / 2) · ceil(n_c / 256) · z_c`: output tiles of 128 × 256,
   rows rounded to pairs, over the launch's columns n_c and batches z_c. k_c is the length of its K chunk.
 - **Which GEMM kernel.** `k4_wgmma_pick` decides per launch, as in `gemm_k4.cu`. Launches it does not serve use the
-  `k4_*` classes. A call can therefore have two phases named "K4 gemm", one per class. A request that forces a K4
-  configuration is predicted with that `mma.sync` kernel.
+  `k4_*` classes. A call can therefore have two phases named "K4 gemm", one per class: add them up. A request that
+  forces a K4 configuration is predicted with that `mma.sync` kernel, so do not feed a prediction's `k4_config` back.
+  The classes' DRAM term applies only if `wgmma` serves no launch of the call.
 - **Which encode kernel.** `fused_large` with `IMD_TABLE_SM90`. Operands it leaves to K1 + K2 keep the class `pack`.
 
 There is no clock term. Calls run at the 560 W limit at 1200 to 1500 MHz. With the measured clock the median error fell
@@ -4572,17 +4575,18 @@ hold it.
   calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
-  differs) and `NOT_MEASURED` (a phase uses rates that were not measured on that card). Nothing is refused: a marked
-  prediction is more useful to a planner than none.
+  differs) and `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
+  K0's few microseconds do not set it). Nothing is refused: a marked prediction is more useful to a planner than none.
 - **Encode time for a given layout:** `imd_perf_predict_pack` of the operand with the strides in question, phase "pack
   KL"; inside a contraction, the phases "KL A" and "KL B" of `imd_perf_predict`.
 
 **The H200 table** (`src/host/calib/h200_sm90.calib`). Encode, GEMM, CRT (`k5.byte`, `k5.op`) and short rows (`kf.byte`)
-are fitted to one H200 job. The `mma.sync` rates are those of the sm_90 tile table (NOTES-20). K0, K1 + K2, DIRECT and the
+are fitted to one H200 job. The `mma.sync` rates are those of the sm_90 tile table, measured on an H100 (NOTES-20). The
+fixed launch costs of CRT and short rows are the 4090's. K0, K1 + K2, DIRECT and the
 beta kernel were not measured: their rates are the 4090's, with memory and FP64 terms scaled by the data-sheet peaks. The
 occupancy entries are the 4090's too; only `kl8` and `kl4` matter here, and those are fixed by the kernels' launch bounds.
 
-Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median error 3.3 %, 90th percentile 6.2 %, worst
+Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median error 3.3 %, 90th percentile 6.3 %, worst
 8.2 %. The target for a first table is 10 % and 25 %. Known limits:
 - Some of these calls have the same shapes as the fit cases, and the block and tile rules were added after looking at the
   data, so this is not a blind test. H100 has not been measured; it gets the H200 table, marked `OTHER_CARD`.
@@ -4593,6 +4597,8 @@ Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median 
 
 **Tests.** `host_perf` checks the encode and GEMM phases against a transcription of this section on random shapes (both
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
+`host_perf_sm90` walks through every launch of random plans as `gemm_k4.cu` does and compares all features, bytes and
+counts.
 
 ## 6e. Hot-path planner queries from Python [v1.11]
 

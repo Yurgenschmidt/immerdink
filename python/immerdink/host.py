@@ -1175,7 +1175,8 @@ class Prediction:
     err_metric: str = "NORMWISE"
 
     def phase(self, name):
-        """The PhasePrediction with this name, or None."""
+        """The PhasePrediction with this name, or None. With an H100 / H200 table a call can
+        have two "K4 gemm" phases (DESIGN §6c.11): this is the first; sum over .phases."""
         return next((p for p in self.phases if p.name == name), None)
 
 
