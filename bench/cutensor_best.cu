@@ -8,7 +8,9 @@
 //
 // Every result is checked exactly. The inputs are products of small integers, A = f(free A) g(contracted) and
 // B = h(contracted) p(free B) (a batch index counts as free in A), so C = f p sum(g h) is an integer below
-// 2^53 and any correct summation order gives it without rounding: `wrong` must be 0.
+// 2^53 and any correct summation order gives it without rounding: `wrong` must be 0. The timing then uses random
+// data with full 52-bit fractions, as hwgemm_tune does: at the board's power limit the data decides the clock
+// (on H100, 2026-12-07, small integers ran at 62.8 TFLOPS at 4096^3 where cuBLAS on random data gave 52.7).
 //
 // Labels: the last index is the fastest (row-major), as in imd_bench. Output: CSV on stdout.
 // Build: nvcc -O3 -std=c++17 -arch=sm_90 cutensor_best.cu -lcutensor -o cutensor_best
@@ -51,6 +53,13 @@ __host__ __device__ inline int64_t value(const Tensor& t, int64_t lin) {
 }
 __global__ void k_fill(double* p, Tensor t) {
   for (int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; i < t.n; i += int64_t(gridDim.x) * blockDim.x) p[i] = double(value(t, i));
+}
+__global__ void k_random(double* p, int64_t n, unsigned long long seed) {
+  for (int64_t i = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; i < n; i += int64_t(gridDim.x) * blockDim.x) {
+    unsigned long long h = (unsigned long long)i + seed * 0x9E3779B97F4A7C15ull;      // splitmix64
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull; h = (h ^ (h >> 27)) * 0x94D049BB133111EBull; h ^= h >> 31;
+    p[i] = __longlong_as_double((long long)((h >> 12) | 0x3FF0000000000000ull)) - 1.5;
+  }
 }
 __global__ void k_check(const double* p, Tensor t, double scale, unsigned long long* wrong) {
   unsigned long long w = 0;
@@ -117,12 +126,14 @@ static void run_case(const Case& c, double seconds) {
   if (need + (size_t(1) << 30) > fr) { printf("skip,%s,not enough memory (%.1f GB free)\n", c.name, fr * 1e-9); return; }
   double *a, *b, *x; unsigned long long* wrong;
   CK(cudaMalloc(&a, A.n * 8)); CK(cudaMalloc(&b, B.n * 8)); CK(cudaMalloc(&x, C.n * 8)); CK(cudaMalloc(&wrong, 8));
-  k_fill<<<2048, 256>>>(a, A); k_fill<<<2048, 256>>>(b, B); CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
 
   struct V { std::string name; cutensorAlgo_t algo; int rank; cutensorJitMode_t jit; };
   std::vector<V> vs = {{"default", CUTENSOR_ALGO_DEFAULT, -1, CUTENSOR_JIT_MODE_NONE}, {"patient", CUTENSOR_ALGO_DEFAULT_PATIENT, -1, CUTENSOR_JIT_MODE_NONE},
                        {"default+jit", CUTENSOR_ALGO_DEFAULT, -1, CUTENSOR_JIT_MODE_DEFAULT}, {"gett+jit", CUTENSOR_ALGO_GETT, -1, CUTENSOR_JIT_MODE_DEFAULT},
                        {"tgett+jit", CUTENSOR_ALGO_TGETT, -1, CUTENSOR_JIT_MODE_DEFAULT}};
+  vs.push_back({"gett", CUTENSOR_ALGO_GETT, -1, CUTENSOR_JIT_MODE_NONE});      // rank unset: the family's own choice
+  vs.push_back({"tgett", CUTENSOR_ALGO_TGETT, -1, CUTENSOR_JIT_MODE_NONE});
+  vs.push_back({"ttgt", CUTENSOR_ALGO_TTGT, -1, CUTENSOR_JIT_MODE_NONE});
   for (int r = 0; r < 3; ++r) {
     vs.push_back({"gett" + std::to_string(r), CUTENSOR_ALGO_GETT, r, CUTENSOR_JIT_MODE_NONE});
     vs.push_back({"tgett" + std::to_string(r), CUTENSOR_ALGO_TGETT, r, CUTENSOR_JIT_MODE_NONE});
@@ -138,11 +149,13 @@ static void run_case(const Case& c, double seconds) {
       last_ws = P.ws;
       void* ws = nullptr;
       if (P.ws && cudaMalloc(&ws, P.ws) != cudaSuccess) {
+        cudaGetLastError();                                   // clear it, or the next plan's check reports it
         printf("ct,%s,%s,%s,unavailable,workspace of %.2f GB does not fit\n", c.name, v.name.c_str(), wn, P.ws * 1e-9); fflush(stdout);
         cutensorDestroyPlan(P.p); continue;
       }
       const double one = 1, zero = 0; cutensorStatus_t st = CUTENSOR_STATUS_SUCCESS;
       auto f = [&] { const cutensorStatus_t s = cutensorContract(H, P.p, &one, a, b, &zero, x, x, ws, P.ws, 0); if (s != CUTENSOR_STATUS_SUCCESS) st = s; };
+      k_fill<<<2048, 256>>>(a, A); k_fill<<<2048, 256>>>(b, B); CK(cudaGetLastError());
       CK(cudaMemset(x, 0xff, C.n * 8));
       f(); cudaError_t ce = cudaDeviceSynchronize();
       if (st != CUTENSOR_STATUS_SUCCESS || ce != cudaSuccess) {
@@ -151,9 +164,11 @@ static void run_case(const Case& c, double seconds) {
       } else {
         CK(cudaMemset(wrong, 0, 8)); k_check<<<2048, 256>>>(x, C, sum, wrong); CK(cudaGetLastError());
         unsigned long long bad; CK(cudaMemcpy(&bad, wrong, 8, cudaMemcpyDeviceToHost));
+        k_random<<<2048, 256>>>(a, A.n, 1); k_random<<<2048, 256>>>(b, B.n, 2); CK(cudaGetLastError());
         cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
         float one_ms; CK(cudaEventRecord(e0)); f(); CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1)); CK(cudaEventElapsedTime(&one_ms, e0, e1));
         const int reps = std::max(1, std::min(300, int(seconds * 1e3 / 7 / one_ms)));
+        for (int i = 0; i < reps; ++i) f();                   // reach the steady clock
         std::vector<double> t;
         for (int s = 0; s < 7; ++s) {
           CK(cudaEventRecord(e0)); for (int i = 0; i < reps; ++i) f(); CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));

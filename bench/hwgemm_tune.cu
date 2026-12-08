@@ -2,15 +2,16 @@
 //
 // bench/hwgemm_gate.cu found 89-99 % of cuBLAS on single large matrices, with 4-stage 16x8x4 kernels and
 // CUTLASS's default tile order. This program changes one setting at a time, on sm_90:
-//   tile and warp tile, stages (shared-memory buffers), DMMA instruction (16x8x4 or 16x8x8), and the
+//   tile and warp tile, stages (shared-memory buffers), and the
 //   swizzle width W (blocks are launched in strips W tiles wide, so neighbours in time share rows of A
 //   and columns of B in L2; W = 1 is the old order).
 // The cuBLAS kernel that cuTENSOR launches at 4096^3 and 8192^3 (stored nsys profiles) has tile 64x128, warps
 // 2x2 (32x64), 3 stages, 16x8x8, 254 registers without local memory, 73728 bytes of shared memory, and a
 // launch grid equal to the tile grid.
 // Not covered: 16-byte loads of A and B. CUTLASS 2.x maps FP64 tiles to threads one element at a time
-// (alignment 2 does not compile), so that needs a main loop of our own. The 16x8x8 kernels with 32x64 warps
-// spill registers here (255 registers and 24-56 bytes of local memory).
+// (alignment 2 does not compile), so that needs a main loop of our own. Nor 16x8x8: CUTLASS 2.x compiles it for
+// FP64 but computes wrong products (its iterators hand out the operands in the 16x8x4 arrangement), and with
+// 32x64 warps it spills registers. The first H100 run (job 16781910) included those rows; ignore their rates.
 //
 // Each record also gives what is needed to name the limiter: blocks per SM, registers, shared memory, and
 // the board's average power and SM clock during the timed calls. `bits` says whether C equals the first
@@ -100,8 +101,9 @@ using Epi = cutlass::epilogue::thread::LinearCombination<double, 1, double, doub
 
 __global__ void fill(double* p, size_t n, unsigned seed) {
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-    unsigned h = (unsigned)(i * 2654435761u) ^ seed; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
-    p[i] = (double)(h & 0xffffff) / (double)0x1000000 - 0.5;
+    unsigned long long h = (unsigned long long)i + seed * 0x9E3779B97F4A7C15ull;      // splitmix64
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull; h = (h ^ (h >> 27)) * 0x94D049BB133111EBull; h ^= h >> 31;
+    p[i] = __longlong_as_double((long long)((h >> 12) | 0x3FF0000000000000ull)) - 1.5;   // full 52-bit fractions
   }
 }
 __global__ void count_diff(const uint64_t* x, const uint64_t* y, size_t n, unsigned long long* out) {
@@ -156,18 +158,14 @@ using Fn = std::function<void(int, const Problem&, const Buffers&)>;
 template <bool TN> static std::vector<Fn> configs() {
   std::vector<Fn> v;
 #define ADD(...) v.push_back([](int s, const Problem& p, const Buffers& b) { Cfg<TN, __VA_ARGS__>::run(s, p, b, false); })
-  // the tile order alone, on today's kernel and on NVIDIA's configuration
+  // the tile order, per tile
   ADD(128, 128, 32, 64, 4, 4, 1); ADD(128, 128, 32, 64, 4, 4, 2); ADD(128, 128, 32, 64, 4, 4, 4); ADD(128, 128, 32, 64, 4, 4, 8);
-  ADD(64, 128, 32, 64, 8, 3, 1);  ADD(64, 128, 32, 64, 8, 3, 2);  ADD(64, 128, 32, 64, 8, 3, 4);  ADD(64, 128, 32, 64, 8, 3, 8);
-  // stages and instruction, one at a time
-  ADD(64, 128, 32, 64, 4, 4, 1);  ADD(64, 128, 32, 64, 4, 4, 4);
-  ADD(64, 128, 32, 64, 4, 3, 1);  ADD(64, 128, 32, 64, 4, 3, 4);
-  ADD(64, 128, 32, 64, 8, 4, 4);
-  ADD(128, 128, 32, 64, 8, 4, 1); ADD(128, 128, 32, 64, 8, 4, 4);
-  ADD(128, 128, 32, 64, 4, 3, 4); ADD(128, 128, 32, 64, 8, 3, 4);
-  // the other orientation, and the small tile (NVIDIA's choice after transposes)
-  ADD(128, 64, 32, 64, 8, 3, 4);
-  ADD(64, 64, 32, 32, 4, 4, 1);   ADD(64, 64, 32, 32, 8, 4, 1);   ADD(64, 64, 32, 32, 8, 4, 4);
+  ADD(64, 128, 32, 64, 4, 4, 1);  ADD(64, 128, 32, 64, 4, 4, 4);  ADD(64, 128, 32, 64, 4, 4, 8);
+  ADD(128, 64, 32, 64, 4, 4, 1);  ADD(128, 64, 32, 64, 4, 4, 8);
+  ADD(64, 64, 32, 32, 4, 4, 1);   ADD(64, 64, 32, 32, 4, 4, 4);   ADD(64, 64, 32, 32, 4, 4, 8);
+  // three stages (CUTLASS's own list), and a small tile for a small C
+  ADD(128, 128, 32, 64, 4, 3, 8); ADD(64, 128, 32, 64, 4, 3, 8);  ADD(64, 64, 32, 32, 4, 3, 1);
+  ADD(32, 32, 16, 16, 4, 4, 1);
 #undef ADD
   return v;
 }
@@ -205,8 +203,9 @@ int main(int argc, char** argv) {
   printf("device,%s,SMs=%d,cublas=%d,nvml=%d\n", prop.name, prop.multiProcessorCount, ver, nv.dev != nullptr);
   printf("part,pass,shape,layout,config,tflops,ms,spread_pct,watts,sm_mhz,blocks_per_sm,regs,smem_bytes,bits\n");
   // 1536: tile waves (144 tiles of 128x128 on 132 SMs); lowk: many tiles, short k
-  const Problem ps[] = {{"sq8192", 8192, 8192, 8192}, {"sq4096", 4096, 4096, 4096}, {"sq2048", 2048, 2048, 2048},
-                        {"sq1536", 1536, 1536, 1536}, {"sq1024", 1024, 1024, 1024}, {"lowk", 8192, 8192, 512}};
+  const Problem ps[] = {{"sq8192", 8192, 8192, 8192}, {"sq4096", 4096, 4096, 4096}, {"sq3000", 3000, 3000, 3000}, {"sq2048", 2048, 2048, 2048},
+                        {"sq1536", 1536, 1536, 1536}, {"sq1024", 1024, 1024, 1024}, {"lowk", 8192, 8192, 512},
+                        {"smallc", 256, 256, 65536}};
   for (const auto& p : ps) {
     if (p.m > largest) continue;
     run_problem<true>(h, p, passes); run_problem<false>(h, p, passes);
