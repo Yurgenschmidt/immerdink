@@ -74,7 +74,7 @@ struct HwOwn {
     int j0;                            // this launch's first column
     int tiles_n, lg_strip;             // its column tiles; HwTileOrder's strip width (log2)
     double alpha, beta;
-    bool vec2;                         // C affine with c_sj == 1 (the paired store may apply)
+    bool vec2;                         // columns (j, j + 1), j even, are neighbours in C: the paired store
   };
 
   CUTLASS_DEVICE static double store(Params const& p, double d, double c) {
@@ -121,7 +121,7 @@ struct HwOwn {
           double* const dst = p.C + ci + (p.c_col ? p.c_col[j] : j * p.c_sj);
           if (kVecStore && p.vec2 && j + 1 < p.n &&
               (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
-            // C affine with unit column stride: one 16-byte store, the same two values
+            // neighbours in memory (also through c_row / c_col): one 16-byte store, same values
             double2 o;
             if (p.beta == 0.0) {
               o.x = store(p, acc[a], 0.0), o.y = store(p, acc[a + 1], 0.0);
@@ -206,13 +206,13 @@ imd_status_t HwOwn<Arch, TB, Warp, Inst, S, LA, LB>::launch(const imd::detail::H
   p.m = static_cast<int>(c.m), p.k = static_cast<int>(c.k);  // p.n: per chunk, below
   p.k_iters = static_cast<int>((c.k + TB::kK - 1) / TB::kK);
   p.alpha = c.alpha, p.beta = c.beta;
-  p.vec2 = c.c_row == nullptr && c.c_col == nullptr && c.c_sj == 1 && imd::detail::hw_own_vec2();
+  p.vec2 = c.c_pair && imd::detail::hw_own_vec2();
   constexpr int64_t kMaxGrid = 65535;
   const int64_t tiles_m = (c.m + TB::kM - 1) / TB::kM;
   if (tiles_m > INT32_MAX / kHwStrip) return IMD_STATUS_INVALID_VALUE;  // grid.x; unreachable (§6i.6)
   // As stage 1: at most 65535 tiles of any width. Not a multiple of 128: the chunk's last
   // 128-wide tile is partial, and p.n (the chunk's end) keeps it out of the next chunk's columns.
-  constexpr int64_t col_chunk = kMaxGrid * 64;
+  constexpr int64_t col_chunk = kMaxGrid * 64;  // even, so (j, j + 1) pairs start at even columns
   static_assert(TB::kN >= 64, "a column chunk must fit 65535 tiles");
   for (int64_t z0 = 0; z0 < c.b; z0 += kMaxGrid) {
     const int64_t nb = c.b - z0 < kMaxGrid ? c.b - z0 : kMaxGrid;

@@ -31,7 +31,9 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "spec"))
 import harness as hz  # noqa: E402
+import oracle  # noqa: E402
 
 HWGEMM = 2
 DISPATCH = {0: "NOOP", 1: "EMULATE", 2: "DIRECT", 3: "SCALE", 4: "HWGEMM"}
@@ -399,6 +401,125 @@ def suite_stage2(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_orders(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Row orders (§6i.2): an operand that is contiguous in its own row order, not in C's, is read
+    in place, and C is stored through its scatter vectors. Rows, columns, both, with batches, K on
+    and off the K tile; C's first column mode even (paired 16-byte stores), odd, and not unit
+    stride. The workspace must be the vectors alone (no pack). Then INT8 packs given to a HWGEMM
+    plan: checked and ignored, whatever order they prescribe."""
+    I1, I2, I3, J1, J2, J3, K1, L = 1, 2, 3, 4, 5, 6, 7, 8
+    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    n = 0
+
+    def vec_only(name, A, B, Cd):
+        ext = {}
+        for d in (A, B, Cd):
+            ext.update(zip(d.labels, d.extent))
+        inn = [set(d.labels) for d in (A, B, Cd)]
+        size = lambda g: int(np.prod([ext[x] for x in g], dtype=np.int64))  # noqa: E731
+        b, k = size(inn[0] & inn[1] & inn[2]), size((inn[0] & inn[1]) - inn[2])
+        mn = size((inn[0] & inn[2]) - inn[1]) + size((inn[1] & inn[2]) - inn[0])
+        want = (8 * (2 * mn + 2 * k + 3 * b) + 255) // 256 * 256
+        st, ws = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+        if st != "SUCCESS" or ws != want:
+            raise Fail(f"{name}: workspace {st} {ws} bytes, want the vectors alone, {want}")
+
+    for k_ in ((64, 45) if not quick else (45,)):
+        for what, ea, ej, b_ in (("rows", (6, 5, 7), (34,), 1), ("rows, odd n", (6, 5, 7), (67,), 1),
+                                 ("rows, batch", (4, 9, 3), (6, 11), 3),
+                                 ("rows, C columns in an odd first mode", (4, 9, 3), (5, 14), 1)):
+            # A: K slowest, rows (I3 I2 I1) dense; C: rows in the order I2 I3 I1, columns gapped
+            # between the J modes so that they do not fuse
+            i1, i2, i3 = ea
+            A = Desc([L, K1, I1, I2, I3], [b_, k_, i1, i2, i3], strides([b_, k_, i1, i2, i3], [4, 3, 2, 1, 0]))
+            jl, je = [J1, J2][:len(ej)], list(ej)
+            B = Desc([L, K1] + jl, [b_, k_] + je, strides([b_, k_] + je, [1] + list(range(2, 2 + len(je))) + [0]))
+            ce = [b_, i1, i2, i3] + je
+            nj = len(je)
+            gap = {5: 2} if nj == 2 else {}
+            Cd = Desc([L, I1, I2, I3] + jl, ce, strides(ce, list(range(4, 4 + nj)) + [2, 3, 1, 0], gap=gap))
+            name = f"{what} {ea}x{ej}x{k_} b{b_}"
+            vec_only(name, A, B, Cd)
+            n += run_case(lib, cuda, name, A, B, Cd, ab, rng, affine=False, tiles=tiles,
+                          verbose=verbose)
+            n += run_case(lib, cuda, name + " resident", A, B, Cd, [(3.0, -2.0)], rng, affine=False,
+                          vec=hz.VEC_RESIDENT, verbose=verbose)
+        # columns: B dense in (J1 J2 J3); C's fastest is J2 (p = the extent of J1) or J1 (p = 1)
+        for what, order in (("columns, neighbours apart", [1, 0, 2]), ("columns, neighbours kept", [0, 2, 1])):
+            ej = [4, 6, 5]
+            A = Desc([I1, K1], [33, k_], [k_, 1])
+            B = Desc([J1, J2, J3, K1], ej + [k_], strides(ej + [k_], [0, 1, 2, 3]))
+            Cd = Desc([J1, J2, J3, I1], ej + [33], strides(ej + [33], order + [3]))
+            vec_only(what, A, B, Cd)
+            n += run_case(lib, cuda, f"{what} k{k_}", A, B, Cd, ab, rng, affine=False, tiles=tiles,
+                          specials=True, verbose=verbose)
+    # C base at an odd element: the pairs are not 16-byte aligned
+    A = Desc([K1, I1, I2], [45, 6, 7], strides([45, 6, 7], [1, 2, 0]))
+    B = Desc([J1, K1], [34, 45], [1, 34])
+    Cd = Desc([I1, I2, J1], [6, 7, 34], [35 * 7, 35, 1])
+    vec_only("rows, odd row starts in C", A, B, Cd)
+    n += run_case(lib, cuda, "rows, odd row starts in C", A, B, Cd, ab, rng, affine=False, tiles=tiles,
+                  verbose=verbose)
+    # INT8 packs given to a HWGEMM plan. A is in place with rows (I2 I1); the pack prescribes
+    # (I1 I2); C (column stride 2) goes through the vectors, which must stay in A's order.
+    A = Desc([I1, I2, K1], [6, 7, 45], strides([6, 7, 45], [2, 1, 0]))
+    B = Desc([J1, K1], [34, 45], strides([34, 45], [1, 0]))
+    Cd = Desc([I1, I2, J1], [6, 7, 34], [7 * 68, 68, 2])
+    n += run_ignored_pack(lib, cuda, A, B, Cd, [K1], [I1, I2], rng)
+    return n
+
+
+def run_ignored_pack(lib, cuda, A, B, Cd, contracted, rows, rng):
+    """imd_plan_create_packed in HWGEMM mode with a pack of A in a GIVEN row order: the workspace
+    and C are those of the plan without packs (the pack's bytes are garbage: never read)."""
+    od = oracle.PackDesc(oracle.Desc(A.extent, A.stride, A.labels), 14, "RN", oracle.ORDER_GIVEN,
+                         contracted, [], rows)
+    st, h = lib.pack_create(hz.make_pack_desc(od))
+    if st != "SUCCESS":
+        raise Fail(f"ignored pack: pack_create {st}")
+    pb, _ = lib.pack_bytes(h)
+    (la, _), (lb, _), (lc, _) = A.span(), B.span(), Cd.span()
+    bufs = [cuda.malloc(8 * x) for x in (la, lb, lc)] + [cuda.malloc(pb)]
+    dA, dB, dC, dP = bufs
+    cuda.memset(dP, 0xA5, pb)
+    cuda.upload(dA, mixed(rng, la))
+    cuda.upload(dB, mixed(rng, lb))
+    hC = mixed(rng, lc)
+    st, ws = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+    assert st == "SUCCESS", st
+    dW = cuda.malloc(max(ws, 256))
+    bufs.append(dW)
+    plans, out = [], []
+    try:
+        for packed in (False, True):
+            st, plan = (lib.plan_create_packed(A.t, B.t, Cd.t, 14, h, None, mode=HWGEMM) if packed
+                        else lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM))
+            if st != "SUCCESS":
+                raise Fail(f"ignored pack: plan {st} (packed {packed})")
+            plans.append(plan)
+            cuda.upload(dC, hC)
+            if packed:
+                st = lib.contract_packed(plan, 3.0, hz.Operand(dA.value, dP.value, pb, h),
+                                         hz.Operand(dB.value, None, 0, None), -2.0, dC, dW, ws)
+            else:
+                st = lib.contract(plan, 3.0, dA, dB, -2.0, dC, dW, ws)
+            if st != "SUCCESS":
+                raise Fail(f"ignored pack: contract {st} (packed {packed})")
+            cuda.sync()
+            out.append(np.empty(lc))
+            cuda.download(out[-1], dC)
+        bad = bit_mismatches(out[1], out[0], exact_zero=True)
+        if len(bad):
+            raise Fail(f"ignored pack: {len(bad)} of {lc} elements differ from the plan without packs")
+    finally:
+        for p in plans:
+            lib.plan_destroy(p)
+        lib.pack_destroy(h)
+        for p in bufs:
+            cuda.free(p)
+    return lc
+
+
 def run_slab_case(lib, cuda, name, A, B, Cd, kmode, k_slab, L, alphas_betas, rng, tiles=(-1,),
                   exact_zero=False, verbose=False):
     """K slabs (host API 16, DESIGN §6i.3): HWGEMM with k_slab against the slab chain written
@@ -634,6 +755,7 @@ def main():
               ("tiles", lambda *a: suite_tiles(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
+              ("orders", lambda *a: suite_orders(*a, cc_major=cc)),
               ("resident", lambda *a: suite_resident(*a, cc_major=cc)),
               ("slabs", lambda *a: suite_slabs(*a, cc_major=cc))]
     for name, fn in suites:

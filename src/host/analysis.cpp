@@ -155,6 +155,7 @@ imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B, const imd_ten
     if (!hw_dims_ok(lw, slab)) return IMD_STATUS_INVALID_VALUE;
     // (with both operands packed the K extent is ceil(slab)_16: within the same limit)
     static_assert(kHwMaxK % kHwQ == 0);
+    hw_orders(&out->lowered);
     out->hw = hw_view(lw);
   }
   const auto layout = mode_layout(*out, 0);
@@ -182,7 +183,13 @@ imd_status_t match_packs(const imd_tensor_t* A, const imd_tensor_t* B,
                          const PackSource* const src[2], Analysis* out) {
   out->packed = PackedSlots{};
   if (src[0] == nullptr && src[1] == nullptr) return IMD_STATUS_SUCCESS;
-  Lowered& lw = out->lowered;
+  // §6i.1: a HWGEMM plan checks the packs' keys and then ignores the packs. The adopted orders
+  // serve the keys only: the plan keeps its own lowering, from which `hw` and `layout` were made
+  // (scatter vectors in another order than an in-place operand's would give a wrong C).
+  Lowered keys_only;
+  const bool hw = hw_runs(out->options, out->lowered);
+  if (hw) keys_only = out->lowered;
+  Lowered& lw = hw ? keys_only : out->lowered;
   PackedSlots& ps = out->packed;
   const imd_tensor_t* X[2] = {A, B};
   int role[2] = {0, 1};
