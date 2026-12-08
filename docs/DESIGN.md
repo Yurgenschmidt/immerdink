@@ -842,7 +842,8 @@ v1.2 keeps the one-launch K1.
   keeps runs `compute-sanitizer --tool initcheck` clean.
 
 Properties checked by **[spec: Pipeline]**:
-- **Exactly once.** Every C element is written exactly once, by K5, after all N planes are
+- **Exactly once.** Every C element is written exactly once, by K5 (with a packed operand,
+  `k5_nan` may then overwrite flagged ones: §6b.12), after all N planes are
   final (each plane is tagged with the K positions folded in: `PlanesFinalAtCRT`).
 - **No stale reads.**
   - No buffer is read before it is written for the current group or chunk (the scatter
@@ -2287,7 +2288,7 @@ imd_status_t imd_plan_create_packed(imd_handle_t, const imd_tensor_t* A,
                                     imd_plan_t*);        /* NULL pack: that operand in-line */
 
 typedef struct {
-  const double* data;          /* the FP64 operand (always: K5's native path, DIRECT)     */
+  const double* data;          /* the FP64 operand; [v1.23] NULL: §6b.12                  */
   const void*   packed;        /* imd_pack's output, or NULL when the plan packs in-line   */
   size_t        packed_bytes;
   imd_pack_t    pack;          /* a handle whose key equals the plan's slot key, or NULL   */
@@ -2335,7 +2336,7 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
   vectors: K5's native path reads X through them.
 - **KF / fused paths**: the plan-time choice is unchanged in form; KF (and D4's fused
   variants) scale and pack only the in-line operand. With both operands packed no scale or
-  pack kernel runs: K0 (generate mode), K4, K5.
+  pack kernel runs: K0 (generate mode), K4, K5, `k5_nan` (§6b.12).
 - **K4**: `k4_select` has the same inputs (m, n̂, k̂, b, N, g, SMs); a packed operand
   changes only K4's operand pointer and, in the B role, its batch stride (r·k̂). `k4_tune`
   times the plan's own parameters on its private temporary memory, as now.
@@ -2385,7 +2386,8 @@ descriptor (format 2), and the library cannot tell; the caller compares `format`
   outputs, and a result mixing two versions is neither contraction
   (`neg_stream_writex_early`). If X changes, re-pack. **[v1.23]** A contract
   that gets `data = NULL` does not read it: X's memory is then free once `imd_pack`, or the
-  piece that read it, has completed (§6b.12; `pos_stream_drop_x`).
+  piece that read it, **and every contract that was given its address** have completed (§6b.12;
+  `pos_stream_drop_x`, `neg_stream_writex_early`).
 - **[v1.19] Re-packing in place** (precision phases, §6g; e.g. the same X at another N):
   - A packed buffer holds the pack of its **last** `imd_pack` only. Every contract that reads
     it must pass a handle whose key is that pack's key.
@@ -2460,6 +2462,7 @@ operand, flagged outputs are NaN and all others are unchanged (§6b.12).
 4. **FP64 data required at contract** (recommended: bit-exact, flagged outputs need it;
    costs nothing unless an output is flagged) — or optional with a documented deviation
    (`data = NULL` ⇒ flagged outputs are NaN), which lets a caller drop X after packing.
+   **[v1.23] Superseded:** the second form is adopted for EMULATE plans (§6b.12).
 5. **Orders.** AUTO = X's stride order by default plus GIVEN and `imd_pack_desc_for`
    (recommended) — or GIVEN only, or AUTO only. With AUTO only, C writes in the B role and
    the partner's gather may be strided (§6b.2), and flagged outputs may differ from the
@@ -2553,7 +2556,7 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
   only, `fused` = 0 when both are packed; `fused_large` has no bit of a packed operand (also
   under the test hook). `kernel_launches` = (fused ? 1 : v + #in-line) + per group the
   in-line operands' packs (B: + the zero-rows launch) except group 1's after KF / KL +
-  gemm_launches + 1; both packed: v + gemm_launches + 1.
+  gemm_launches + 2; both packed: v + gemm_launches + 2 (K5 and, since v1.23, `k5_nan`: §6b.12).
 - **K4 on a pack**: the operand pointer of group g₀ is `res + g₀·b·r·k̂` with batch stride
   `r·k̂` (both roles; for A it equals the workspace's m·k̂), passed per call.
 - **imd_pack_t** holds a copy of X's descriptor (the position map; X's byte interval for
@@ -2674,7 +2677,8 @@ non-zero bytes beyond the size the library knows → NOT_SUPPORTED. The output s
 operand of a plan whose execution mode is EMULATE. Only these two facts decide it, not the
 extents, so an empty output changes nothing. It stays INVALID_VALUE for an in-line operand and in
 execution mode DIRECT, unless α = 0 or k = 0, where neither operand is read **[spec: IndexMap NoNullDeref]**.
-What an output becomes depends on the flags of its A row and B column, packed or in-line:
+What an output of the emulated path becomes depends on the flags of its A row and B column, packed
+or in-line (mode DIRECT, α = 0 and k = 0 never read the flags, so a 2 changes nothing there):
 
 | flags of the two sides | both `data` given | a `data` is NULL |
 |---|---|---|
@@ -2684,10 +2688,13 @@ What an output becomes depends on the flags of its A row and B column, packed or
 
 NaN replaces the product: α and β then apply as usual, so the output is NaN. A 2 gives NaN even
 when the data is there: the native path could compute the value, but a forgotten piece must not
-go unnoticed. K5 tests the flags for zero, as before; only an output with a flag
-tells 2 from 1 (`flagged_out`, src/contract.cu). Missing data is not tested in the kernel: the host
-passes the length and the start value of the native sum, 0 and NaN without the data, so nothing is
-read. **[flags 0
+go unnoticed. K5 only tests the flags for zero and is unchanged. Every emulated
+call with a packed operand therefore has one more small kernel after it, `k5_nan` (src/contract.cu):
+it reads the flags of all rows and writes NaN to the outputs of those that need it, flag 2 with the
+data, flags 1 and 2 without. Without the data K5 gets k = 0, so its native path reads nothing and
+leaves a placeholder for `k5_nan` to overwrite. Until the call has finished, C can hold such
+placeholders. Calls without packs run the same kernels as before. (Deciding inside K5 was tried: the
+compiler then orders its loads differently, and one variant became 35 % slower on an RTX 4090.) **[flags 0
 and 1: spec PackedOperand NoDataOutcome, NoMissingRead; Pipeline NoDataNotRead, CorrectPath. Flag
 2 without data: spec PackPieces Outcome. Flag 2 with data: oracle test (14). GPU against the oracle:
 `packed_nodata`, and `packed_nodata_k5set*` for the K5 kernels of H100 / H200]** A null pointer has no bytes in the
@@ -3052,7 +3059,7 @@ fraction (below), `L2` = the calibration's `l2_bytes`. Only **in-line** operands
 | `K5 crt` | EMULATE | K5 | 1 | `N·b·m·n̂ + 3b(m+n) + 8bmn(1+β')` | `N·L32·b·m·n` limb operations | | |
 | `DIRECT` | DIRECT dispatch | DIRECT | 1 | `8b(mk + nk) + 8bmn(1+β')` | `2bmnk` FP64 flops | | |
 | `K5 beta-only` | SCALE dispatch or α = 0 | BETA | 1 | `8bmn(1+β')` | | | |
-| `call` | every non-NOOP call | CALL | 1 | `kernel_launches` | | | |
+| `call` | every non-NOOP call | CALL | 1 | `kernel_launches` (without `k5_nan`, §6b.12) | | | |
 | `pack prep` (imd_pack) | every non-empty pack | K0 | 1 | `8(r+k+b)` + the zeroed gaps and tail | | | |
 | `pack KL` (imd_pack) | every non-empty pack | KL | as KL with g = N, rows = pad = b·r, x the pack's one-operand view (`pack_exec`) | | | | |
 
@@ -7012,6 +7019,9 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already
   does), `Pipeline` (`NoData`). Oracle: `pack_begin`, `pack_piece`, `piece_layout`, `contract_tensor` with `buf = None`;
   test (14).
+- `kernel_launches` of an emulated plan with a packed operand is one higher (`k5_nan`). The time
+  prediction does not count it yet: the call term's coefficient is a correction for launches that have a phase. Plans
+  without packs: no change.
 - No change to the packed format, the key, §3 or any existing call that is accepted today. New: two device functions, two
   host functions, `data = NULL` for a packed operand, and the flag value 2.
 - Open: the host API number. `dev` has 14 and the native FP64 branch 16; it is settled before this merges into `dev`.

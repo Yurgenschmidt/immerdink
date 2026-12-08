@@ -596,8 +596,11 @@ void perf_contract_phases(const Analysis& an, const ExecPlan& e, int32_t flags, 
     P.launches = plan_launches(e, fused, fl, resident, kc.launches);
   }
   P.footprint += P.inputs;  // F = I + workspace (+ packed buffers) + the output
+  // The fitted per-launch coefficient corrects for launches that have a phase of their own (it can
+  // be negative). k5_nan (§6b.12) has none, so it is not counted here.
+  const int64_t own_phase = P.launches - (emulates(e) && e.packed != 0 ? 1 : 0);
   add_phase(&P, IMD_PERF_PHASE_CALL, IMD_PERF_CLASS_CALL, 0,
-            {1, static_cast<double>(P.launches)}, 0);
+            {1, static_cast<double>(own_phase)}, 0);
 }
 
 void perf_pack_phases(const PackLowered& pl, const imd_perf_calib_t& cal, PerfPhases* out) {

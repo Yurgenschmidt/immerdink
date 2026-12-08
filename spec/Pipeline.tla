@@ -55,10 +55,15 @@
 (*                    block's first rows or the zeroed tail); K5 reads σ   *)
 (*                    and the flags there                                  *)
 (*        NoData (§6b.12, ⊆ Packed): the packed operand's FP64 pointer is  *)
-(*                    NULL. K5 reads no FP64 operand at all: a flagged     *)
-(*                    output (either side's flag) is written as NaN, all   *)
-(*                    others as before. C may then lie on the memory of    *)
-(*                    the missing tile ("aliasCA" / "aliasCB" harmless)    *)
+(*                    NULL. K5 reads no FP64 operand at all: it gives a    *)
+(*                    flagged output (either side's flag) a placeholder,   *)
+(*                    all others as before. A call with a packed operand   *)
+(*                    then has one more kernel, "nan": per flagged A row / *)
+(*                    B column it writes NaN over the placeholders. (With  *)
+(*                    all data it looks for rows that were never packed:   *)
+(*                    flag 2, PackPieces; not in this module.) C may lie   *)
+(*                    on the memory of the missing tile ("aliasCA" /       *)
+(*                    "aliasCB" harmless)                                  *)
 (*        launch limits (gridDim.z and gridDim.y splits), C must not alias *)
 (*        A or B, two                                                      *)
 (*        streams without events are a hazard                              *)
@@ -85,7 +90,8 @@
 (*            (K5 never reads it) but the tag still records which GEMM     *)
 (*            writes reached the cell, so the n̂ split is checked to write  *)
 (*            every column exactly once per chunk.                         *)
-(*   cval     "orig" until K5 writes: "crt" / "native" / "zero" / "betaC"  *)
+(*   cval     "orig" until K5 writes: "crt" / "native" / "zero" / "betaC"; *)
+(*            §6b.12: "hold" (K5's placeholder), then "nan"                *)
 (*   pw       D1: which rows (and the tail) of each packed buffer imd_pack *)
 (*            has written (all, by design, before the call starts). A      *)
 (*            packed residue byte decodes, by the §6b.4 layout, to         *)
@@ -249,8 +255,8 @@ Bugs == {"none",
                           \* stride n̂·k̂ (not r·k̂)
          "packedNoTail",  \* D1: the packed buffer has no zeroed tail
          "noDataReads",   \* §6b.12: K5's native path ignores NoData
-         "noDataCrt",     \* §6b.12: a flagged output takes the CRT path when
-                          \* the data is missing
+         "nanMissing",    \* §6b.12: no "nan" kernel after K5
+         "nanEarly",      \* §6b.12: the "nan" kernel runs before K5
          "packInFlight",  \* D1: the pack is still being written when the
                           \* call starts (the caller's RAW edge missing)
          \* v1.13 §4b stage 2 (k̂ = ⌈k⌉_A with A = AlignK > AlignN: padding
@@ -551,6 +557,10 @@ K1FinalKind == CASE ~K1Split               -> "scale"
                  [] Bug = "packWaitsGamma" -> "gamma"
                  [] OTHER                  -> "sigma"
 KCrt    == Kr("crt", 0, 0, 0)
+KNan    == Kr("nan", 0, 0, 0)
+\* §6b.12: K5, and after it the NaN kernel of a call with a packed operand.
+K5Seq   == IF Packed = {} \/ Bug = "nanMissing" THEN <<KCrt>>
+           ELSE IF Bug = "nanEarly" THEN <<KNan, KCrt>> ELSE <<KCrt, KNan>>
 KDirect == Kr("direct", 0, 0, 0)
 KFused  == Kr("fused", 1, 0, 0)       \* KF: K0 + K1 + packs of group 1 (v1.4)
 
@@ -604,12 +614,12 @@ RECURSIVE GroupsL(_)
 GroupsL(gi) == IF gi > NG THEN <<>> ELSE PacksL(gi) \o GemmSeq(gi) \o GroupsL(gi + 1)
 ProgFull == IF Empty THEN <<>>
             ELSE IF UseDirect THEN K0Seq \o <<KDirect>>
-            ELSE IF Fused THEN FusedGP \o <<KCrt>>
-            ELSE IF FusedLarge # {} THEN LargeHead \o GroupsL(1) \o <<KCrt>>
+            ELSE IF Fused THEN FusedGP \o K5Seq
+            ELSE IF FusedLarge # {} THEN LargeHead \o GroupsL(1) \o K5Seq
             ELSE IF Bug = "crtEarly"
                  THEN K0Seq \o K1Seq \o SubSeq(GP, 1, Len(GP) - 1)
                       \o <<KCrt>> \o SubSeq(GP, Len(GP), Len(GP))
-            ELSE K0Seq \o K1Seq \o GP \o <<KCrt>>
+            ELSE K0Seq \o K1Seq \o GP \o K5Seq
 \* α = 0 or k = 0: C <- β·C only (§3.7); K1-K4 are not launched.
 ProgTriv == IF Empty THEN <<>> ELSE K0Seq \o <<IF UseDirect THEN KDirect ELSE KCrt>>
 
@@ -679,6 +689,8 @@ CTAsOf(kr) ==
       [] kr.kind = "gemm"   -> PartZ(kr.gi, kr.p) \X Ms \X (0..(GridY(kr.q) - 1))
                                                         \* (batch z, row ī, N tile y)
       [] kr.kind \in {"crt", "direct"} -> Elems         \* one C element each
+      [] kr.kind = "nan"    -> {<<"a", x[1], x[2]>> : x \in RowsA}
+                               \cup {<<"b", x[1], x[2]>> : x \in ColsB}
 CTATbl == [a \in BOOLEAN |-> [i \in DOMAIN Prog[a] |-> CTAsOf(Prog[a][i])]]
 
 -----------------------------------------------------------------------------
@@ -715,7 +727,7 @@ WellFormed ==
     \* §6b.12: only a packed operand, and never in mode DIRECT (the call is
     \* rejected: IndexMap NoNullDeref).
     /\ NoData \subseteq Packed /\ (NoData # {} => ~Direct)
-    /\ Bug \in {"noDataReads", "noDataCrt"} => NoData # {}
+    /\ Bug \in {"noDataReads", "nanMissing", "nanEarly"} => NoData # {}
     /\ Bug \in {"packedWsFull", "packedK1", "packedPack", "packedReadsWs", "packedSigmaWs",
                 "packedBStrideNh", "packedNoTail", "packInFlight"} => Packed # {}
     /\ Bug \in {"packedBStrideNh", "packedNoTail"} => "B" \in Packed
@@ -776,7 +788,7 @@ inputs  == <<alpha0, beta0, flagA, flagB, pw>>
 Zero     == -1                            \* ra/rb tag of zero padding
 ErrKinds == {"stale", "gamma", "plane", "dup", "reuse", "oob", "readC", "readAB", "clobber",
              "unwritten", "nodata"}
-CTags    == {"orig", "zero", "betaC", "native", "crt", "nan"}
+CTags    == {"orig", "zero", "betaC", "native", "crt", "hold", "nan"}
 
 Init ==
     /\ alpha0 \in BOOLEAN /\ beta0 \in BOOLEAN
@@ -1135,26 +1147,46 @@ K5AccSB(lam, j) == IF K5Pack("B") THEN AccPSig("B", lam, j) ELSE AccSB(lam, j)
 CrtStep(e) ==
     LET lam == e[1]  i == e[2]  j == e[3]
         flagged == K5FlagA(lam, i) \/ (Bug # "ignoreFB" /\ K5FlagB(lam, j))
-        \* §6b.12: flagged and an FP64 operand missing: NaN, nothing more read
-        nan  == flagged /\ NoData # {} /\ Bug \notin {"noDataReads", "noDataCrt"}
-        flag == flagged /\ ~(Bug = "noDataCrt")
+        \* §6b.12: flagged and an FP64 operand missing: a placeholder (the
+        \* native sum over no element), nothing more read
+        hold == flagged /\ NoData # {} /\ Bug # "noDataReads"
         acc  == VecC(lam, i, j) \cup {K5AccFA(lam, i), K5AccFB(lam, j)}
-                \cup (IF nan THEN {}
-                      ELSE IF flag THEN VecA(lam, i) \cup VecB(lam, j)
+                \cup (IF hold THEN VecA(lam, i) \cup VecB(lam, j)
+                      ELSE IF flagged THEN VecA(lam, i) \cup VecB(lam, j)
                       ELSE {K5AccSA(lam, i), K5AccSB(lam, j)} \cup {AccW(l, lam, i, j) : l \in Ls})
     IN
-    /\ WriteC(e, IF nan THEN "nan" ELSE IF flag THEN "native" ELSE "crt")
+    /\ WriteC(e, IF hold THEN "hold" ELSE IF flagged THEN "native" ELSE "crt")
     /\ Access(acc,
               CReadErr(e)
               \cup Stale("C" \notin vecV \/ K5JunkA(lam, i) \/ K5JunkB(lam, j))
-              \cup (IF nan THEN {}
-                    ELSE IF flag THEN ReadAB \cup ClobA(lam, i) \cup ClobB(lam, j)
+              \cup (IF hold THEN Stale("A" \notin vecV \/ "B" \notin vecV)
+                    ELSE IF flagged THEN ReadAB \cup ClobA(lam, i) \cup ClobB(lam, j)
                                  \cup (IF NoData # {} THEN {"nodata"} ELSE {})
                                  \cup Stale("A" \notin vecV \/ "B" \notin vecV)
                     ELSE (IF K5GammaA(lam, i) \/ K5GammaB(lam, j)
                           THEN {"gamma"} ELSE {})
                          \cup (IF \E l \in Ls : w[<<l, lam, i, j>>] # KHs THEN {"plane"}
                                ELSE {})))
+
+\* §6b.12: the NaN kernel for A row (λ, x) or B column (λ, x): reads its flag
+\* and, if the row is flagged and FP64 data is missing, writes NaN to all its
+\* outputs (C is not read). An output with both rows flagged is written twice,
+\* with the same value: cw counts the other kernels' writes only.
+NanStep(t) ==
+    LET lam == t[2]  x == t[3]  isA == t[1] = "a"
+        flagged == IF isA THEN K5FlagA(lam, x) ELSE K5FlagB(lam, x)
+        hit  == IF flagged /\ NoData # {}
+                THEN {e \in Elems : e[1] = lam /\ (IF isA THEN e[2] ELSE e[3]) = x} ELSE {}
+    IN
+    /\ cval' = [e \in Elems |-> IF e \in hit THEN "nan" ELSE cval[e]]
+    /\ aDirty' = IF Bug = "aliasCA"
+                 THEN [r \in RowsA |-> aDirty[r] \/ \E e \in hit : r = <<e[1], e[2]>>] ELSE aDirty
+    /\ bDirty' = IF Bug = "aliasCB"
+                 THEN [r \in ColsB |-> bDirty[r] \/ \E e \in hit : r = <<e[1], e[3]>>] ELSE bDirty
+    /\ Access({IF isA THEN K5AccFA(lam, x) ELSE K5AccFB(lam, x)}
+              \cup UNION {VecC(e[1], e[2], e[3]) : e \in hit},
+              Stale("C" \notin vecV \/ (IF isA THEN K5JunkA(lam, x) ELSE K5JunkB(lam, x))))
+    /\ UNCHANGED <<vecV, sfA, sfB, ra, rb, w, cw>>
 
 DirectStep(e) ==
     LET lam == e[1]  i == e[2]  j == e[3] IN
@@ -1177,6 +1209,7 @@ Body(kr, t) ==
       [] kr.kind = "largevec" -> IF t[1] = "v" THEN VecStep(t[2]) ELSE LargeStep(t)
       [] kr.kind = "gemm"   -> GemmStep(kr, t)
       [] kr.kind = "crt"    -> IF TrivialK5 THEN TrivialStep(t) ELSE CrtStep(t)
+      [] kr.kind = "nan"    -> NanStep(t)
       [] kr.kind = "direct" -> IF TrivialK5 THEN TrivialStep(t) ELSE DirectStep(t)
 
 -----------------------------------------------------------------------------
@@ -1290,7 +1323,12 @@ Termination           == <>AllDone
 \* stream, or interleaving). With PlanesFinalAtCRT (every plane read by K5
 \* has folded exactly [0, k̂)) this is "the result is independent of the
 \* split": the models with and without the n̂ split agree element-wise.
-CorrectPath == \A e \in Elems : cw[e] >= 1 => cval[e] = Expected(e)
+\* §6b.12: until the call has finished, an output that will be NaN may hold
+\* K5's placeholder.
+CorrectPath ==
+    \A e \in Elems : cw[e] >= 1 =>
+        \/ cval[e] = Expected(e)
+        \/ cval[e] = "hold" /\ Expected(e) = "nan" /\ ~AllDone
 
 \* §3.7 read rules.
 BetaZeroNoCRead   == "readC" \notin err
@@ -1445,7 +1483,7 @@ DispatchByDescriptor ==
          /\ ("direct" \in kinds) <=> (~Empty /\ (Direct \/ KEmpty))
          /\ "direct" \in kinds => kinds \cap {"scale", "gamma", "sigma", "k1merged", "packA",
                                               "packB", "fused", "scaleop", "large",
-                                              "largevec", "gemm", "crt"} = {}
+                                              "largevec", "gemm", "crt", "nan"} = {}
     /\ WorkspaceSize = SumSeq([i \in DOMAIN Regions |-> Align(Bytes(Regions[i]))])
 
 \* §4 launch limits: each batched launch has gridDim.z <= MaxZ, and the

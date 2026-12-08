@@ -111,10 +111,8 @@ IMD_API imd_status_t imd_plan_create_packed(imd_handle_t handle, const imd_tenso
 
 /* One operand of imd_contract_packed. */
 typedef struct {
-  const double* data;   /* the FP64 operand. NULL is allowed for a packed slot of an
-                           IMD_EMULATE plan: the FP64 operand need not exist any more. Outputs
-                           that would need it (a row of A or column of B, packed or in-line,
-                           holds Inf or NaN) are then NaN; all others keep the same bits    */
+  const double* data;   /* the FP64 operand; may be NULL for a packed slot of an IMD_EMULATE
+                           plan ("Without the FP64 data" below)                             */
   const void* packed;   /* imd_pack's output for a packed slot of the plan, else NULL       */
   size_t packed_bytes;  /* bytes at `packed`                                                */
   imd_pack_t pack;      /* packed slot: a handle whose key equals the plan's (any handle of
@@ -124,20 +122,29 @@ typedef struct {
 /* imd_contract for a plan from imd_plan_create_packed. Checks, in order:
  *   1. A or B NULL -> INVALID_VALUE; an in-line slot with packed or pack non-NULL, or a
  *      packed slot whose pack is NULL or has another key -> PACK_MISMATCH;
- *   2. imd_contract's null rule with `data` (NULL is allowed for a packed slot of an
- *      IMD_EMULATE plan, also with an empty output), plus a packed slot's `packed` when it is
- *      read (alpha != 0, k != 0, the emulated GEMM, pack_bytes > 0) -> INVALID_VALUE;
+ *   2. C NULL; ws NULL when the workspace size is > 0; `data` NULL when alpha != 0 and k != 0,
+ *      except for a packed slot of an IMD_EMULATE plan; a packed slot's `packed` NULL when it
+ *      is read (alpha != 0, k != 0, the emulated GEMM, pack_bytes > 0) -> INVALID_VALUE;
  *   3. an empty output -> SUCCESS, nothing touched;
  *   4. ALIASING: C vs A.data, B.data and the packed buffers [packed, packed + pack_bytes);
  *      the workspace vs all of those and C (packed buffers may overlap each other and the
- *      FP64 operands: all are only read). A NULL `data` has no bytes: C may use the memory
- *      the FP64 operand had, once the imd_pack that read it has completed;
+ *      FP64 operands: all are only read). A NULL `data` has no bytes;
  *   5. MISALIGNED (packed buffers 256 bytes);
  *   6. ws_bytes < the packed plan's workspace size (imd_workspace_size_packed), or a
  *      non-NULL packed with packed_bytes < pack_bytes -> INSUFFICIENT_WORKSPACE.
  * Then as imd_contract (no allocation, no synchronization, capture-safe); the packed
  * buffers are only read, so any number of in-flight calls may read one. imd_contract on a
- * plan with a packed slot returns PACK_MISMATCH. */
+ * plan with a packed slot returns PACK_MISMATCH.
+ *
+ * Without the FP64 data (DESIGN §6b.12). A row of an operand is all its contracted elements for
+ * one combination of kept and batch indices; an output is the product of one row of A and one
+ * row of B. An output whose two rows are finite never reads `data`. If one of them, packed or
+ * in-line, holds an Inf or NaN, the output is recomputed from the FP64 values of both; when a
+ * `data` it would need is NULL, it is NaN instead, also where the recomputed value would be an
+ * Inf. Other outputs keep the same bits. No status reports this: the call returns before the GPU
+ * has run (the pack's flag bytes show which rows are affected, immerdink_host.h).
+ * The memory of the FP64 operand may be reused, also for C, once imd_pack and every contraction
+ * that was given its address have completed, or are ordered before the reuse. */
 IMD_API imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operand_t* A,
                                          const imd_operand_t* B, double beta, double* C,
                                          void* ws, size_t ws_bytes, cudaStream_t stream);

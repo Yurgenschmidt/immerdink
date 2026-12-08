@@ -4,6 +4,7 @@
 //   K1 scale  A rows, B cols: non-finite flags and shifts sigma / tau (int16)
 //   per residue group G:  K2 / K3 pack A, B -> int8 residues;  K4 GEMMs (gemm_k4.cu)
 //   K5 crt    per (lambda, i, j): flagged ? native fma dot : exact CRT, one rounding; alpha/beta
+//   k5_nan    only with a packed operand: NaN where K5 lacked the FP64 data (DESIGN §6b.12)
 // Fused variants (chosen at plan time, analysis.hpp): KF (v1.4, k_hat <= 1024) = K0 + K1 +
 // group 1's packs in one launch; KL (v1.6, per operand, k_hat > 1024) = K1 + group 1's pack
 // of that operand in one launch (one DRAM read of the operand instead of two).
@@ -22,7 +23,6 @@
 #include <atomic>
 #include <climits>
 #include <cstdint>
-#include <limits>
 #include <type_traits>
 
 #include <cuda_runtime.h>
@@ -455,11 +455,8 @@ __global__ void __launch_bounds__(kThreads) k23_zero_rows(int8_t* R, int64_t row
 
 // ---- K5 and DIRECT: §3.6 CRT, §3.7 output -----------------------------------------------
 
-// A row's flag byte (§6b.4): 0 finite, 1 holds Inf or NaN, 2 begun but never packed (§6b.12).
-constexpr unsigned kFlagNeverPacked = 2;
-
 struct OutArgs {
-  const double* A;  // null: a packed operand without its FP64 data (§6b.12)
+  const double* A;
   const double* B;
   double* C;
   const int64_t *a_row, *a_k, *a_bat, *b_k, *b_col, *b_bat, *c_row, *c_col, *c_bat;
@@ -471,31 +468,15 @@ struct OutArgs {
   const uint8_t* W;  // [l][lambda][m][n_hat]
   int N;
   double alpha, beta;
-  int64_t flagged_k;  // K5's flagged outputs (flagged_out): k and +0, or 0 and NaN without A or B
-  double flagged_0;
 };
 
-// acc = fma(a_h, b_h, acc) over the first k of the canonical k-bar order.
-__device__ __forceinline__ double native_sum(const OutArgs& a, int64_t lam, int64_t i, int64_t j,
-                                             int64_t k, double acc) {
+// §3.7 native path: acc = +0; acc = fma(a_h, b_h, acc) in canonical k-bar order.
+__device__ __forceinline__ double native_dot(const OutArgs& a, int64_t lam, int64_t i, int64_t j) {
   const double* A = a.A + (a.a_bat[lam] + a.a_row[i]);
   const double* B = a.B + (a.b_bat[lam] + a.b_col[j]);
-  for (int64_t h = 0; h < k; ++h) acc = __fma_rn(A[a.a_k[h]], B[a.b_k[h]], acc);
+  double acc = 0.0;
+  for (int64_t h = 0; h < a.k; ++h) acc = __fma_rn(A[a.a_k[h]], B[a.b_k[h]], acc);
   return acc;
-}
-// §3.7 native path: the sum over all k, from +0.
-__device__ __forceinline__ double native_dot(const OutArgs& a, int64_t lam, int64_t i, int64_t j) {
-  return native_sum(a, lam, i, j, a.k, 0.0);
-}
-// K5: D of an output whose A row or B column is flagged; f = the two flags or-ed, not 0 (§6b.12).
-// A row that was never packed: NaN. Otherwise the native path, or NaN when the call has no FP64
-// data for it: the host then sets flagged_k = 0 and flagged_0 = NaN, and nothing is read. (Testing
-// the pointers here instead costs the K5 kernels registers, also in calls without any flag.)
-__device__ __forceinline__ double flagged_out(const OutArgs& a, int64_t lam, int64_t i, int64_t j,
-                                              unsigned f) {
-  const bool never = (f & kFlagNeverPacked) != 0;
-  return native_sum(a, lam, i, j, never ? 0 : a.flagged_k,
-                    never ? __longlong_as_double(0x7FF8000000000000LL) : a.flagged_0);
 }
 
 // §3.7 scaling: E = alpha == 1 ? D : RN(alpha D); C = beta == 0 ? E : fma(beta, C, E).
@@ -750,14 +731,14 @@ __device__ __forceinline__ void k5_elems_n(const OutArgs& a, int64_t lam, int64_
   } else {
     crt_planes_n<N, L, E>(x, wv);
   }
-  const unsigned fa = a.fA[row];
+  const bool fa = a.fA[row] != 0;
   const int sa = a.sA[row];
 #pragma unroll
   for (int e = 0; e < E; ++e) {
     const int64_t j = j0 + e;
     if (j < a.n) {
-      if (const unsigned f = fa | a.fB[lam * a.n + j]; f != 0) {
-        D[e] = flagged_out(a, lam, i, j, f);
+      if (fa || a.fB[lam * a.n + j] != 0) {
+        D[e] = native_dot(a, lam, i, j);
       } else {
         D[e] = crt_round<L, N, F1>(x[e], -(sa + int{a.sB[lam * a.n + j]}));  // crt_finish + round_scaled, or F1
       }
@@ -932,13 +913,13 @@ __device__ __forceinline__ void k5f_elems(const OutArgs& a, uint32_t t, uint32_t
       crt_f64_elem<N, L, 0, true>(wv, e, x[e]);
     }
   }
-  const unsigned fa = a.fA[t];
+  const bool fa = a.fA[t] != 0;
   const int sa = a.sA[t];
   const int64_t bo = int64_t{lam} * a.n + j0;
   if constexpr (E == 4) {
     if (vmeta) {
       const uint32_t fb = __ldg(reinterpret_cast<const uint32_t*>(a.fB + bo));
-      if ((fa | fb) == 0) {   // no native element in the group: the 4 finishes are straight-line
+      if (!fa && fb == 0) {   // no native element in the group: the 4 finishes are straight-line
         const uint2 sb = __ldg(reinterpret_cast<const uint2*>(a.sB + bo));
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -955,8 +936,8 @@ __device__ __forceinline__ void k5f_elems(const OutArgs& a, uint32_t t, uint32_t
   for (int e = 0; e < E; ++e) {
     const int64_t j = int64_t{j0} + e;
     if (j < a.n) {
-      if (const unsigned f = fa | a.fB[bo + e]; f != 0) {
-        D[e] = flagged_out(a, lam, t - lam * static_cast<uint32_t>(a.m), j, f);
+      if (fa || a.fB[bo + e] != 0) {
+        D[e] = native_dot(a, lam, t - lam * static_cast<uint32_t>(a.m), j);
       } else if constexpr (Ro) {
         D[e] = k5f_finish_ro_s<N, L>(wv, e, rs[e], -(sa + int{a.sB[bo + e]}));
       } else {
@@ -1088,6 +1069,39 @@ __global__ void __launch_bounds__(kThreads) k_direct(OutArgs a) {
        idx += int64_t{gridDim.x} * blockDim.x) {
     const int64_t j = idx % a.n, t = idx / a.n, i = t % a.m, lam = t / a.m;
     store_out(a, a.c_bat[lam] + a.c_row[i] + a.c_col[j], native_dot(a, lam, i, j));
+  }
+}
+
+// §6b.12: NaN for the outputs of every A row and B column whose flag has a bit of `mask`; runs
+// after K5, in calls with a packed operand. A row's flag byte: 0 finite, 1 holds Inf or NaN, 2
+// begun but never packed. mask = 2: the native path has served the rows with flag 1; mask = 3: it
+// could not, an operand's FP64 data is missing (K5 was given k = 0, so it read none and wrote a
+// placeholder). A NaN product makes C NaN whatever alpha (not 0 here) and beta are, so C is not
+// read. This is a kernel of its own because K5's speed is sensitive to any change of its code (the
+// compiler orders its plane loads differently: up to 36 % slower on the RTX 4090).
+// A block takes 256 rows at a time, b m rows of A and then b n of B, and writes a hit row with all
+// its threads. An output with both rows hit is written twice, with the same value.
+constexpr unsigned kFlagNonFinite = 1, kFlagNeverPacked = 2;
+__global__ void __launch_bounds__(kThreads) k5_nan(OutArgs a, unsigned mask) {
+  __shared__ bool s_hit[kThreads];
+  const int64_t rows_a = a.b * a.m, rows = rows_a + a.b * a.n;
+  const double nan = __longlong_as_double(0x7FF8000000000000LL);
+  for (int64_t t0 = blockIdx.x * int64_t{kThreads}; t0 < rows; t0 += int64_t{gridDim.x} * kThreads) {
+    const int64_t t = t0 + threadIdx.x;
+    const unsigned f = t >= rows ? 0u : t < rows_a ? a.fA[t] : a.fB[t - rows_a];
+    const bool hit = (f & mask) != 0;
+    s_hit[threadIdx.x] = hit;
+    if (__syncthreads_or(hit) == 0) continue;  // the usual case
+    for (int r = 0; r < kThreads; ++r) {
+      if (!s_hit[r]) continue;
+      const bool is_a = t0 + r < rows_a;
+      const int64_t q = is_a ? t0 + r : t0 + r - rows_a, len = is_a ? a.m : a.n;
+      const int64_t lam = q / len, x = q % len, other = is_a ? a.n : a.m;
+      const int64_t base = a.c_bat[lam] + (is_a ? a.c_row[x] : a.c_col[x]);
+      const int64_t* v = is_a ? a.c_col : a.c_row;
+      for (int64_t y = threadIdx.x; y < other; y += kThreads) a.C[base + v[y]] = nan;
+    }
+    __syncthreads();  // s_hit is rewritten by the next iteration
   }
 }
 
@@ -2559,9 +2573,6 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
   out.c_row = vec + vo.c_row, out.c_col = vec + vo.c_col, out.c_bat = vec + vo.c_bat;
   out.m = p.m, out.n = p.n, out.k = p.k, out.b = p.b, out.n_hat = p.n_hat;
   out.N = p.N;
-  const bool has_data = A != nullptr && B != nullptr;  // §6b.12: false only for packed operands
-  out.flagged_k = has_data ? p.k : 0;
-  out.flagged_0 = has_data ? 0.0 : std::numeric_limits<double>::quiet_NaN();
   out.alpha = alpha;
   out.beta = beta;
   const unsigned out_blocks = blocks_for(p.b * p.m * p.n);
@@ -2680,7 +2691,13 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
 
   // K5
   out.sA = sA, out.sB = sB, out.fA = fA, out.fB = fB, out.W = W;
+  // §6b.12: without the FP64 data of a packed operand the native path must not read: no k-bar.
+  const bool has_data = A != nullptr && B != nullptr;
+  if (!has_data) out.k = 0;
   if (!launch_k5_for(p, out, stream)) return IMD_STATUS_CUDA_ERROR;  // unreachable: N in 2..20
+  if (p.packed != 0)
+    k5_nan<<<blocks_for(p.b * (p.m + p.n)), kThreads, 0, stream>>>(
+        out, has_data ? kFlagNeverPacked : kFlagNeverPacked | kFlagNonFinite);
   IMD_PROF(stream, "K5 crt");
   return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
 }
@@ -2886,6 +2903,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 13: return k5f_versions<false>(binary, ptx);
     case 14: return k5f_versions<true, true>(binary, ptx);    // issue 21 k5ro: the FP64-finish twins of 12 and 13 (same module)
     case 15: return k5f_versions<false, true>(binary, ptx);
+    case 16: return versions_of(k5_nan, binary, ptx);   // issue 82: NaN for flagged outputs of a packed call
     default: return cudaErrorInvalidValue;
   }
 }
