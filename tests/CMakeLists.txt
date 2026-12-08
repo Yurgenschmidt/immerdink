@@ -25,6 +25,10 @@ set_tests_properties(calib_strings_too_long PROPERTIES PASS_REGULAR_EXPRESSION
 add_executable(test_k4_wgmma_select test_k4_wgmma_select.cpp)
 target_link_libraries(test_k4_wgmma_select PRIVATE imd_host_internal imd_warnings)
 add_test(NAME k4_wgmma_select COMMAND test_k4_wgmma_select)
+# Issue 23 (DESIGN §6c.11): the H100 / H200 time model's phases against a walk through every launch. CPU only.
+add_executable(test_perf_sm90 test_perf_sm90.cpp)
+target_link_libraries(test_perf_sm90 PRIVATE imd_host_internal imd_warnings)
+add_test(NAME host_perf_sm90 COMMAND test_perf_sm90)
 # tools/test.sh's detection of a caller's ctest selection option (-R/-E/-L/...): any such
 # option must put the whole run under the GPU lock (CPU-only; no build, no GPU).
 add_test(NAME tools_test_sh_selftest
