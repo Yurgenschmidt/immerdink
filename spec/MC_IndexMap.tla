@@ -204,7 +204,7 @@
 (*  neg_hwgemm_ws_pad_n WorkspaceExact (PadQ = 4)                         *)
 (*  neg_hwgemm_witness_mixed  HwGemmNotMixed: a mixed call is reachable.   *)
 (*  pos_hwgemm_order    the operand's row order (HwOrders): up to three     *)
-(*                  labels in A and C, every order of dense strides.       *)
+(*                  labels in A and C, dense, in every label order.        *)
 (*  neg_hwgemm_order_stale / _k      EinsumPreserved / HwOrderExact        *)
 (*  neg_hwgemm_witness_order_i / _j  the rule fires for I and for J.       *)
 (***************************************************************************)
@@ -214,8 +214,6 @@ Col(r)    == {[p \in 1..r |-> 2^(p - 1)]}
 ColRow(r) == {[p \in 1..r |-> 2^(p - 1)], [p \in 1..r |-> 2^(r - p)]}
 Free5(r)  == [1..r -> -2..2]
 CStr(r)   == [1..r -> -3..4]
-\* every order of the dense strides of extents 2
-Perm2(r)  == {f \in [1..r -> {2^(p - 1) : p \in 1..r}] : \A x, y \in 1..r : x # y => f[x] # f[y]}
 Al4(r)    == [1..r -> {-2, -1, 1, 2}]
 Dn3(r)    == ColRow(r) \cup {[p \in 1..r |-> 3^(p - 1)], [p \in 1..r |-> 3^(r - p)]}
 
