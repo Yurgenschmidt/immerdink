@@ -11,11 +11,11 @@
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/thread/scale_type.h"
 #include "cutlass/gemm/device/gemm_universal.h"
-#include "cutlass/gemm/threadblock/threadblock_swizzle.h"
 #include "cutlass/layout/matrix.h"
 #include "cutlass/numeric_types.h"
 
 #include "../hwgemm.hpp"
+#include "hw_order.cuh"
 
 namespace imd::kernels {
 
@@ -97,8 +97,7 @@ struct HwKernel {
   using Gemm = cutlass::gemm::device::GemmUniversal<
       double, LA, double, LB, double, cutlass::layout::RowMajor, double,
       cutlass::arch::OpClassTensorOp, Arch, TB, Warp, Inst, HwStoreOut<1>,
-      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<1>, Stages, 1, 1,
-      cutlass::arch::OpMultiplyAdd>;
+      HwTileOrder, Stages, 1, 1, cutlass::arch::OpMultiplyAdd>;
   static constexpr int kTileN = TB::kN;
 
   // The PTX version the kernel was compiled from (cudaFuncAttributes::ptxVersion), so that the

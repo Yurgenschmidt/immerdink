@@ -6035,7 +6035,7 @@ whatever the tile. A chunk is not a multiple of a 128-wide tile: its last tile i
 launch stores only its own chunk's columns. **[spec: IndexMap]**
 
 **6i.7 Kernels per device class.** CUTLASS 2.x FP64 tensor-op GEMMs (`GemmUniversal`, batched
-mode, identity swizzle, alignment 1) with the library's own epilogue operator (§3.7 store_out,
+mode, alignment 1) with the library's own epilogue operator (§3.7 store_out,
 not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carry sm_90+ code:
 `ptxVersion` ≥ 90), `arch::Sm80` 8×8×4 on sm_80 / sm_89 (a different kernel). One instantiation
 per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
@@ -6045,6 +6045,11 @@ fixed at plan creation (reproducibility): the provisional rule `hwgemm_tile` (64
 ≤ 64; 64×128 when 128×128 tiles would fill fewer than half the SMs; else 128×128), fitted to
 the six gate shapes, or the benchmark hook `imd_prof_set_hw_tile`. The per-shape rule is the
 tuning stage's deliverable. Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
+Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
+row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
+running together share rows of A as well as columns of B. The grid is (row tiles · width, ⌈column tiles / width⌉,
+batches); the last strip is padded, and its extra blocks return at once. The order never changes a tile's sums,
+so the bits and the launch count are those of the plain order.
 Stage 2 (calls that are not fully affine) runs an immerdink-owned kernel (`src/hwgemm/hw_own.cuh`)
 on the same tiles: CUTLASS's `threadblock::DefaultMma`, the exact mainloop `GemmUniversal`
 instantiates, called the same way (so the sums are the same bits: `tests/test_hwgemm.py` suite

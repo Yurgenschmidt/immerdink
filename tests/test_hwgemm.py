@@ -559,6 +559,27 @@ def suite_resident(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_order(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """The tile order (§6i.7, hw_order.cuh): every number of column tiles from 1 to 17 (strips of
+    1, 2, 4 and 8, with and without padding), both routes (A packed: the own kernel), beta != 0: a
+    tile computed twice, or never, is wrong. C column-major runs as C^T: the row tiles are in strips."""
+    I1, J1, K1 = 1, 2, 3
+    n = 0
+    for w, tiles in (((64, (2,)), (128, (0, 1))) if cc_major >= 9 else ((64, (2,)),)):
+        for t in range(1, 18):
+            i_, j_, k_ = 2 * w + 5, t * w - (t % 3), 3
+            kw = dict(tiles=tiles, verbose=verbose)
+            for lc in "rc":
+                A, B, Cd = gemm_case(*((i_, j_) if lc == "r" else (j_, i_)), k_, 1, "r", "r", lc)
+                n += run_case(lib, cuda, f"order {t} x {w} C{lc}", A, B, Cd, [(3.0, -2.0)], rng, **kw)
+            A = Desc([I1, K1], [i_, k_], [2, 2 * i_ + 1])
+            B = Desc([K1, J1], [k_, j_], [j_, 1])
+            Cd = Desc([I1, J1], [i_, j_], [j_, 1])
+            n += run_case(lib, cuda, f"order {t} x {w} own", A, B, Cd, [(3.0, -2.0)], rng,
+                          affine=False, **kw)
+    return n
+
+
 def suite_chunks(lib, cuda, rng, ab, quick, verbose, cc_major):
     """Batches beyond one grid.z (65535) and columns beyond one grid.y chunk (65535 * 64), the
     latter also through the own kernel on every tile: 65535 * 64 is not a multiple of 128, so a
@@ -609,6 +630,7 @@ def main():
     total, failed = 0, []
     suites = [("layouts", suite_layouts), ("values", suite_values), ("tensor", suite_tensor),
               ("chunks", lambda *a: suite_chunks(*a, cc_major=cc)),
+              ("order", lambda *a: suite_order(*a, cc_major=cc)),
               ("tiles", lambda *a: suite_tiles(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),

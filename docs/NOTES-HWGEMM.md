@@ -221,6 +221,30 @@ of `cutlass_profiler` (faster to build; same kernels).
   bit identity and the K-slab contract, epilogue fusion for scattered C, exact workspace
   accounting, no cuBLAS dependency).
 
+**Tile order result (2026-12-07, `bench/hwgemm_tune.cu`; H100 job 16781910, H200 job 16781942).** The first
+hypothesis above holds. The tile order is the order in which a launch hands out C's tiles to the GPU's
+blocks; "width 8" walks C in strips of 8 tile columns, "width 1" is the plain order used until now.
+128×128 tiles, TFLOPS (mean of two passes), A and B both K-contiguous (TN) / only B (NN):
+
+| shape | card | cuBLAS | width 1 | width 8 | width 8 / cuBLAS |
+|---|---|---|---|---|---|
+| 8192³ | H100 | 55.0 / 54.2 | 47.8 / 47.9 | 51.4 / 51.3 | 93 / 95 % |
+| 8192³ | H200 | 48.5 / 47.9 | 43.2 / 43.5 | 45.8 / 45.9 | 94 / 96 % |
+| 8192 × 8192 × 512 | H100 | 51.6 / 47.8 | 42.6 / 44.0 | 44.5 / 45.7 | 86 / 96 % |
+| 8192 × 8192 × 512 | H200 | 45.7 / 43.2 | 40.1 / 40.2 | 41.8 / 42.2 | 91 / 98 % |
+| 4096³ | H100 | 52.7 / 53.1 | 49.5 / 50.2 | 50.0 / 50.6 | 95 / 95 % |
+| 4096³ | H200 | 46.4 / 47.0 | 44.7 / 44.8 | 45.0 / 45.4 | 97 / 97 % |
+
+- **Prediction and why it was wrong.** Predicted 0 to +3 %, from the bytes saved against the HBM
+  bandwidth. Bandwidth is not the limiter at 8192³; power is. On H100 the rate per MHz hardly changes with
+  the order, and the clock rises (TN 1605 → 1725 MHz): data that is not fetched again from HBM leaves more
+  power for the cores (inferred; HBM traffic was not counted).
+- **Width.** 4 and 8 are within 3 % of each other; 8 is the better or equal one on most shapes. Width 2 gives little.
+  One width for both cards and every tile, so there is nothing to select per device.
+- **What is left** (about 5 % at 4096³ on H100) is work per clock, not data movement: the main loop.
+- **Method.** On a power-limited card read clock and power beside the rate. A change that raises the rate at constant
+  rate per MHz saved energy; one that raises the rate per MHz removed stalls.
+
 ### 4.4 Per hardware class
 
 - **sm_90 (H100, H200)**: the target; tile rule and calibration there, with its own table set
