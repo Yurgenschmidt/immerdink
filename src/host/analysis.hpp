@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "checked.hpp"
 #include "export.hpp"
 #include "immerdink/immerdink_host.h"
 #include "index_map.hpp"
@@ -163,6 +164,29 @@ inline int kl_tile_lg_k(bool along_rows, int64_t k_hat) {
   int lg_tk = 6;
   while (lg_tk < 12 && (int64_t{1} << lg_tk) < k_hat) ++lg_tk;
   return lg_tk;
+}
+
+// Issue 21 (docs/NOTES-21.md "Direct loads per operand"): is operand x affine in k-bar, v_k[h] = h * stride? The K class is fused
+// for both operands together (DESIGN §5 step 9), so an operand whose K indices are contiguous still has several K modes when the
+// other operand stores them apart. Asked per operand: every mode must start where the one before it ends. launch_kl decides its
+// vector-free offsets and, for stride 1, the direct loads with this rule.
+struct KAffine {
+  bool affine = false;
+  int64_t stride = 0;
+};
+inline KAffine k_affine_of(const VecDesc& vd, int x) {
+  constexpr int cls = static_cast<int>(LabelClass::K);
+  KAffine r;
+  int64_t next = 0;
+  for (int32_t t = 0; t < vd.count[cls]; ++t) {
+    const VecMode& m = vd.modes[static_cast<size_t>(vd.first[cls] + t)];
+    if (t == 0) r.stride = m.stride[x];
+    else if (m.stride[x] != next) return KAffine{};
+    // the end of this run; only a later mode needs it, and a run beyond int64 continues nowhere
+    if (t + 1 < vd.count[cls] && !mul_i64(m.stride[x], m.extent, &next)) return KAffine{};
+  }
+  r.affine = vd.count[cls] > 0;
+  return r;
 }
 
 // ---- Issue 21 (docs/NOTES-21.md): K1's L2 budgets are fractions of the card's L2 ----
