@@ -27,7 +27,7 @@ extern "C" {
 
 /* Version of the host query API (§6a "ABI stability"). It grows by one whenever a function
  * or a trailing struct field is added; nothing that exists changes meaning or layout. */
-#define IMD_HOST_API_VERSION 14 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 17 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -64,7 +64,13 @@ extern "C" {
                                   14: device classes and per-GPU table sets (issue 18, docs/NOTES-18.md):
                                       imd_device_class_t, imd_device_select, imd_device_select_rows,
                                       imd_kernel_code_kind, imd_plan_status_of, *_name functions,
-                                      IMD_TABLE_*, imd_lowering_t table_id (v7) */
+                                      IMD_TABLE_*, imd_lowering_t table_id (v7);
+                                  15, 16: reserved for the hardware GEMM mode (issue 75);
+                                  17: the H100 / H200 time model (§6c.11, issue 23):
+                                      IMD_PERF_CLASS_SM90 (optional calibration keys sm90.*,
+                                      band.sm90), imd_perf_calib_t sm90_kernels (was reserved),
+                                      imd_perf_calib_for_device, imd_perf_marks,
+                                      IMD_PERF_MARK_* */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -453,7 +459,14 @@ enum {
   IMD_PERF_CLASS_DIRECT = 9,     /* (direct) native FP64: launch, byte, flop, chain         */
   IMD_PERF_CLASS_BETA = 10,      /* (beta) C <- beta C: launch, byte, chain                 */
   IMD_PERF_CLASS_CALL = 11,      /* (call) per-call correction: call, launch (may be < 0)   */
-  IMD_PERF_CLASS_COUNT = 12
+  IMD_PERF_CLASS_COUNT = 12,     /* the classes every calibration has                        */
+  /* Host API 17 (§6c.11), past the count, optional: (sm90) the H100 / H200 kernels. GEMM with the
+     wgmma instructions: wave (per wave of tiles and K chunk), wave_k (per wave and unit of k).
+     Encode of long rows (KL, imd_pack): slot (per value slot of whole waves of blocks), slot_mod
+     (per slot and modulus), reread (per slot of a gathered operand that is read again). A phase
+     uses the GEMM features or the encode features; the others are 0. A calibration with these
+     keys is predicted with the H100 / H200 kernel rules, one without them as before.            */
+  IMD_PERF_CLASS_SM90 = 15
 };
 /* Phases (imd_perf_phase_name: the tags of imd_bench's per-phase profile). */
 enum {
@@ -532,7 +545,8 @@ typedef struct {
   uint32_t struct_size;           /* sizeof(imd_perf_calib_t) as the caller compiled it     */
   int32_t format;                 /* IMD_PERF_CALIB_FORMAT                                  */
   int32_t sm_count;               /* SMs of the calibrated GPU (the K4 rule and round model) */
-  int32_t reserved;               /* 0                                                      */
+  int32_t sm90_kernels;           /* host API 17 (was reserved, 0): the IMD_PERF_SM90_KERNELS of the
+                                     library the sm90 class was measured with; unused without it */
   double peak_dram_bytes_per_s;   /* datasheet DRAM bandwidth                               */
   double peak_int8_ops_per_s;     /* datasheet dense int8 tensor-core ops                   */
   double peak_fp64_flops_per_s;   /* datasheet FP64 flops                                   */
@@ -607,6 +621,23 @@ typedef struct {
  * version-6-sized struct receives the degraded format-1 view (see above); pass NULL to the
  * imd_perf_* functions instead to use the full calibration (parsed once, no copy). */
 IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
+/* Host API 17 (DESIGN §6c.11). The version of the H100 / H200 encode and GEMM kernels as far as
+ * their speed goes: raised by every change that makes a measured table out of date. */
+#define IMD_PERF_SM90_KERNELS 1 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86) */
+/* What to know about a table or a prediction (bits). A marked prediction is still a prediction:
+ * nothing is refused. */
+enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
+       IMD_PERF_MARK_OTHER_CARD = 2,    /* the table was measured on another card               */
+       IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
+       IMD_PERF_MARK_NOT_MEASURED = 8   /* a phase of the prediction uses rates that were not
+                                           measured on the table's card                         */ };
+/* The shipped table for a card: the H200 table for compute capability 9.0 (H100, H200), else the
+ * default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
+ * functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or
+ * for an out whose struct_size is below host API 17's. */
+struct imd_device_class_s;
+IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* device,
+                                               imd_perf_calib_t* out, int32_t* marks);
 /* Parse calibration text (format 1 or 2: "key = value" lines, '#' comments; every key of the
  * format required, no unknown or repeated key; format 2 adds the chain parameters and the
  * kernel., power., warm. and band. keys, DESIGN §6c.2; format 1 is migrated: built-in
@@ -770,6 +801,12 @@ IMD_API imd_status_t imd_perf_predict(const imd_tensor_t* A, const imd_tensor_t*
 IMD_API imd_status_t imd_perf_predict_pack(const imd_pack_desc_t* desc,
                                            const imd_perf_request_t* request,
                                            const imd_perf_calib_t* calib, imd_perf_t* out);
+
+/* Host API 17 (DESIGN §6c.11): the marks of a prediction made with `calib` (NULL: the default one):
+ * APPROXIMATE, OTHER_KERNELS and NOT_MEASURED. prediction NULL: those of the calibration alone.
+ * OTHER_CARD comes from imd_perf_calib_for_device only. */
+IMD_API imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* prediction,
+                                    int32_t* marks);
 
 /* Ranking (§6c.3). Masks: */
 enum { IMD_PERF_VEC_GENERATE = 1, IMD_PERF_VEC_RESIDENT = 2 };
@@ -936,7 +973,7 @@ IMD_API imd_status_t imd_err_min_moduli(const imd_tensor_t* A, const imd_tensor_
  * and a pure function of its arguments, so any card can be simulated. The device API
  * (immerdink.h imd_device_info, imd_plan_info) fills the class from the CUDA runtime and
  * applies these functions. */
-typedef struct {
+typedef struct imd_device_class_s {
   uint32_t struct_size;      /* in: sizeof(imd_device_class_t)                              */
   int32_t cc_major, cc_minor; /* compute capability                                         */
   int32_t sm_count;
