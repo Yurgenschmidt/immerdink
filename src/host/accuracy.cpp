@@ -224,7 +224,8 @@ imd_status_t imd_err_min_moduli(const imd_tensor_t* A, const imd_tensor_t* B, co
     if (const imd_status_t st = lower(*A, *B, *C, &lw); st != IMD_STATUS_SUCCESS) return st;
     if (o.mode == IMD_EMULATE && !lw.empty_output() && lw.k >= 2 && !gemm_dims_ok(lw))
       return IMD_STATUS_INVALID_VALUE;
-    if (o.mode == IMD_HWGEMM && !lw.empty_output() && lw.k >= 2 && !hw_dims_ok(lw))
+    if (o.mode == IMD_HWGEMM && !lw.empty_output() && lw.k >= 2 &&
+        !hw_dims_ok(lw, hw_slab_len(o.k_slab, lw.k)))
       return IMD_STATUS_INVALID_VALUE;  // v1.21 §6i.6
     const int32_t dispatch = lw.empty_output()                     ? IMD_DISPATCH_NOOP
                              : lw.k == 0                           ? IMD_DISPATCH_SCALE

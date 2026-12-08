@@ -28,6 +28,7 @@
 #include "cutlass/layout/matrix.h"
 
 #include "../hwgemm.hpp"
+#include "hw_order.cuh"
 
 namespace imd::kernels {
 
@@ -66,10 +67,12 @@ struct HwOwn {
     double* C;
     int64_t c_si, c_sj, c_bs;          // affine C (when c_row / c_col / c_bat is null)
     const int64_t *c_row, *c_col, *c_bat;
-    int m, n, k;                       // k: the GEMM's K extent (k or k_hat)
+    int m, n, k;                       // n: the END of this launch's columns [j0, n), not C's n;
+                                       // k: the GEMM's K extent (k or k_hat)
     int k_iters;
     int64_t z0;                        // lambda of blockIdx.z = 0
-    int j0;                            // column of blockIdx.y = 0
+    int j0;                            // this launch's first column
+    int tiles_n, lg_strip;             // its column tiles; HwTileOrder's strip width (log2)
     double alpha, beta;
     bool vec2;                         // C affine with c_sj == 1 (the paired store may apply)
   };
@@ -80,12 +83,14 @@ struct HwOwn {
   }
 
   CUTLASS_DEVICE static void run(Params const& p, typename Mma::SharedStorage& smem) {
+    const cutlass::gemm::GemmCoord tile = HwTileOrder::get_tile_offset(p.lg_strip);
+    if (tile.n() >= p.tiles_n) return;  // the last strip's missing tiles (before n0: no overflow)
     const int tid = threadIdx.x;
     const int warp_idx = __shfl_sync(0xffffffffu, tid / 32, 0);
     const int lane = tid % 32;
     const int64_t lam = p.z0 + blockIdx.z;
-    const int m0 = blockIdx.x * TB::kM;
-    const int n0 = p.j0 + blockIdx.y * TB::kN;
+    const int m0 = tile.m() * TB::kM;
+    const int n0 = p.j0 + tile.n() * TB::kN;
 
     const double* A = p.A + (p.a_bat ? p.a_bat[lam] : lam * p.a_bs);
     const double* B = p.B + (p.b_bat ? p.b_bat[lam] : lam * p.b_bs);
@@ -112,6 +117,7 @@ struct HwOwn {
         for (int nj = 0; nj < kNj; ++nj) {
           const int j = n0 + warp_n * Warp::kN + nj * 8 + 2 * t;  // even; the pair is (j, j + 1)
           const int a = (mi + nj * kMi) * kE + 2 * h;
+          if (j >= p.n) continue;  // before c_col[j]: the table has no entry past n
           double* const dst = p.C + ci + (p.c_col ? p.c_col[j] : j * p.c_sj);
           if (kVecStore && p.vec2 && j + 1 < p.n &&
               (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
@@ -197,22 +203,27 @@ imd_status_t HwOwn<Arch, TB, Warp, Inst, S, LA, LB>::launch(const imd::detail::H
   p.a_bs = c.A.bstride, p.b_bs = c.B.bstride, p.a_bat = c.A.bat, p.b_bat = c.B.bat;
   p.C = c.C, p.c_si = c.c_si, p.c_sj = c.c_sj, p.c_bs = c.c_bstride;
   p.c_row = c.c_row, p.c_col = c.c_col, p.c_bat = c.c_bat;
-  p.m = static_cast<int>(c.m), p.n = static_cast<int>(c.n), p.k = static_cast<int>(c.k);
+  p.m = static_cast<int>(c.m), p.k = static_cast<int>(c.k);  // p.n: per chunk, below
   p.k_iters = static_cast<int>((c.k + TB::kK - 1) / TB::kK);
   p.alpha = c.alpha, p.beta = c.beta;
   p.vec2 = c.c_row == nullptr && c.c_col == nullptr && c.c_sj == 1 && imd::detail::hw_own_vec2();
   constexpr int64_t kMaxGrid = 65535;
   const int64_t tiles_m = (c.m + TB::kM - 1) / TB::kM;
-  if (tiles_m > INT32_MAX) return IMD_STATUS_INVALID_VALUE;
-  constexpr int64_t col_chunk = kMaxGrid * 64;  // as stage 1: a multiple of every tile's N
-  static_assert(TB::kN % 64 == 0 || 64 % TB::kN == 0, "tile N must divide the column chunk");
+  if (tiles_m > INT32_MAX / kHwStrip) return IMD_STATUS_INVALID_VALUE;  // grid.x; unreachable (§6i.6)
+  // As stage 1: at most 65535 tiles of any width. Not a multiple of 128: the chunk's last
+  // 128-wide tile is partial, and p.n (the chunk's end) keeps it out of the next chunk's columns.
+  constexpr int64_t col_chunk = kMaxGrid * 64;
+  static_assert(TB::kN >= 64, "a column chunk must fit 65535 tiles");
   for (int64_t z0 = 0; z0 < c.b; z0 += kMaxGrid) {
     const int64_t nb = c.b - z0 < kMaxGrid ? c.b - z0 : kMaxGrid;
     for (int64_t j0 = 0; j0 < c.n; j0 += col_chunk) {
       const int64_t nn = c.n - j0 < col_chunk ? c.n - j0 : col_chunk;
-      p.z0 = z0, p.j0 = static_cast<int>(j0);
-      const dim3 grid(static_cast<unsigned>(tiles_m),
-                      static_cast<unsigned>((nn + TB::kN - 1) / TB::kN), static_cast<unsigned>(nb));
+      p.z0 = z0, p.j0 = static_cast<int>(j0), p.n = static_cast<int>(j0 + nn);
+      const cutlass::gemm::GemmCoord tiles(static_cast<int>(tiles_m),
+                                           static_cast<int>((nn + TB::kN - 1) / TB::kN),
+                                           static_cast<int>(nb));
+      p.tiles_n = tiles.n(), p.lg_strip = HwTileOrder::get_log_tile(tiles);
+      const dim3 grid = HwTileOrder::get_grid_shape(tiles);
       hw_own_kernel<K><<<grid, kThreads, kSmemBytes, stream>>>(p);
       if (cudaPeekAtLastError() != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
     }

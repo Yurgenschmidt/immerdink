@@ -106,6 +106,26 @@ SLAB_CASES = [
     ("slab_affine", "ik,jk->ij", dict(i=5, j=6, k=100), None, (False, False), False, 32, 32),
 ]
 
+# (what, extents, k_slab, accepted). CUTLASS counts K steps and row tiles in 32-bit ints that
+# round up first (k + 15, m + 127): at 2^31 - 15 and 2^31 - 127 they overflow. m and n share a
+# limit because a column-major C runs as C^T, with the two swapped.
+G = 1 << 31
+LIMITS = [
+    ("k = 2^31 - 16", dict(i=2, j=3, k=G - 16), 0, True),
+    ("k = 2^31 - 15", dict(i=2, j=3, k=G - 15), 0, False),
+    ("k = 2^31 + 40", dict(i=2, j=3, k=G + 40), 0, False),
+    ("k = 2^31 + 40, k_slab 2^30", dict(i=2, j=3, k=G + 40), 1 << 30, True),
+    ("k = 2^31 + 40, k_slab 2^31 - 16", dict(i=2, j=3, k=G + 40), G - 16, True),
+    ("k = 2^31 + 40, k_slab 2^31 - 15", dict(i=2, j=3, k=G + 40), G - 15, False),
+    ("m = 2^31 - 128", dict(i=G - 128, j=3, k=2), 0, True),
+    ("m = 2^31 - 127", dict(i=G - 127, j=3, k=2), 0, False),
+    ("n = 2^31 - 128", dict(i=3, j=G - 128, k=2), 0, True),
+    ("n = 2^31 - 127", dict(i=3, j=G - 127, k=2), 0, False),
+    ("m = 2^31", dict(i=G, j=3, k=2), 0, False),
+    ("n = 2^31", dict(i=3, j=G, k=2), 0, False),
+    ("5e9 elements in A, B and C", dict(i=70720, j=70720, k=70720), 0, True),
+]
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -175,7 +195,21 @@ def main():
             if "INVALID_VALUE" not in str(e):
                 fails += 1
                 print(f"FAIL  k_slab {k_slab} in {mode}: {e}")
-    n = len(CASES) + len(SLAB_CASES)
+    # The size limits (DESIGN §6i.6), each at its last accepted and first refused value
+    for what, ext, k_slab, ok in LIMITS:
+        try:
+            lw = host.lowering("ik,jk->ij", ext, N=8, mode="HWGEMM", k_slab=k_slab, lib=lib)
+            got = lw.status
+            host.workspace_size("ik,jk->ij", ext, N=8, mode="HWGEMM", k_slab=k_slab, lib=lib)
+            acc = got == "SUCCESS"
+        except host.ImmerdinkError as e:
+            acc, got = False, str(e)
+        if acc != ok or (not ok and "INVALID_VALUE" not in got):
+            fails += 1
+            print(f"FAIL  limit {what}: {got}, want {'accepted' if ok else 'INVALID_VALUE'}")
+        else:
+            print(f"ok    limit {what}: {'accepted' if ok else 'refused'}")
+    n = len(CASES) + len(SLAB_CASES) + 3 + len(LIMITS)
     print(f"{n - fails}/{n} cases ok")
     return 1 if fails else 0
 

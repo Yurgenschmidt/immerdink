@@ -83,6 +83,10 @@ if(Python3_FOUND)
   add_test(NAME hwgemm_perf
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hw_perf.py"
                    --host-lib "$<TARGET_FILE:immerdink_host>")
+  # issue #75: bench/hw_fit.py recovers known IMD_HWGEMM parameters from bench/sweep_hw_calib.txt. CPU only.
+  add_test(NAME bench_hw_fit_selftest
+           COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/bench/test_hw_fit.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
   # DESIGN v1.8 §6c: the performance model (calibration, features, rank). CPU only.
   add_test(NAME host_perf
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_host.py"
@@ -268,6 +272,13 @@ add_executable(test_graph test_graph.cpp)
 target_link_libraries(test_graph PRIVATE immerdink CUDA::cudart imd_warnings)
 add_test(NAME graph_capture COMMAND test_graph)
 set_tests_properties(graph_capture PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+
+# DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers. A case that does not fit the
+# card's free memory is skipped and counted (all of them fit 80 GB; two shapes fit 24 GB); skipped as a test only when no large case fits.
+add_executable(test_hwgemm_sizes test_hwgemm_sizes.cu)
+target_link_libraries(test_hwgemm_sizes PRIVATE immerdink CUDA::cudart)
+add_test(NAME hwgemm_sizes COMMAND test_hwgemm_sizes)
+set_tests_properties(hwgemm_sizes PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900 SKIP_RETURN_CODE 77)
 
 # LD_PRELOAD counter of CUDA runtime allocations: imd_contract must allocate nothing (M3).
 add_library(imd_alloc_shim SHARED alloc_shim.c)

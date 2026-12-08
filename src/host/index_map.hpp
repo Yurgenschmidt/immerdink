@@ -133,8 +133,12 @@ struct HwView {
 };
 IMD_HOST_INTERNAL HwView hw_view(const Lowered& lw);
 
-// §6i.6 row 5 for HWGEMM (non-empty output, k >= 2): m, n and one GEMM's K extent (the slab
-// length, §6i.3, or k when slab is 0) <= 2^31 - 1.
+// §6i.6 row 5 for HWGEMM (non-empty output, k >= 2): one GEMM's K extent (the slab length,
+// §6i.3, or k when slab is 0) <= kHwMaxK and m, n <= kHwMaxMN. CUTLASS rounds both up to a tile
+// in 32-bit ints: ceil(k / 16) (gemm_universal.h) and ceil(m / 128) (threadblock_swizzle.h) must
+// not pass 2^31 - 1 on the way. n has m's limit: a column-major C runs as C^T, the two swapped.
+constexpr int64_t kHwMaxK = (int64_t{1} << 31) - 16;
+constexpr int64_t kHwMaxMN = (int64_t{1} << 31) - 128;
 IMD_HOST_INTERNAL bool hw_dims_ok(const Lowered& lw, int64_t slab = 0);
 
 }  // namespace imd::detail

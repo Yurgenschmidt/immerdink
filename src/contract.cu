@@ -2586,7 +2586,7 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
     oc.alpha = alpha, oc.beta = h0 == 0 ? beta : 1.0;
     oc.tile = p.hw_tile;
     const imd_status_t st = hwgemm_own_enqueue(oc, stream);
-    IMD_PROF(stream, "HWGEMM own gemm");
+    IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
     if (st != IMD_STATUS_SUCCESS) return st;
   }
   return IMD_STATUS_SUCCESS;

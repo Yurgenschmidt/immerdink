@@ -915,6 +915,10 @@ class Calibration:
         out.update(self.warm)
         out.update(self.bands)
         out["rank.tie_ratio"] = r.tie_ratio
+        if r.hw_family != 0:  # v16 (§6i.5), optional: kept when a tool rewrites a file
+            out["hw_family"] = r.hw_family
+        if r.peak_fp64_tc_flops_per_s != 0:
+            out["peak_fp64_tc_flops_per_s"] = r.peak_fp64_tc_flops_per_s
         return out
 
     @property

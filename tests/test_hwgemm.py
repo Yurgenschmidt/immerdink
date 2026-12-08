@@ -138,14 +138,15 @@ def bit_mismatches(got, want, exact_zero=False):
 
 def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", launches=None,
              specials=False, tiles=(-1,), c_fill_nan=False, verbose=False, affine=True,
-             exact_zero=False, own=False):
+             exact_zero=False, own=False, vec=hz.VEC_GENERATE):
     """Plans DIRECT and HWGEMM for (A, B, C); expect = HWGEMM / DIRECT / SCALE (dispatch of
     the HWGEMM plan) or NOT_SUPPORTED (plan creation). Compares every (alpha, beta).
     affine = False: a stage-2 call (packs, scattered C or a multi-mode batch: workspace may be
     nonzero). exact_zero: zero signs must match too. own: the reference is the same HWGEMM
     plan on stage 1's CUTLASS kernel and the tested run uses the own kernel (hook), bit for
-    bit including zero signs."""
-    st, ws = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+    bit including zero signs. vec: the HWGEMM plan's offset tables (RESIDENT: built once, owned
+    by the plan; its device bytes must then match the tables it holds)."""
+    st, ws = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM, vec=vec)
     if expect == "NOT_SUPPORTED":
         if st != "NOT_SUPPORTED":
             raise Fail(f"{name}: workspace_size {st}, want NOT_SUPPORTED")
@@ -176,11 +177,19 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
         assert st == "SUCCESS", f"{name}: DIRECT plan {st}"
         for tile in tiles:
             lib.lib.imd_test_set_hw_tile(tile)
-            st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+            st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM, vec=vec)
             lib.lib.imd_test_set_hw_tile(-1)
             if st != "SUCCESS":
                 raise Fail(f"{name}: HWGEMM plan {st}")
             try:
+                if expect == "HWGEMM" and vec == hz.VEC_RESIDENT:
+                    # checked before the run: without the tables the kernel would write them
+                    # over the packs (or through a null workspace pointer)
+                    dev, entries = lib.plan_vec(ph)
+                    _, nbytes = lib.plan_device_bytes(ph)
+                    if (dev is not None) == affine or nbytes != (0 if affine else 8 * entries):
+                        raise Fail(f"{name}: resident tables at {dev}, {entries} entries, plan "
+                                   f"device bytes {nbytes}, {'fully affine' if affine else 'needed'}")
                 got_tile = plan_tile(lib, ph)
                 if expect == "HWGEMM" and tile >= 0 and got_tile != tile:
                     raise Fail(f"{name}: plan tile {got_tile}, want {tile}")
@@ -529,8 +538,54 @@ def suite_own(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
-def suite_chunks(lib, cuda, rng, ab, quick, verbose):
-    """Batches beyond one grid.z (65535) and columns beyond one grid.y chunk (65535 * 64)."""
+def suite_resident(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """IMD_VEC_RESIDENT: the offset tables live in the plan, not in the workspace. One call per
+    reason to need them (packed A, scattered C: workspace 0, several batch modes) and a fully
+    affine call, which has none."""
+    I1, J1, K1, L = 1, 2, 3, 6
+    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    kw = dict(vec=hz.VEC_RESIDENT, tiles=tiles, verbose=verbose)
+    A0, B0, C0 = (Desc([I1, K1], [70, 33], [33, 1]), Desc([K1, J1], [33, 41], [41, 1]),
+                  Desc([I1, J1], [70, 41], [41, 1]))
+    Ap = Desc([I1, K1], [70, 33], [2, 141])
+    Cs = Desc([I1, J1], [70, 41], [2, 143])
+    n = run_case(lib, cuda, "resident: A packed", Ap, B0, C0, ab, rng, affine=False, **kw)
+    n += run_case(lib, cuda, "resident: C scattered", A0, B0, Cs, ab, rng, affine=False, **kw)
+    A = Desc([L, L + 1, I1, K1], [2, 3, 4, 5], strides([2, 3, 4, 5], [3, 2, 1, 0], gap={0: 1}))
+    B = Desc([L + 1, L, K1, J1], [3, 2, 5, 6], strides([3, 2, 5, 6], [3, 2, 0, 1]))
+    Cd = Desc([L, L + 1, I1, J1], [2, 3, 4, 6], strides([2, 3, 4, 6], [3, 2, 1, 0]))
+    n += run_case(lib, cuda, "resident: multi-mode batch", A, B, Cd, ab, rng, affine=False, **kw)
+    n += run_case(lib, cuda, "resident: fully affine", A0, B0, C0, ab, rng, **kw)
+    return n
+
+
+def suite_order(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """The tile order (§6i.7, hw_order.cuh): every number of column tiles from 1 to 17 (strips of
+    1, 2, 4 and 8, with and without padding), both routes (A packed: the own kernel), beta != 0: a
+    tile computed twice, or never, is wrong. C column-major runs as C^T: the row tiles are in strips."""
+    I1, J1, K1 = 1, 2, 3
+    n = 0
+    for w, tiles in (((64, (2,)), (128, (0, 1))) if cc_major >= 9 else ((64, (2,)),)):
+        for t in range(1, 18):
+            i_, j_, k_ = 2 * w + 5, t * w - (t % 3), 3
+            kw = dict(tiles=tiles, verbose=verbose)
+            for lc in "rc":
+                A, B, Cd = gemm_case(*((i_, j_) if lc == "r" else (j_, i_)), k_, 1, "r", "r", lc)
+                n += run_case(lib, cuda, f"order {t} x {w} C{lc}", A, B, Cd, [(3.0, -2.0)], rng, **kw)
+            A = Desc([I1, K1], [i_, k_], [2, 2 * i_ + 1])
+            B = Desc([K1, J1], [k_, j_], [j_, 1])
+            Cd = Desc([I1, J1], [i_, j_], [j_, 1])
+            n += run_case(lib, cuda, f"order {t} x {w} own", A, B, Cd, [(3.0, -2.0)], rng,
+                          affine=False, **kw)
+    return n
+
+
+def suite_chunks(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Batches beyond one grid.z (65535) and columns beyond one grid.y chunk (65535 * 64), the
+    latter also through the own kernel on every tile: 65535 * 64 is not a multiple of 128, so a
+    128-wide tile straddles the chunk border and must store only its own chunk's columns (with
+    beta != 0 a column stored twice is wrong)."""
+    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
     n = 0
     A, B, Cd = gemm_case(2, 3, 5, 70000, "r", "r", "r", batch=True)
     n += run_case(lib, cuda, "70000 batches", A, B, Cd, [(1.0, 0.0), (3.0, -2.0)], rng,
@@ -542,6 +597,8 @@ def suite_chunks(lib, cuda, rng, ab, quick, verbose):
             A, B, Cd = gemm_case(1, 65535 * 64 + 100, 2, 1, "r", "r", "r")
             n += run_case(lib, cuda, "4.19M columns", A, B, Cd, [(1.0, 1.0)], rng,
                           verbose=verbose)
+            n += run_case(lib, cuda, "4.19M columns, own kernel", A, B, Cd, [(3.0, -2.0)], rng,
+                          tiles=tiles, own=True, verbose=verbose)
         finally:
             lib.MAX_PLAN_VEC = saved
     return n
@@ -572,10 +629,12 @@ def main():
     ab = AB_QUICK if args.quick else AB_FULL
     total, failed = 0, []
     suites = [("layouts", suite_layouts), ("values", suite_values), ("tensor", suite_tensor),
-              ("chunks", suite_chunks),
+              ("chunks", lambda *a: suite_chunks(*a, cc_major=cc)),
+              ("order", lambda *a: suite_order(*a, cc_major=cc)),
               ("tiles", lambda *a: suite_tiles(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
+              ("resident", lambda *a: suite_resident(*a, cc_major=cc)),
               ("slabs", lambda *a: suite_slabs(*a, cc_major=cc))]
     for name, fn in suites:
         try:

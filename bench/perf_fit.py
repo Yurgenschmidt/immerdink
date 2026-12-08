@@ -158,6 +158,11 @@ def parse_ext(s):
     return {kv.split("=")[0]: int(kv.split("=")[1]) for kv in s.split(",")}
 
 
+def is_hw(rec):
+    """An IMD_HWGEMM record (imd_bench --mode hwgemm): bench/hw_fit.py fits those classes."""
+    return "mode=hwgemm" in rec.get("variant", "")
+
+
 def variant_options(rec):
     """N, g, vec_mode, mode, k4 override of an imd record (from its variant string)."""
     v = rec.get("variant", "")
@@ -170,7 +175,8 @@ def variant_options(rec):
         k4 = rec.get("k4_config")  # the tuned plan's configuration
     return dict(N=int(rec["N"]), g=int(rec.get("g", 0) or 0),
                 vec_mode="RESIDENT" if "vec=resident" in v else "GENERATE",
-                mode="DIRECT" if "mode=direct" in v else "EMULATE", k4_config=k4)
+                mode="HWGEMM" if is_hw(rec) else "DIRECT" if "mode=direct" in v else "EMULATE",
+                k4_config=k4)
 
 
 class Sample:
@@ -238,7 +244,7 @@ def samples_from_records(records, lib=None, seed=None):
     """seed: the calibration whose sm_count / l2_bytes the features use (the measured GPU)."""
     out = []
     for r in records:
-        if r.get("status") != "ok":
+        if r.get("status") != "ok" or is_hw(r):  # HWGEMM: bench/hw_fit.py (its own call term)
             continue
         ka = record_k_align(r)
         meth = r.get("method")

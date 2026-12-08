@@ -5916,7 +5916,8 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
   host loop over λ).
 - C: affine with a unit stride → strided store; otherwise through `c_row` / `c_col`.
 - K0 runs only if some operand is packed, C is scattered or the batch has several modes (the
-  GEMM then reads the per-λ offsets: mutant needvec_no_multibat), and `vec_mode` is GENERATE.
+  GEMM then reads the per-λ offsets: mutant needvec_no_multibat), and `vec_mode` is GENERATE;
+  with RESIDENT the plan builds the same vectors once, in its own device memory.
   A fully
   affine call has workspace 0 and one launch. **[spec: IndexMap InPlaceExact, InPlaceUnitStride, HwAffineNoWs; HwGemmPipeline]**
 
@@ -6020,15 +6021,21 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
   The ranking reports; the caller chooses.
 Workspace exactness for HWGEMM joins `cert_workspace`.
 
-**6i.6 Limits.** m, n ≤ 2³¹ − 1 and k (or `k_slab`) ≤ 2³¹ − 1 per GEMM (CUTLASS GemmCoord;
-INVALID_VALUE, like row 5); when both operands are packed the GEMM's K extent is k̂, so k̂ ≤
-2³¹ − 1 (k ≤ 2³¹ − 16). Launch chunks: batches in chunks of ≤ 65535 (grid.z) and C's
+**6i.6 Limits.** The limits are on single fused extents, not on element counts: offsets,
+strides and byte counts are 64-bit on every path, so A, B and C may each have more than 2³² elements
+(`tests/test_hwgemm_sizes.cu`: known exact answers above 2³¹ and 2³²). Per GEMM, m, n ≤ 2³¹ − 128 and k
+(the slab length with `k_slab`) ≤ 2³¹ − 16; beyond that INVALID_VALUE, like row 5. Why not 2³¹ − 1:
+CUTLASS holds extents in 32-bit ints and rounds up before it divides by the tile, (k + 15) / 16
+K steps and (m + 127) / 128 row tiles, which overflow past these values. n has m's limit because
+a column-major C runs as C^T with the two swapped. A longer k runs in slabs (`k_slab`, §6i.3). Launch chunks:
+batches in chunks of ≤ 65535 (grid.z) and C's
 columns (after the C^T swap of a column-major C) in chunks of 65535 · 64 (≤ 65535 tiles on
 grid.y for every tile width), so `kernel_launches` = ⌈b / 65535⌉ · ⌈cols / (65535 · 64)⌉
-whatever the tile. **[spec: IndexMap]**
+whatever the tile. A chunk is not a multiple of a 128-wide tile: its last tile is partial, and each
+launch stores only its own chunk's columns. **[spec: IndexMap]**
 
 **6i.7 Kernels per device class.** CUTLASS 2.x FP64 tensor-op GEMMs (`GemmUniversal`, batched
-mode, identity swizzle, alignment 1) with the library's own epilogue operator (§3.7 store_out,
+mode, alignment 1) with the library's own epilogue operator (§3.7 store_out,
 not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carry sm_90+ code:
 `ptxVersion` ≥ 90), `arch::Sm80` 8×8×4 on sm_80 / sm_89 (a different kernel). One instantiation
 per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
@@ -6038,6 +6045,11 @@ fixed at plan creation (reproducibility): the provisional rule `hwgemm_tile` (64
 ≤ 64; 64×128 when 128×128 tiles would fill fewer than half the SMs; else 128×128), fitted to
 the six gate shapes, or the benchmark hook `imd_prof_set_hw_tile`. The per-shape rule is the
 tuning stage's deliverable. Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
+Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
+row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
+running together share rows of A as well as columns of B. The grid is (row tiles · width, ⌈column tiles / width⌉,
+batches); the last strip is padded, and its extra blocks return at once. The order never changes a tile's sums,
+so the bits and the launch count are those of the plain order.
 Stage 2 (calls that are not fully affine) runs an immerdink-owned kernel (`src/hwgemm/hw_own.cuh`)
 on the same tiles: CUTLASS's `threadblock::DefaultMma`, the exact mainloop `GemmUniversal`
 instantiates, called the same way (so the sums are the same bits: `tests/test_hwgemm.py` suite

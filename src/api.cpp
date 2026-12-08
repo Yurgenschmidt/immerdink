@@ -254,8 +254,10 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
                       ? imd::detail::hw_tile_override()
                       : imd::detail::hwgemm_tile(e.m, e.n, e.b, p->info.device.cc_major, e.sms);
     }
-    if (e.path != imd::detail::Path::kNoop && e.path != imd::detail::Path::kHwGemm &&
-        an.options.vec_mode == IMD_VEC_RESIDENT) {
+    // A fully affine HWGEMM call reads no vectors (§6i.2: plan_data gives it no vec_count).
+    const bool uses_vec = e.path != imd::detail::Path::kNoop &&
+                          !(e.path == imd::detail::Path::kHwGemm && e.hw.fully_affine());
+    if (uses_vec && an.options.vec_mode == IMD_VEC_RESIDENT) {
       // §4 K0 v1.2 IMD_VEC_RESIDENT: build the vectors once in plan-owned device memory
       // (freed by the plan), on this thread's default stream, and wait for them.
       e.vec_resident = true;

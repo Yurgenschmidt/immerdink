@@ -2132,7 +2132,8 @@ imd_status_t imd_perf_rank(const imd_tensor_t* A, const imd_tensor_t* B, const i
       int64_t k_full = 0;
       {
         imd_options_t o = nat;
-        o.mode = IMD_HWGEMM, o.k_slab = 0, o.vec_mode = IMD_VEC_GENERATE;
+        // with a slab: a k over the one-GEMM limit (§6i.6) is valid only in slabs
+        o.mode = IMD_HWGEMM, o.k_slab = kHwQ, o.vec_mode = IMD_VEC_GENERATE;
         Analysis an;
         ExecPlan e;
         if (analyze_with(A, B, C, &o, sel, nullptr, &an) == IMD_STATUS_SUCCESS &&
@@ -2169,11 +2170,12 @@ imd_status_t imd_perf_rank(const imd_tensor_t* A, const imd_tensor_t* B, const i
               b2.c.total_bytes > a.c.total_bytes && a.c.total_bytes <= req->budget_bytes) {
             const double slope = static_cast<double>(b2.c.total_bytes - a.c.total_bytes) / 16;
             const double room = static_cast<double>(req->budget_bytes - a.c.total_bytes);
-            int64_t L = 16 + static_cast<int64_t>(std::floor(room / slope / 16)) * 16;
-            L = std::min(L, (k_full + 15) / 16 * 16);
+            const int64_t top = k_full > kHwMaxK ? kHwMaxK : (k_full + 15) / 16 * 16;
+            int64_t L = 16 + 16 * static_cast<int64_t>(std::floor(
+                                      std::min(room / slope, static_cast<double>(top)) / 16));
+            L = std::min(L, top);
             // The line is exact up to 256 bytes of alignment per pack (spec/params.py
             // cert_hw_workspace): step down to a fitting L, then up while L + 16 still fits.
-            const int64_t top = (k_full + 15) / 16 * 16;
             const auto fits = [&](int64_t len) {
               imd_options_t o = nat;
               o.mode = IMD_HWGEMM, o.k_slab = len, o.vec_mode = vec;
@@ -2183,6 +2185,9 @@ imd_status_t imd_perf_rank(const imd_tensor_t* A, const imd_tensor_t* B, const i
             for (int it = 0; it < 64 && L > 16 && !fits(L); ++it) L -= 16;
             for (int it = 0; it < 64 && L + 16 <= top && fits(L + 16); ++it) L += 16;
             if (fits(L)) add(L);
+          } else if (k_full > kHwMaxK && a.c.status == IMD_STATUS_SUCCESS &&
+                     a.c.total_bytes <= req->budget_bytes) {
+            add(kHwMaxK);  // nothing packed: the footprint has no L, only the limit needs slabs
           }
         }
         if (!vec_matters) break;
