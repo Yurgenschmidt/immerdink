@@ -2581,7 +2581,7 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
     } else {
       oc.c_row = at(vo.c_row), oc.c_col = at(vo.c_col);
     }
-    oc.c_bstride = v.bstride[2];
+    oc.c_bstride = v.bstride[2], oc.c_pair = v.c_pair;
     if (!v.batch_affine) oc.c_bat = at(vo.c_bat);
     oc.alpha = alpha, oc.beta = h0 == 0 ? beta : 1.0;
     oc.tile = p.hw_tile;

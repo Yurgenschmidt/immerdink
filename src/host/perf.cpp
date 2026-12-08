@@ -487,7 +487,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   }
   // The GEMM: per slab the padded tiles' flops, the idle CTA slots of the last wave (in flops),
   // the DRAM bytes (a packed operand's k-hat buffer, an affine one's source; C written S times
-  // and read S - 1 + [beta != 0] times, 32-byte sectors per element when scattered).
+  // and read S - 1 + [beta != 0] times, 32-byte sectors per element when its columns are scattered).
   const double tiles = b * std::ceil(gm / tm) * std::ceil(gn / tn);
   const double tile_flops = 2 * tm * tn;
   const double flop = tiles * tile_flops * hat_sum;
@@ -497,7 +497,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   double ab = 0;
   for (int x = 0; x < 2; ++x)
     ab += pk[x] ? 8 * b * rows[x] * hat_sum : 8 * rows[x] * len_sum * (bcast[x] ? 1 : b);
-  const double csec = hv.acc[2].affine ? 1.0 : 4.0;
+  const double csec = hv.acc[2].affine || hv.c_pair ? 1.0 : 4.0;  // c_pair: runs along C's fastest index
   const double c_rw = dbl(S) + dbl(S - 1) + (beta_read ? 1 : 0);
   const double cbytes = 8 * b * m * n * c_rw * csec;
   const double bytes = ab + cbytes;

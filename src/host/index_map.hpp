@@ -111,9 +111,15 @@ IMD_HOST_INTERNAL PackPivot pack_pivot(const Lowered& lw, int X);
 // put each group's smallest |s_C| first, so the first fused modes are compared.
 IMD_HOST_INTERNAL bool k5_batch_fastest(const Lowered& lw);
 
+// DESIGN §6i.2 "Row orders" (spec/IndexMap.tla HwOrders): IMD_HWGEMM's orders of I and J. An
+// operand that is not affine in the canonical order but is in its own (|s_X|, |s_C|, pos) gets
+// its own, so it is read in place and only C is scattered; for J only if that does
+// not tear C's neighbouring columns too far apart for this k (index_map.cpp). K and L stay: K's order decides the bits. To be called when the hardware GEMM runs, before hw_view.
+IMD_HOST_INTERNAL void hw_orders(Lowered* lw);
+
 // DESIGN v1.21 §6i.2 (spec/IndexMap.tla HwFm, HwAcc, HwView): IMD_HWGEMM's per-tensor access,
-// a pure function of the lowering (post-swap roles, canonical orders). X's view of a group is
-// the group's canonical label order fused over X's strides ALONE (a label X lacks has stride
+// a pure function of the lowering (post-swap roles, the orders of hw_orders). X's view of a group
+// is the group's label order fused over X's strides ALONE (a label X lacks has stride
 // 0 there). X's 2-D view (A: I x K, B: J x K, C: I x J) is AFFINE iff each of its two groups
 // is empty or one fused mode, both strides are >= 0 and one of them is exactly +1 (an empty
 // group is a free unit dimension). Layout: ROW (second index contiguous, ld = first stride)
@@ -128,6 +134,10 @@ struct HwView {
   HwAccess acc[3];              // post-swap A (I x K), B (J x K), C (I x J)
   bool batch_affine = false;    // at most one fused L mode (the lowering's fusion)
   int64_t bstride[3] = {0, 0, 0};  // that mode's stride per tensor (0 without L modes)
+  // Columns j and j + 1 (j even) of C are neighbours in memory: J's first mode over C has stride
+  // 1, and an even extent or no mode after it. The own kernel then stores them as one 16-byte
+  // pair, also when C's rows or its other column modes are scattered.
+  bool c_pair = false;
   bool need_vec = true;         // a pack, C's scatter store or per-lambda offsets need vec
   bool fully_affine() const { return !need_vec; }
 };

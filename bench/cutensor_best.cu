@@ -202,6 +202,8 @@ int main(int argc, char** argv) {
       {"batchfast", "ikl", "kjl", "ijl", {{'i', 1024}, {'j', 1024}, {'k', 1024}, {'l', 16}}},
       {"batchslow", "lik", "ljk", "lij", {{'i', 1024}, {'j', 1024}, {'k', 1024}, {'l', 16}}},
       // A has 2.42e9 elements (over 2^31 = 2.147e9), 19.3 GB: a plain matrix, then one that must be permuted
+      {"freebatch", "ijk", "jr", "irk", {{'i', 700}, {'j', 700}, {'k', 700}, {'r', 128}}},
+      {"ord_cols", "ik", "bak", "iab", {{'i', 512}, {'a', 64}, {'b', 64}, {'k', 8192}}},
       {"big_mat", "ik", "jk", "ij", {{'i', 73728}, {'j', 512}, {'k', 32768}}},
       {"big_perm", "kaib", "jk", "abij", {{'k', 4096}, {'a', 96}, {'i', 64}, {'b', 96}, {'j', 64}}},
   };

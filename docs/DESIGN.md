@@ -5898,7 +5898,9 @@ K-slabs on both paths (§6i.3), and the HWGEMM performance model in the planning
 
 **6i.1 Dispatch.** NOOP (b·m·n = 0), SCALE (k = 0 or α = 0: the β-only kernel, once; on a
 fully affine call, which has no scatter vectors, a strided β-only kernel with the same
-operations), DIRECT (K-empty, k = 1), else HWGEMM. Int8 packs: accepted and ignored, exactly as DIRECT (§6b).
+operations), DIRECT (K-empty, k = 1), else HWGEMM. Int8 packs: their keys are checked, then they
+are ignored. Unlike DIRECT, a HWGEMM plan does not adopt their orders (§6b.2): it has the
+workspace and the bits of the plan without packs.
 The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
 
 **6i.2 Operand access.** Per post-swap operand X, a pure function of the lowering, reported in
@@ -5914,7 +5916,26 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
 - Batch (one decision per call): one fused batch mode → a per-operand stride (0 = broadcast);
   several → per-λ base offsets from the λ scatter vectors (so K0 runs), read once per CTA (no
   host loop over λ).
-- C: affine with a unit stride → strided store; otherwise through `c_row` / `c_col`.
+- C: affine with a unit stride → strided store; otherwise through `c_row` / `c_col`. The own
+  kernel stores columns j and j + 1 (j even) with one 16-byte instruction when they are
+  neighbours in C: the first mode of J over C has stride 1 and an even extent, or no mode after
+  it. C's rows may be scattered. **[spec: IndexMap HwPairExact]**
+- **Row orders.** The canonical order of the free groups I and J follows C's strides (§5 step 8).
+  An operand that is one contiguous matrix in its *own* order then looks permuted and would be
+  packed: in `kaib,jk->abij` A holds its rows as (a, i, b), C as (a, b, i). HWGEMM therefore
+  gives the group of a non-affine operand the operand's order (|s_X|, |s_C|, position) if that
+  makes the operand affine: the operand is read in place, and only C, usually the smaller
+  tensor, is scattered. The order of I and J does not change the order in which a sum adds its
+  products, so the bits stay the same. K, which does decide the bits, and L keep the canonical order.
+  - I (the GEMM's A): always. The column pairs of C are not affected.
+  - J (the GEMM's B): only if the stores of C stay cheap. A tile stores 64 or 128 neighbouring
+    columns. Let p be the number of columns between two neighbours of C in the operand's
+    order. For p > 1 a share min(p, 64) / 64 of the stores writes a single element of a 32-byte
+    sector, which costs about 6 times as much as packing one element (estimated from H100 and
+    H200 timings of whole calls; not yet measured alone). C has b·m·n elements and the pack
+    b·n·k, so the order is taken iff 6·m·min(p, 64) ≤ 64·k, or p = 1, or J has no unit stride
+    in C (no neighbours to lose).
+  **[spec: IndexMap HwOrders, HwOrderExact; mutants order_stale, order_k]**
 - K0 runs only if some operand is packed, C is scattered or the batch has several modes (the
   GEMM then reads the per-λ offsets: mutant needvec_no_multibat), and `vec_mode` is GENERATE;
   with RESIDENT the plan builds the same vectors once, in its own device memory.
@@ -5986,7 +6007,8 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
   on stage 1, unswapped on the own kernel), wave (the idle CTA slots of the last wave, in the
   same flops; occupancy from `kernel.hw_gemm_<tile>`), byte (DRAM: a packed operand's k̂
   buffer, an affine operand's source once per batch, or once when broadcast (batch stride 0),
-  C written S times and read S − 1 + [β ≠ 0] times, ×4 for a scattered C's 32-byte sectors),
+  C written S times and read S − 1 + [β ≠ 0] times, ×4 for the 32-byte sectors of a C whose
+  neighbouring columns are not stored in pairs),
   own (flop again on the own kernel: its efficiency against stage 1), call. Time = launch +
   call + max(flop + wave + own (clock-bound), byte); the pack is the plain sum.
   Every hw key, band and `kernel.hw_*` row is optional, so every older calibration file
