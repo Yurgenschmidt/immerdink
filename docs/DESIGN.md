@@ -102,7 +102,7 @@ before) is now the optional key `warm.kl_drop` (§6c.9), so a hand-built `imd_pe
 zero `param`.
 The change lists are at the end.
 v1.20 (§6h, issue 18, docs/NOTES-18.md) adds the device class, the table-set selection rule and the plan status on host API 14: what the library knows about the GPU it runs on, which fitted constants it uses for it, and whether it can run there at all. No semantic, layout, launch, pack-format or TLA+ change; results are bit-identical on every card that runs. Changed text is marked **[v1.20]**.
-v1.23 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.23]**. Packing an operand in pieces is **designed and not implemented**: the specification and the oracle have it, the library does not; marked **[v1.23, not implemented]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model.)
+v1.23 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.23]**. Packing an operand in pieces is implemented too, except its time prediction. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model.)
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -2576,9 +2576,7 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
 
 ### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.23]
 
-**State.** Implemented: "Contracting without the data" below, flag value 2 included. Not
-implemented yet: the new functions (`begin`, pieces and their host queries), so no library call
-writes a 2 today.
+**State.** Implemented, except the time prediction of a piece (`imd_perf_predict_pack_piece`).
 
 **What and why.** `imd_pack` needs the whole FP64 operand X in GPU memory, and a contraction
 keeps needing it, because outputs that meet an Inf or NaN are recomputed from it. In the large
@@ -2593,7 +2591,7 @@ contracted elements of one combination of kept indices; σ is its power-of-two s
 stored length, k rounded up to 16 or 64. **K5** is the kernel that turns residues back into FP64
 outputs. An operand is **in-line** when the contraction encodes it itself, else **packed**.
 
-**Functions.** The header gets them when they are implemented.
+**Functions.**
 ```c
 /* immerdink_host.h */
 typedef struct {
@@ -2716,6 +2714,21 @@ does not detect that.
 
 The two device calls only launch kernels, as `imd_pack` does: no GPU allocation, no
 synchronization, and they can be captured in a CUDA graph (`begin` must be part of the replay).
+
+**How a piece runs on the GPU.** `imd_pack` encodes with the kernel KL (§4, one launch for σ, flags
+and all planes). A piece uses KL too, and no kernel was added or changed for it. The variant
+"klwarp" of KL takes its row and tile counts from the host. There the arguments `b` and `rows_pad`
+only set two things: the distance between planes, b·rows_pad·k̂, and the place of row r of batch λ,
+λ·rows_pad + r. A legal piece has a single batch (λ = 0) or all rows of each of its batches. So the
+host passes (b·r, 1) in the first case and (b, r) in the second, with b and r of the **whole** pack,
+and pointers to the piece's first row. Both give the pack's distance b·r·k̂, and KL's zeroing of
+padding rows (rows_pad > rows) never runs (`KlPiece`, src/contract.cu). The other KL variants compute
+the row count from `b`, so a piece always takes klwarp, also on the RTX 4090, where `imd_pack` does
+not. The packed bytes are the same. The read order, tile shape and direct loads follow the piece's
+own strides; the instruction-sequence set is the handle's. `begin` is a small kernel of its own
+(`kp_begin`).
+**[tests: `packed_pieces`, `packed_pieces_seq*`: every byte after `begin` and after each piece
+against the oracle; `host_python`: the query; `graph_capture`]**
 
 ## 6d. Python front end (ROADMAP B1) [v1.9]
 
@@ -7099,7 +7112,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 ## v1.23 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07)
 
 - Implemented 2026-12-08: `imd_contract_packed` with `data = NULL` for a packed operand of an EMULATE plan, and NaN for
-  rows with flag 2. Not implemented: `imd_pack_begin`, `imd_pack_piece` and their host queries.
+  rows with flag 2; `imd_pack_begin`, `imd_pack_piece` and `imd_pack_piece_layout`. Not implemented:
+  `imd_perf_predict_pack_piece`.
 
 - Specification: new module `PackPieces`; `PackedOperand` (missing data, dropping X after the pack), `IndexMap`
   (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already

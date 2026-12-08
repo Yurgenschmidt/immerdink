@@ -99,6 +99,45 @@ IMD_API imd_status_t imd_pack(imd_pack_t pack, const double* X, void* packed,
                               size_t packed_bytes, void* ws, size_t ws_bytes,
                               cudaStream_t stream);
 
+/* Packing in pieces (DESIGN §6b.12): the same packed bytes as one imd_pack, but X never has to be
+ * in GPU memory as a whole. Call imd_pack_begin once per fill, then imd_pack_piece for pieces that
+ * together cover X, in any order (imd_pack_piece_layout in immerdink_host.h says which pieces are
+ * legal and what workspace each needs). Both only launch kernels: no GPU allocation, no
+ * synchronization, capture-safe.
+ *
+ * The caller orders, by stream or event: begin before the pieces of its fill; pieces that share a
+ * row one after the other (the last one counts); begin and all pieces before any contraction that
+ * reads the pack; every earlier call on the packed buffer before the next begin; and a piece
+ * before its FP64 buffer or workspace is reused. Pieces without a common row may run at the same
+ * time on several streams, each with its own workspace. The library does not detect a violation,
+ * and the result can be a wrong finite number.
+ *
+ * X is known only by its indices here. So the plan must describe the operand with the same modes
+ * in the same order, extents and strides as the pack descriptor; a plan that exchanges two modes
+ * can match the pack's key and give wrong numbers.
+ *
+ * imd_pack_begin marks every row "never packed": an output that uses a row no piece has filled is
+ * NaN. It is needed before every fill, also when a buffer is refilled. Checks, in order: pack
+ * NULL, packed NULL with pack_bytes > 0, or X's strides break the rule C's must obey (sorted by |stride|,
+ * each |stride| exceeds the span of the faster modes, so every element has its own address; DESIGN
+ * §5 row 4, repeated labels merged) -> INVALID_VALUE; an empty pack -> SUCCESS; MISALIGNED (packed 256 bytes);
+ * packed_bytes < pack_bytes -> INSUFFICIENT_WORKSPACE. One kernel. */
+IMD_API imd_status_t imd_pack_begin(imd_pack_t pack, void* packed, size_t packed_bytes,
+                                    cudaStream_t stream);
+/* Encode one piece into the rows it fills; no other byte of `packed` is written. X points to the
+ * piece's first element (index `start`), in a buffer with the piece's own strides. Checks, in
+ * order: pack, piece or an array NULL, a too small struct_size, rank, X's strides (as
+ * imd_pack_begin), the range, overflow of the piece's strides -> INVALID_VALUE (non-zero bytes of
+ * *piece beyond the size this library knows -> NOT_SUPPORTED); an empty piece or pack -> SUCCESS,
+ * nothing touched; a contracted mode cut or rows that are not consecutive -> NOT_SUPPORTED; X,
+ * packed or ws NULL -> INVALID_VALUE; ALIASING (the piece's buffer, ws, and the whole packed
+ * buffer, pairwise); MISALIGNED (X 8 bytes, packed and ws 256); packed_bytes < pack_bytes (of the
+ * whole pack) or ws_bytes < the piece's ws_bytes -> INSUFFICIENT_WORKSPACE. Two kernels.
+ * ALLOC_FAILED: no host memory for the O(rank) tables of the call. */
+IMD_API imd_status_t imd_pack_piece(imd_pack_t pack, const imd_piece_t* piece, const double* X,
+                                    void* packed, size_t packed_bytes, void* ws, size_t ws_bytes,
+                                    cudaStream_t stream);
+
 /* imd_plan_create with packed operands (NULL pack: that operand is packed in-line; both NULL:
  * imd_plan_create): its statuses, then PACK_MISMATCH (the pack does not fit the plan:
  * imd_lowering_packed's pack_mismatch says why), then the §3.2 RN acceptance. The plan

@@ -238,6 +238,111 @@ imd_status_t pack_lower(const imd_pack_desc_t& d, const KAlignSel& sel, PackLowe
   }
   o.key = pack_key(o.format, o.N, o.rounding, o.b, o.r, o.k, o.fused[kPackL], o.fused[kPackR],
                    o.fused[kPackK]);
+  std::vector<int64_t> ext, str;
+  for (const PackLabel& l : labs) ext.push_back(l.extent), str.push_back(l.stride);
+  o.one_address = o.layout.total == 0 ||
+                  sorted_stride_rule({static_cast<int32_t>(labs.size()), ext.data(), str.data(), nullptr});
+  return IMD_STATUS_SUCCESS;
+}
+
+imd_status_t piece_lower(const imd_tensor_t& X, const PackLowered& pl, const imd_piece_t* piece,
+                         PieceLowered* out) {
+  PieceLowered& o = *out;
+  o = PieceLowered{};
+  o.reason = IMD_PIECE_INVALID;
+  if (piece == nullptr || piece->struct_size < sizeof(imd_piece_t)) return IMD_STATUS_INVALID_VALUE;
+  const auto* bytes = reinterpret_cast<const unsigned char*>(piece);
+  if (std::any_of(bytes + sizeof(imd_piece_t), bytes + piece->struct_size,
+                  [](unsigned char c) { return c != 0; }))
+    return IMD_STATUS_NOT_SUPPORTED;  // a field of a later version
+  if (piece->rank != X.rank || piece->start == nullptr || piece->extent == nullptr ||
+      piece->stride == nullptr)
+    return IMD_STATUS_INVALID_VALUE;
+  if (!pl.one_address) {
+    o.reason = IMD_PIECE_PACK;
+    return IMD_STATUS_INVALID_VALUE;
+  }
+  // The range per distinct label, and the piece's strides merged as X's (a repeated label is a diagonal).
+  struct Part {
+    int32_t label;
+    int64_t start, extent, full;
+    i128 stride;
+  };
+  std::vector<Part> parts;
+  bool empty = pl.layout.total == 0;
+  for (int32_t p = 0; p < X.rank; ++p) {
+    const int64_t s = piece->start[p], e = piece->extent[p];
+    if (s < 0 || e < 0 || s > X.extent[p] || e > X.extent[p] - s) return IMD_STATUS_INVALID_VALUE;
+    empty = empty || e == 0;
+    const auto it = std::find_if(parts.begin(), parts.end(),
+                                 [&](const Part& q) { return q.label == X.label[p]; });
+    if (it == parts.end())
+      parts.push_back({X.label[p], s, e, X.extent[p], piece->stride[p]});
+    else if (it->start != s || it->extent != e)
+      return IMD_STATUS_INVALID_VALUE;
+    else
+      it->stride += piece->stride[p];
+  }
+  if (empty) {
+    o.reason = IMD_PIECE_OK;
+    return IMD_STATUS_SUCCESS;
+  }
+  constexpr i128 kMax = INT64_MAX;
+  for (const Part& q : parts)
+    if (q.stride > kMax || q.stride < -kMax) return IMD_STATUS_INVALID_VALUE;
+  if (!span_fits({X.rank, piece->extent, piece->stride, X.label})) return IMD_STATUS_INVALID_VALUE;
+
+  const auto part = [&](int32_t label) -> const Part& {
+    return *std::find_if(parts.begin(), parts.end(), [&](const Part& q) { return q.label == label; });
+  };
+  // The rule: every contracted label complete, and every kept label faster than one with more than
+  // one index. `need`: these labels, in that order.
+  std::vector<int32_t> kept = pl.order[kPackR];
+  kept.insert(kept.end(), pl.order[kPackL].begin(), pl.order[kPackL].end());
+  size_t slow = 0;
+  for (size_t d = 0; d < kept.size(); ++d)
+    if (part(kept[d]).extent > 1) slow = d;
+  std::vector<int32_t> need = pl.order[kPackK];
+  const size_t num_k = need.size();
+  need.insert(need.end(), kept.begin(), kept.begin() + static_cast<std::ptrdiff_t>(slow));
+  const auto bad = std::find_if(need.begin(), need.end(), [&](int32_t l) {
+    return part(l).extent != part(l).full;
+  });
+  if (bad != need.end()) {
+    o.reason = static_cast<size_t>(bad - need.begin()) < num_k ? IMD_PIECE_CUTS_K : IMD_PIECE_NOT_A_RUN;
+    for (int32_t p = 0; p < X.rank; ++p) {
+      const bool whole = std::find(need.begin(), need.end(), X.label[p]) != need.end();
+      if (o.mode < 0 && X.label[p] == *bad) o.mode = p;
+      o.start.push_back(whole ? 0 : piece->start[p]);
+      o.extent.push_back(whole ? X.extent[p] : piece->extent[p]);
+    }
+    return IMD_STATUS_NOT_SUPPORTED;
+  }
+  // Below: products of parts of b r, which fits int64.
+  int64_t radix = 1;
+  for (const int32_t l : kept) {
+    o.first_row += part(l).start * radix;
+    radix *= part(l).full;
+  }
+  PackLowered& v = o.view;
+  v = pl;
+  for (int cl = 0; cl < 3; ++cl) {
+    v.fused[cl].clear();
+    int64_t size = 1;
+    for (const int32_t l : pl.order[cl]) {
+      const Part& q = part(l);
+      if (q.extent == 1) continue;
+      size *= q.extent;
+      pack_fuse_append(v.fused[cl], q.extent, static_cast<int64_t>(q.stride));
+    }
+    if (cl == kPackL) v.b = size;
+    if (cl == kPackR) v.r = size;
+  }
+  o.rows = v.b * v.r;
+  const auto ws = pack_ws_bytes(v.b, v.r, v.k);
+  if (!ws) return IMD_STATUS_INVALID_VALUE;
+  v.ws_bytes = *ws;
+  o.reason = IMD_PIECE_OK;
   return IMD_STATUS_SUCCESS;
 }
 

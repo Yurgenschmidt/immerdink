@@ -60,6 +60,8 @@ struct PackLowered {
   std::vector<int32_t> order[3];
   std::vector<PackMode> fused[3];
   std::vector<int64_t> key;  // §6b.2 compatibility key
+  bool one_address = false;  // §6b.12: no two elements of a non-empty X share an address (§5 row 4
+                             // after merging repeated labels; true for an empty pack)
 };
 
 // imd_pack_layout's status and lowering of a descriptor: INVALID_VALUE (argument, label-list
@@ -72,6 +74,21 @@ struct PackLowered {
 IMD_HOST_INTERNAL imd_status_t pack_lower(const imd_pack_desc_t& d, const KAlignSel& sel,
                                           PackLowered* out);
 IMD_HOST_INTERNAL imd_status_t pack_lower(const imd_pack_desc_t& d, PackLowered* out);
+
+// §6b.12 (issue 82): a piece of X, for a SUCCESS pack_lower `pl` of the tensor X. Returns the status
+// (checks 1 to 4 of imd_pack_piece): INVALID_VALUE (an argument, X's addresses, the range, row 5 on
+// the piece's strides), SUCCESS for an empty piece or pack (rows = 0), NOT_SUPPORTED (bytes of a
+// later struct version; CUTS_K, NOT_A_RUN: then mode, start and extent are set). spec/PackPieces.tla
+// RunRule, Enclose; oracle piece_layout.
+struct PieceLowered {
+  int32_t reason = IMD_PIECE_OK, mode = -1;
+  int64_t first_row = 0, rows = 0;      // the pack's rows the piece fills
+  std::vector<int64_t> start, extent;   // refused: the smallest legal piece around it
+  PackLowered view;  // rows > 0: the piece as a pack of its own for pack_exec (b, r, fused modes over the
+                     // piece's strides and ws_bytes are the piece's; N, k, k_hat and the orders the pack's)
+};
+IMD_HOST_INTERNAL imd_status_t piece_lower(const imd_tensor_t& X, const PackLowered& pl,
+                                           const imd_piece_t* piece, PieceLowered* out);
 
 // The §6b.2 key: FORMAT (the pack's own, or for a plan's slot key the plan's), N, rounding
 // (IMD_RN 0 / IMD_TRUNC 1), b, r, k, then for the classes L, R, K (in that order) the number

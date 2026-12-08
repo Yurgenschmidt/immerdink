@@ -533,6 +533,95 @@ def check_pack_layout(p, what):
     return want_st, pv
 
 
+def check_piece(p, start, extent, strides, what, seen):
+    """host.pack_piece_layout == the oracle (piece_layout, and pack_piece's overflow rule)."""
+    od = oracle_pack(p)
+    merged = {}
+    for l, s in zip(od.tensor.label, strides):
+        merged[l] = merged.get(l, 0) + s
+    big = 2**63 - 1
+    try:
+        first, rows, ws = oracle.piece_layout(od, start, extent)
+        if rows and (any(abs(s) > big for s in merged.values()) or
+                     sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big):
+            raise oracle.InvalidValue("row 5")
+        want = ("SUCCESS", "OK", -1, first, rows, ws, None, None)
+    except oracle.PieceRefused as x:
+        want = ("NOT_SUPPORTED", x.reason, x.mode, 0, 0, 0, tuple(x.start), tuple(x.extent))
+        if any(abs(s) > big for s in merged.values()) or \
+                sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big:
+            want = ("INVALID_VALUE",)
+    except oracle.InvalidValue:
+        want = ("INVALID_VALUE",)
+    except oracle.NotSupported:
+        want = ("NOT_SUPPORTED", "PACK", -1, 0, 0, 0, None, None)
+    bad_pack = False
+    try:
+        oracle._piece_parent(od, None)
+    except (oracle.InvalidValue, oracle.NotSupported):
+        bad_pack = True
+    # The C call itself: every output field, and the legal box written only for a refused piece.
+    n, arg = len(extent), host._PackArg(p)
+    V = C.c_int64 * n
+    r, ls, le = host._PieceLayout(C.sizeof(host._PieceLayout)), V(*[-9] * n), V(*[-9] * n)
+    pc = host._Piece(C.sizeof(host._Piece), n, V(*start), V(*extent), V(*strides))
+    st = host.load().lib.imd_pack_piece_layout(C.byref(arg.d), C.byref(pc), C.byref(r), ls, le)
+    full = want if len(want) > 1 else (want[0], "PACK" if bad_pack else "INVALID", -1, 0, 0, 0, None, None)
+    raw = (host.STATUS[st], host.PIECE_REASONS[r.reason], r.mode, r.first_row, r.rows, r.ws_bytes) + \
+        tuple(None if list(x) == [-9] * n else tuple(x) for x in (ls, le))
+    if raw != full or r.status != st:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: C call {raw}, oracle {full}")
+    try:
+        r = host.pack_piece_layout(p, start, extent, strides)
+        got = (r.status, r.reason, r.mode, r.first_row, r.rows, r.ws_bytes, r.legal_start, r.legal_extent)
+    except host.ImmerdinkError as e:
+        got = (e.status,)
+    if got != want:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: {got}, oracle {want}")
+    kind = got[0] if len(got) == 1 else got[1] if got[1] != "OK" else "OK" if got[4] else "empty"
+    seen[kind] = seen.get(kind, 0) + 1
+
+
+def check_pieces(rng, cases):
+    """DESIGN §6b.12, imd_pack_piece_layout: every box of small packs, then random ones (repeated
+    labels, batches, both orders, empty pieces, ranges outside X, strides near the int64 limit)."""
+    seen = {}
+    for t in range(cases):
+        n = rng.randint(1, 5)
+        labels = [rng.choice(range(1, n + 1)) if rng.random() < 0.15 else d + 1 for d in range(n)]
+        ext = {l: rng.choice((1, 2, 3, 4) if t % 9 else (0, 1, 2, 5)) for l in labels}
+        extent = [ext[l] for l in labels]
+        order, stride, acc = rng.sample(range(n), n), [0] * n, 1
+        for d in order:
+            stride[d] = acc * rng.choice((1, 1, -1))
+            acc = acc * max(extent[d], 1) + rng.choice((0, 0, 2))
+        if rng.random() < 0.1:
+            stride[rng.randrange(n)] = rng.choice((0, 1))        # two elements may share an address
+        distinct = rng.sample(sorted(ext), len(ext))
+        K = distinct[:rng.randint(1, max(1, len(distinct) // 2))]
+        L = [l for l in distinct[len(K):] if rng.random() < 0.3]
+        R = [l for l in distinct if l not in K + L]
+        given = rng.random() < 0.5
+        p = host.PackSpec(host.Desc(tuple(extent), tuple(stride), tuple(labels)), rng.randint(2, 20),
+                          rng.choice(("RN", "TRUNC")), "GIVEN" if given else "AUTO", tuple(K), tuple(L),
+                          tuple(R) if given else ())
+        spans = [[(a, e) for a in range(x + 1) for e in range(x - a + 1)] for x in extent]
+        boxes = list(itertools.product(*spans)) if math.prod(map(len, spans)) <= 200 else \
+            [tuple(rng.choice(s) for s in spans) for _ in range(60)]
+        for bx in boxes:
+            at = dict(zip(labels, bx))
+            bx = [at[l] for l in labels] if rng.random() < 0.9 else list(bx)
+            if rng.random() < 0.02:
+                bx[rng.randrange(n)] = rng.choice(((-1, 1), (0, 6), (2**63 - 1, 1), (1, 2**63 - 1), (0, -1)))
+            st = [rng.choice((1, 3, -7, 0)) for _ in range(n)]
+            if rng.random() < 0.05:
+                st[rng.randrange(n)] = rng.choice((2**63 - 1, -2**63, 2**62, -2**62))
+            check_piece(p, [a for a, _ in bx], [e for _, e in bx], st, f"pieces[{t}]", seen)
+    missing = {"OK", "empty", "CUTS_K", "NOT_A_RUN", "PACK", "INVALID_VALUE"} - set(seen)
+    if missing:
+        raise Fail(f"pieces: no case of {missing}")
+
+
 def spec_packed_expect(descs, opts, packing):
     """(status, reason, roles, view) of a packed plan from the oracle (lower_packed, Plan)."""
     N, g, rnd, mode, vec = opts
@@ -754,6 +843,7 @@ def suite_host(args):
     check_kl_strided(direct)
     check_kl_starved(direct)
     # Random descriptors and options; every 4th also with packed operands (DESIGN §6b).
+    check_pieces(random.Random(82), args.cases // 10)
     packed_seen = {}
     for t in range(args.cases):
         descs, opts = random_descs(rng), random_opts(rng)

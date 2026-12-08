@@ -21,6 +21,7 @@ Suites:
   reuse   one packed buffer read by several plans: other partners, C layouts, roles
   nodata  DESIGN §6b.12: packed operands passed with data = NULL, and rows marked "never
           packed" (flag 2) with and without the data: every K5 kernel, both roles, all N
+  pieces  DESIGN §6b.12: imd_pack_begin and imd_pack_piece: the whole buffer after every call
   api     every PACK_MISMATCH reason; imd_contract on a packed plan; the operand and handle
           rules of imd_contract_packed; null / ALIASING / MISALIGNED / short-buffer statuses
           of imd_pack and imd_contract_packed
@@ -28,6 +29,7 @@ Suites:
 
 import argparse
 import ctypes as C
+import itertools
 import math
 import os
 import random
@@ -816,6 +818,240 @@ def suite_nodata(lib, cuda, verbose):
             raise Fail(f"nodata: launches per K5 variant (set {seq}): {seen}")
 
 
+def suite_pieces(lib, cuda, verbose):
+    """DESIGN §6b.12, imd_pack_begin and imd_pack_piece: after begin and after every piece the whole
+    buffer holds exactly what the oracle says (a piece writes its own rows and nothing else), and a
+    covered pack equals imd_pack's bytes. Pieces come from their own buffers with other strides, in
+    random order, some twice."""
+    rng = random.Random(1705)
+    if lib.has_test_hooks:
+        lib.kl_launch_counts(reset=True)
+    n = dict(packs=0, pieces=0, one_batch=0, some_batches=0, inner=0, flagged=0, many_modes=0)
+
+    def split(v, labels):
+        """A random cover of X by legal pieces: a range of one kept label, single indices of the slower."""
+        kept = v.order["R"] + v.order["L"]
+        if not kept:
+            return [([0] * len(labels), [v.ext[l] for l in labels])]
+        at = rng.randrange(len(kept))
+        full = v.ext[kept[at]]
+        cuts = [0] + sorted(rng.sample(range(1, full), min(full - 1, rng.randint(0, 4)))) + [full]
+        out = []
+        for lo, hi in zip(cuts, cuts[1:]):
+            for slow in itertools.product(*(range(v.ext[l]) for l in kept[at + 1:])):
+                bx = {l: (0, v.ext[l]) for l in v.ext}
+                bx[kept[at]] = (lo, hi - lo)
+                bx.update({l: (i, 1) for l, i in zip(kept[at + 1:], slow)})
+                out.append(([bx[l][0] for l in labels], [bx[l][1] for l in labels]))
+        return out
+
+    def run(name, Xd, N, rounding, order, K_, L_, R_, kind="phi", k_fast=None):
+        pd = o.PackDesc(Xd, N, rounding, order, K_, L_, R_ if order == o.ORDER_GIVEN else None)
+        T = tc.gen(rng, Xd.extent, kind)
+        if rng.random() < 0.5:
+            T.reshape(-1)[rng.randrange(T.size)] = rng.choice((math.inf, math.nan))
+        buf, base = tc.scatter(T, Xd, None)
+        whole = np.frombuffer(bytes(o.pack(o.Tensor(buf.tolist(), base, Xd), pd)), np.uint8)
+        v = o.pack_lower(pd)
+        st, h = lib.pack_create(hz.make_pack_desc(pd))
+        if st != "SUCCESS":
+            raise Fail(f"{name}: imd_pack_create {st}")
+        pb, _ = lib.pack_bytes(h)
+        so, fo, ro = (v.regs[r][0] for r in ("sig", "flag", "res"))
+        n["flagged"] += bool(whole[fo:fo + v.b * v.r].any())
+        junk = bytearray(b"\xa5" * pb)
+        o.pack_begin(pd, junk)
+        want = np.concatenate([np.full(GUARD, 0xA5, np.uint8), np.frombuffer(bytes(junk), np.uint8),
+                               np.full(GUARD, 0xA5, np.uint8)])
+        dP = cuda.malloc(pb + 2 * GUARD)
+        cuda.memset(dP, 0xA5, pb + 2 * GUARD)
+
+        def check(what):
+            cuda.sync()
+            got = np.empty(pb + 2 * GUARD, np.uint8)
+            cuda.download(got, dP)
+            bad = np.nonzero(got != want)[0]
+            if len(bad):
+                i = int(bad[0])
+                raise Fail(f"{name} {what}: {len(bad)} bytes differ, first at {i - GUARD} of {pb} "
+                           f"({v.regs}): gpu {got[i]}, oracle {want[i]}")
+
+        def counted(what, launches, f):
+            a, l = lib.alloc_count(), lib.launch_count()
+            st = f()
+            if st != "SUCCESS":
+                raise Fail(f"{name} {what}: {st}")
+            if a is not None and lib.alloc_count() != a:
+                raise Fail(f"{name} {what}: allocated")
+            if l is not None and lib.launch_count() - l != launches:
+                raise Fail(f"{name} {what}: {lib.launch_count() - l} launches")
+
+        try:
+            counted("begin", 1, lambda: lib.pack_begin(h, dP.value + GUARD, pb))
+            check("begin")
+            boxes = split(v, Xd.label)
+            covered = len(boxes) <= 14                 # else the pack stays incomplete
+            if not covered:
+                boxes = rng.sample(boxes, 14)
+            send = boxes + rng.sample(boxes, min(2, len(boxes)))
+            rng.shuffle(send)
+            for s, e in send:
+                first, rows, ws = o.piece_layout(pd, s, e)
+                fast = rng.sample(range(len(e)), len(e))
+                if k_fast:                             # the contracted modes contiguous, in the pack's order
+                    fast = [Xd.label.index(l) for l in v.order["K"]]
+                    fast += [d for d in range(len(e)) if d not in fast]
+                Pd = o.Desc(e, tc.layout(rng, e, order=fast, neg=0 if k_fast else 0.2, pad=0 if k_fast else 0.2),
+                            Xd.label)
+                part = T[tuple(slice(a, a + x) for a, x in zip(s, e))]
+                pbuf, pbase = tc.scatter(part, Pd, np.full(tc.buffer_for(Pd)[0], math.nan))
+                dX, dW = cuda.malloc(pbuf.nbytes), cuda.malloc(ws + 2 * GUARD)
+                try:
+                    cuda.upload(dX, pbuf)
+                    cuda.memset(dW, 0x5A, ws + 2 * GUARD)
+                    counted("piece", 2, lambda: lib.pack_piece(
+                        h, hz.make_piece(s, e, Pd.stride), dX.value + 8 * pbase, dP.value + GUARD, pb,
+                        dW.value + GUARD, ws))
+                    cuda.sync()
+                    wsg = np.empty(ws + 2 * GUARD, np.uint8)
+                    cuda.download(wsg, dW)
+                    if (wsg[:GUARD] != 0x5A).any() or (wsg[GUARD + ws:] != 0x5A).any():
+                        raise Fail(f"{name} piece {s} {e}: wrote outside its workspace")
+                finally:
+                    cuda.free(dX)
+                    cuda.free(dW)
+                for lo, hi in [(so + 2 * first, so + 2 * (first + rows)), (fo + first, fo + first + rows)] + \
+                        [(ro + (l * v.b * v.r + first) * v.k_hat, ro + (l * v.b * v.r + first + rows) * v.k_hat)
+                         for l in range(v.N)]:
+                    want[GUARD + lo:GUARD + hi] = whole[lo:hi]
+                check(f"piece {s} {e} strides {Pd.stride}")
+                nb = math.prod(e[Xd.label.index(l)] for l in v.order["L"])
+                n["pieces"] += 1
+                n["one_batch"] += nb == 1
+                n["some_batches"] += 1 < nb < v.b and v.r > 1   # the plane distance needs the whole pack's b
+                n["many_modes"] += len(e) > 8 and not k_fast
+                n["inner"] += first > 0 and first + rows < v.b * v.r
+            if covered and not np.array_equal(want[GUARD:GUARD + pb], whole):
+                raise Fail(f"{name}: a covered pack differs from imd_pack")
+            n["packs"] += 1
+            STATS["pack_bytes"] += pb
+        finally:
+            cuda.free(dP)
+            lib.pack_destroy(h)
+        if verbose:
+            print(f"  ok  {name} b={v.b} r={v.r} k={v.k} N={N} {len(send)} pieces", flush=True)
+
+    Q = 1 + max(I, J, K, L, X, Y, Z)
+    for t in range(60):      # every class with 0 to 2 labels, any storage order
+        labs = [K] + [l for l, p in ((Q, 0.5), (I, 0.8), (X, 0.4), (L, 0.5), (Z, 0.2)) if rng.random() < p]
+        ext = {l: rng.randint(1, 5) for l in labs}
+        ext[K] = rng.choice((2, 3, 17, 40, 130))
+        rng.shuffle(labs)
+        e = [ext[l] for l in labs]
+        Xd = o.Desc(e, tc.layout(rng, e, order=rng.sample(range(len(e)), len(e)), neg=0.2, pad=0.2), labs)
+        K_, L_ = [l for l in labs if l in (K, Q)], [l for l in labs if l in (L, Z)]
+        R_ = [l for l in labs if l in (I, X)]
+        run(f"pieces[{t}]", Xd, NS[t % len(NS)], ("RN", "TRUNC")[t % 2], (o.ORDER_AUTO, o.ORDER_GIVEN)[t // 2 % 2],
+            K_, L_, R_, ("phi", "wide", "tiny")[t % 3], k_fast=t % 4 == 0)
+    # Rows of one chunk, two chunks and more, along k-bar and across rows; the ladder intermediate's
+    # split contracted indices; a repeated label.
+    for t, (e, labs, K_, L_) in enumerate((
+            ([37, 4096], [I, K], [K], []), ([9, 6000], [I, K], [K], []), ([5, 8300], [I, K], [K], []),
+            ([600, 70], [K, I], [K], []), ([2500, 21], [K, I], [K], []), ([4, 1100, 3], [L, K, I], [K], [L]),
+            ([6, 13, 7, 11], [I, K, X, Q], [K, Q], []), ([6, 7, 13, 11], [I, X, K, Q], [K, Q], []),
+            ([4, 5, 9, 4], [I, X, K, I], [K], []), ([300, 3, 40], [I, L, K], [K], [L]))):
+        for k_fast in (True, False):
+            run(f"pieces long[{t}] k_fast={k_fast}", o.Desc(e, tc.layout(rng, e), labs), (3, 8, 14)[t % 3], "RN",
+                o.ORDER_AUTO, K_, L_, None, k_fast=k_fast)
+    e, labs = [2] * 10 + [3], list(range(1, 12))      # more modes than the small kernel takes, none fusable
+    for t in range(3):
+        run(f"pieces modes[{t}]", o.Desc(e, tc.layout(rng, e, order=rng.sample(range(11), 11), pad=1.0), labs), 5,
+            "RN", o.ORDER_AUTO, [11, 3, 5], [7], None, k_fast=False)
+    pd = o.PackDesc(o.Desc([9001, 2], [2, 1], [I, K]), 2, "RN", o.ORDER_AUTO, [K], [])
+    st, h = lib.pack_create(hz.make_pack_desc(pd))    # begin alone, flags for several blocks
+    pb, _ = lib.pack_bytes(h)
+    dP, want = cuda.malloc(pb), bytearray(b"\xa5" * pb)
+    cuda.memset(dP, 0xA5, pb)
+    o.pack_begin(pd, want)
+    st, got = lib.pack_begin(h, dP, pb), np.empty(pb, np.uint8)
+    cuda.sync()
+    cuda.download(got, dP)
+    cuda.free(dP)
+    lib.pack_destroy(h)
+    if st != "SUCCESS" or bytes(got) != bytes(want):
+        raise Fail(f"pieces: begin of 9001 rows: {st}")
+    if not all(n.values()):
+        raise Fail(f"pieces: a kind of piece never ran: {n}")
+    if lib.has_test_hooks:   # KlPiece: only the klwarp kernels address a piece correctly
+        kl = lib.kl_launch_counts()
+        if sum(kl.values()) != n["pieces"] or not all(kb & 1 for _, kb in kl) or len({e for e, _ in kl}) < 2:
+            raise Fail(f"pieces: encode launches {kl} for {n['pieces']} pieces")
+        seq = max(int(os.environ.get("IMD_TEST_SEQ", "-1")), 0)
+        if (seq & 32 and not any(kb & 2 for _, kb in kl)) or (seq & 64 and not any(e == 16 for e, _ in kl)):
+            raise Fail(f"pieces: set {seq} without its direct loads or 16 values per thread: {kl}")
+
+    # The checks, in the order of immerdink.h
+    Xd = o.Desc([5, 7, 3], [21, 3, 1], [I, K, L])
+    st, h = lib.pack_create(hz.make_pack_desc(o.PackDesc(Xd, 9, "RN", o.ORDER_AUTO, [K], [L])))
+    st2, shared = lib.pack_create(hz.make_pack_desc(o.PackDesc(o.Desc([5, 7, 3], [1, 5, 1], [I, K, L]), 9, "RN",
+                                                              o.ORDER_AUTO, [K], [L])))
+    st3, empty = lib.pack_create(hz.make_pack_desc(o.PackDesc(o.Desc([0, 7], [7, 1], [I, K]), 9, "RN",
+                                                             o.ORDER_AUTO, [K], [])))
+    assert st == st2 == st3 == "SUCCESS"
+    pb, _ = lib.pack_bytes(h)
+    dP, dX, dW = cuda.malloc(pb + 512), cuda.malloc(8 * 105 + 64), cuda.malloc(1024)
+    P, XX, W = dP.value, dX.value, dW.value
+    ok = hz.make_piece([0, 0, 1], [5, 7, 1], [7, 1, 1])
+    ws = o.piece_layout(o.PackDesc(Xd, 9, "RN", o.ORDER_AUTO, [K], [L]), [0, 0, 1], [5, 7, 1])[2]
+    small = hz.make_piece([0, 0, 1], [5, 7, 1], [7, 1, 1])
+    small.struct_size -= 8
+    cut_k, not_run = hz.make_piece([0, 1, 0], [5, 6, 3], [21, 3, 1]), hz.make_piece([0, 0, 0], [2, 7, 3], [21, 3, 1])
+    none, out = hz.make_piece([0, 2, 0], [5, 0, 3], [1, 1, 1]), hz.make_piece([0, 0, 3], [5, 7, 1], [7, 1, 1])
+    try:
+        before = lib.launch_count()
+        for what, got, want in (
+                ("begin null handle", lib.pack_begin(None, P, pb), "INVALID_VALUE"),
+                ("begin null buffer", lib.pack_begin(h, None, pb), "INVALID_VALUE"),
+                ("begin shared address", lib.pack_begin(shared, P, pb), "INVALID_VALUE"),
+                ("begin empty", lib.pack_begin(empty, None, 0), "SUCCESS"),
+                ("begin misaligned", lib.pack_begin(h, P + 16, 0), "MISALIGNED"),
+                ("begin small", lib.pack_begin(h, P, pb - 1), "INSUFFICIENT_WORKSPACE"),
+                ("null handle", lib.pack_piece(None, ok, XX, P, pb, W, ws), "INVALID_VALUE"),
+                ("null piece", lib.pack_piece(h, None, XX, P, pb, W, ws), "INVALID_VALUE"),
+                ("struct size", lib.pack_piece(h, small, XX, P, pb, W, ws), "INVALID_VALUE"),
+                ("rank", lib.pack_piece(h, hz.make_piece([0, 0], [5, 7], [7, 1]), XX, P, pb, W, ws), "INVALID_VALUE"),
+                ("shared address", lib.pack_piece(shared, ok, XX, P, pb, W, ws), "INVALID_VALUE"),
+                ("range", lib.pack_piece(h, out, XX, P, pb, W, ws), "INVALID_VALUE"),
+                ("empty piece", lib.pack_piece(h, none, None, None, 0, None, 0), "SUCCESS"),
+                ("cuts k", lib.pack_piece(h, cut_k, None, None, 0, None, 0), "NOT_SUPPORTED"),
+                ("not a run", lib.pack_piece(h, not_run, None, None, 0, None, 0), "NOT_SUPPORTED"),
+                ("null X", lib.pack_piece(h, ok, None, P, pb, W, ws), "INVALID_VALUE"),
+                ("null buffer", lib.pack_piece(h, ok, XX, None, pb, W, ws), "INVALID_VALUE"),
+                ("null ws", lib.pack_piece(h, ok, XX, P, pb, None, ws), "INVALID_VALUE"),
+                ("X in the pack", lib.pack_piece(h, ok, P + pb - 8, P, 0, W, ws), "ALIASING"),
+                ("ws in the pack", lib.pack_piece(h, ok, XX, P, pb, P, ws), "ALIASING"),
+                ("X in ws", lib.pack_piece(h, ok, W, P, pb, W, ws), "ALIASING"),
+                ("X misaligned", lib.pack_piece(h, ok, XX + 4, P, 0, W, ws), "MISALIGNED"),
+                ("pack misaligned", lib.pack_piece(h, ok, XX, P + 16, 0, W, ws), "MISALIGNED"),
+                ("ws misaligned", lib.pack_piece(h, ok, XX, P, 0, W + 8, ws), "MISALIGNED"),
+                ("pack small", lib.pack_piece(h, ok, XX, P, pb - 1, W, ws), "INSUFFICIENT_WORKSPACE"),
+                ("ws small", lib.pack_piece(h, ok, XX, P, pb, W, ws - 1), "INSUFFICIENT_WORKSPACE")):
+            if got != want:
+                raise Fail(f"pieces, {what}: {got}, expected {want}")
+        if before is not None and lib.launch_count() != before:
+            raise Fail("pieces: a refused or empty call launched a kernel")
+        if lib.pack_piece(h, ok, XX, P, pb, W, ws) != "SUCCESS":
+            raise Fail("pieces: the piece of the checks")
+        cuda.sync()
+    finally:
+        for x in (h, shared, empty):
+            lib.pack_destroy(x)
+        for d in (dP, dX, dW):
+            cuda.free(d)
+    if verbose:
+        print(f"  ok  {n}")
+
+
 def suite_api(lib, cuda, verbose):
     rng = random.Random(1703)
     n = 0
@@ -1060,7 +1296,8 @@ def suite_api(lib, cuda, verbose):
               f"imd_contract_packed and imd_pack check orders)")
 
 
-SUITES = {"packed": suite_packed, "reuse": suite_reuse, "nodata": suite_nodata, "api": suite_api,
+SUITES = {"packed": suite_packed, "reuse": suite_reuse, "nodata": suite_nodata,
+          "pieces": suite_pieces, "api": suite_api,
           "k_align": suite_k_align}
 
 

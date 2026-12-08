@@ -528,7 +528,7 @@ if(Python3_FOUND)
   endif()
   # DESIGN v1.7 §6b packed operands: imd_pack (every byte) and imd_contract_packed vs
   # spec/oracle.py, bit for bit, with the allocation shim; reuse; statuses.
-  foreach(suite packed reuse nodata api k_align)
+  foreach(suite packed reuse nodata pieces api k_align)
     add_test(NAME packed_${suite}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
@@ -545,6 +545,17 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite packed -v)
     set_tests_properties(packed_packed_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                         ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
+  endforeach()
+  # Pieces also under 33 (direct loads without klwarp: a piece adds klwarp) and 113 (16 values per thread).
+  foreach(seq 0 1 33 113 57271)
+    if(seq GREATER 1 AND NOT IMMERDINK_SEQ_TWINS)
+      continue()
+    endif()
+    add_test(NAME packed_pieces_seq${seq}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite pieces -v)
+    set_tests_properties(packed_pieces_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
   endforeach()
 

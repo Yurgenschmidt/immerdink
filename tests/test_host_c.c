@@ -262,6 +262,39 @@ int main(void) {
     CHECK(imd_pack_layout(&d, &pl) == IMD_STATUS_SUCCESS);
     CHECK(pl.format == IMD_PACK_FORMAT_A64 && pl.k_hat == 1024 && pl.res.offset == 512 &&
           pl.res.bytes == 29696 && pl.pack_bytes == 30208);
+    { /* §6b.12: the size rules of the piece structs (host API 18) */
+      const int64_t start[1] = {0}, stride[1] = {-2};
+      struct {
+        imd_piece_t p;
+        uint64_t later;
+      } in;
+      struct {
+        imd_piece_layout_t l;
+        uint64_t later;
+      } out;
+      CHECK(IMD_HOST_API_VERSION >= 18 && sizeof(imd_piece_t) == 32 && sizeof(imd_piece_layout_t) == 40);
+      memset(&in, 0, sizeof in);
+      memset(&out, 0xA5, sizeof out);
+      in.p.struct_size = sizeof in, in.p.rank = 1;
+      in.p.start = start, in.p.extent = ex, in.p.stride = stride;
+      out.l.struct_size = sizeof out; /* a later caller: the fields this library knows, no more */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_SUCCESS);
+      CHECK(out.l.status == 0 && out.l.reason == IMD_PIECE_OK && out.l.mode == -1 && out.l.first_row == 0 &&
+            out.l.rows == 1 && out.l.ws_bytes == pl.pack_ws_bytes && out.later == 0xA5A5A5A5A5A5A5A5u);
+      in.later = 1; /* a field this library does not know is set */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_NOT_SUPPORTED &&
+            out.l.reason == IMD_PIECE_INVALID && out.l.rows == 0);
+      in.p.struct_size = sizeof in.p; /* not part of the struct */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_SUCCESS);
+      in.p.struct_size = sizeof in.p - 1;
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      in.p.struct_size = sizeof in.p;
+      CHECK(imd_pack_piece_layout(&d, NULL, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_pack_piece_layout(NULL, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_pack_piece_layout(&d, &in.p, NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      out.l.struct_size = sizeof out.l - 1, out.l.rows = 7;
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE && out.l.rows == 7);
+    }
   }
   /* The test hook forces A (16 or 64; 0 = AUTO; anything else: 1, nothing changed). */
   CHECK(imd_test_set_k_align(32) == 1 && imd_test_set_k_align(64) == 0);
