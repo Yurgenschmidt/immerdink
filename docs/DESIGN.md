@@ -2299,7 +2299,10 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
                                  void* ws, size_t ws_bytes, cudaStream_t);
 ```
 - `imd_pack_create`: `imd_pack_layout`'s statuses, ALLOC_FAILED (the host object). The
-  handle copies the descriptor (O(rank)); no device work.
+  handle copies the descriptor (O(rank)); no device work. The GPU that is current at this call
+  selects the kernels `imd_pack` runs (the instruction-sequence set of its device class, as
+  `imd_plan_create` does for a plan). This affects speed only, the packed bytes are the same
+  under every set, so create the handle on the GPU that will pack.
 - `imd_pack` checks, in order: null pointers (X and packed when `pack_bytes > 0`, ws when
   `pack_ws_bytes > 0`) → INVALID_VALUE; `pack_bytes = 0` → SUCCESS, nothing touched;
   ALIASING (packed ∩ X; ws ∩ X or packed); MISALIGNED (X 8, packed and ws 256 bytes);
@@ -5925,12 +5928,16 @@ own device is not used.
 its table set. `spec/devices.py` is the reference; `tests/test_devices.py` compares the two on 63 756 synthetic
 cards, injected registries, and kills eight mutants of the rule.
 
-**6h.3 Kernel code kind.** For every kernel of the library (the 99 with an `IMD_PERF_KERNEL_*` id and 11 more:
-the K1 kernels and the large-mode instantiations; `tests/check_kernel_sites.py` fails if a launch site is not
-listed) `imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
+**6h.3 Kernel code kind.** For every kernel on a fixed list (the 90 `IMD_PERF_KERNEL_*` ids, and
+`kExtraKernels` = 16 without an id: the K1 kernels, the instantiations for many index modes, and one instance of
+each later kernel twin; `tests/check_kernel_sites.py` fails if the kernel name of a launch site is not listed)
+`imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
 (`imd_kernel_code_kind`, version = 10 major + minor): call failed `UNUSABLE`; `binary == ptx == device` `NATIVE`;
 `binary == ptx < device` with the same major `COMPATIBLE`; `binary != ptx`, `binary == device`, `ptx < device`
 `RECOMPILED` (the driver compiled PTX; measured: binary 89, ptx 80); anything else `UNUSABLE`.
+`kernels_checked` is 115, not 106: the five pack kernels are checked for two and for three pack words, and
+each of the four K4 configurations for its store-mod and its add-mod kernel. `failing_kernel` is the
+`IMD_PERF_KERNEL_*` id, or `IMD_PERF_KERNEL_COUNT` + i for kernel i without an id (`extra_kernel_versions`).
 
 **6h.4 Plan status** `imd_plan_status_of(match, worst code kind)`: `UNSUPPORTED` if the match is `UNSUPPORTED` or
 the code `UNUSABLE`; else `RECOMPILED` if the code is; else `APPROXIMATE` if the match is not `EXACT` or the code

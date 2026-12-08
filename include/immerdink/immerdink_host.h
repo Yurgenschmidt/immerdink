@@ -1049,7 +1049,8 @@ typedef struct {
   int32_t code_kind;               /* IMD_CODE_*: the worst over every kernel checked            */
   int32_t status;                  /* IMD_PLAN_*                                                 */
   int32_t failing_kernel;          /* IMD_PERF_KERNEL_* id (K4 configuration c: IMD_PERF_KERNEL_K4 + c) of the
-                                      first unusable kernel, else -1                             */
+                                      first unusable kernel, else -1. Ids from IMD_PERF_KERNEL_COUNT
+                                      on are extra kernels without an IMD_PERF_KERNEL_* id       */
   int32_t cuda_error;              /* the CUDA error of that check (209 no kernel image, 222 PTX
                                       newer than the driver, ...), else 0                        */
   int32_t kernels_checked;
