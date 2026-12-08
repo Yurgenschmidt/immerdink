@@ -1290,6 +1290,7 @@ def perf_marks(prediction=None, *, calib=None, lib=None):
         r.struct_size, r.num_phases = C.sizeof(_Perf), len(prediction.phases)
         for i, p in enumerate(prediction.phases):
             r.phase[i].cls = index[p.cls]
+        r.uncalibrated_phases = prediction.uncalibrated_phases
     st = h.lib.imd_perf_marks(_calib_arg(calib), None if r is None else C.byref(r), C.byref(m))
     if st != 0:
         raise ImmerdinkError(st, "imd_perf_marks")

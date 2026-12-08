@@ -698,7 +698,8 @@ enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wide
        IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
        IMD_PERF_MARK_NOT_MEASURED = 8   /* with the sm90 class: a phase of class pack, k4_*, direct
                                            or beta, whose rates come from another card (K0's few
-                                           microseconds do not set it)                          */ };
+                                           microseconds do not set it); with any table: a phase in
+                                           imd_perf_t.uncalibrated_phases, which has no rates   */ };
 /* The shipped table for a card: the H200 table for compute capability 9.0 (H100, H200), else the
  * default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
  * functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or

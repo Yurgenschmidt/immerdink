@@ -4587,7 +4587,7 @@ hold it.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
   differs) and `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
-  K0's few microseconds do not set it). Nothing is refused: a marked prediction is more useful to a planner than none.
+  K0's few microseconds do not set it; with any table also a phase in `uncalibrated_phases`, which has no rates, §6i.5). Nothing is refused: a marked prediction is more useful to a planner than none.
 - **Encode time for a given layout:** `imd_perf_predict_pack` of the operand with the strides in question, phase "pack
   KL"; inside a contraction, the phases "KL A" and "KL B" of `imd_perf_predict`.
 
@@ -4596,6 +4596,8 @@ are fitted to one H200 job. The `mma.sync` rates are those of the sm_90 tile tab
 fixed launch costs of CRT and short rows are the 4090's. K0, K1 + K2, DIRECT and the
 beta kernel were not measured: their rates are the 4090's, with memory and FP64 terms scaled by the data-sheet peaks. The
 occupancy entries are the 4090's too; only `kl8` and `kl4` matter here, and those are fixed by the kernels' launch bounds.
+The native FP64 mode (§6i) has no rates yet: the table gives only its tile rule (`hw_family = 90`) and the tensor cores' peak,
+67 TFLOPS (132 SMs · 256 flops per clock · 1.98 GHz), so its predictions are lower bounds.
 
 Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median error 3.3 %, 90th percentile 6.3 %, worst
 8.2 %. The target for a first table is 10 % and 25 %. Known limits:

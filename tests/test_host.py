@@ -2494,6 +2494,15 @@ def suite_perf_sm90(cal):
     for kw in (dict(mode="DIRECT"), dict(alpha_zero=True), dict(k4_config=0)):
         if "NOT_MEASURED" not in host.perf_marks(host.predict(d, N=8, calib=h200, **kw), calib=h200):
             raise Fail(f"sm90: {kw} not marked NOT_MEASURED")
+    # a native FP64 phase without rates is marked with every table; on H200 its bound uses the tensor cores' peak
+    sq = dict(i=4096, j=4096, k=4096)
+    for c, want in ((h200, {"APPROXIMATE", "NOT_MEASURED"}), (cal, {"NOT_MEASURED"})):
+        p = host.predict("ik,jk->ij", sq, N=8, mode="HWGEMM", calib=c)
+        if not p.uncalibrated_phases or host.perf_marks(p, calib=c) != want:
+            raise Fail(f"HWGEMM without rates: marks {host.perf_marks(p, calib=c)}, want {want}")
+        if c is h200 and (p.hw_tile != 0 or not 2 * 4096**3 / 6.7e13 <= p.phases[0].time_s < 1.01 * 2 * 4096**3 / 6.7e13):
+            raise Fail(f"HWGEMM on H200: tile {p.hw_tile}, {p.phases[0].time_s} s")
+        count += 1
     # (8) the keys shared with the other classes act on the sm90 phases too
     def with_keys(**kv):
         return host.Calibration.from_values(h200.meta, h200.params, extra={**h200.extra, **{

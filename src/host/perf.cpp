@@ -2084,6 +2084,11 @@ imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* pre
             (c >= IMD_PERF_CLASS_K4_128x256 && c <= IMD_PERF_CLASS_K4_64x64))
           m |= IMD_PERF_MARK_NOT_MEASURED;
       }
+    // with any table: a HWGEMM phase without rates (§6i.5), if the caller's struct has the field
+    if (prediction != nullptr &&
+        prediction->struct_size >= offsetof(imd_perf_t, uncalibrated_phases) + sizeof prediction->uncalibrated_phases &&
+        prediction->uncalibrated_phases != 0)
+      m |= IMD_PERF_MARK_NOT_MEASURED;
     *marks = m;
     return IMD_STATUS_SUCCESS;
   });

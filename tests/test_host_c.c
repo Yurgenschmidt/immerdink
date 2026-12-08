@@ -847,6 +847,13 @@ int main(void) {
         for (i = v17; i < sizeof h17; ++i) touched += ((const unsigned char*)&h17)[i] != 0x5a;
         CHECK(touched == 0);
         CHECK(imd_perf_marks(&h17, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
+        {  /* uncalibrated_phases is read only from a prediction that has it */
+          static imd_perf_t pr;
+          pr.struct_size = sizeof pr, pr.uncalibrated_phases = 1;
+          CHECK(imd_perf_marks(NULL, &pr, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_NOT_MEASURED);
+          pr.struct_size = (uint32_t)offsetof(imd_perf_t, uncalibrated_phases);
+          CHECK(imd_perf_marks(NULL, &pr, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+        }
         h17.struct_size = (uint32_t)v17 - 8;
         CHECK(imd_perf_calib_for_device(&card, &h17, &mk) == IMD_STATUS_INVALID_VALUE);
       }
