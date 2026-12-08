@@ -49,6 +49,9 @@ def evaluate(samples, calib, lib=None):
     """Per sample: (label, measured s, predicted s, flops, [(phase, measured s, predicted s,
     class)], case, lo s, hi s), the prediction from the C library (imd_perf_predict with
     `calib`)."""
+    if calib is not None and calib.has_sm90:
+        raise ValueError("perf_validate compares one phase per name; a calibration with the sm90 "
+                         "class can have two K4 phases (DESIGN §6c.11)")
     rows = []
     for s in samples:
         p = s.again(calib)

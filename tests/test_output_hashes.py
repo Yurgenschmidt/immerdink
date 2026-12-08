@@ -119,6 +119,8 @@ def run_gpu(lib, cuda, case):
             bufs[X] = (cuda.malloc(host.nbytes), host)
             cuda.upload(bufs[X][0], host)
         ws = cuda.malloc(max(ws_bytes, 1))
+        # An earlier run of the case may have left its correct planes in this memory, which would hide an output tile that is never written.
+        cuda.memset(ws, 0xFF, max(ws_bytes, 1))
         st = lib.contract(plan, alpha, bufs["A"][0], bufs["B"][0], beta, bufs["C"][0], ws, ws_bytes)
         cuda.sync()
         cuda.free(ws)
