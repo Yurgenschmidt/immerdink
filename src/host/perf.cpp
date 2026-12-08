@@ -25,6 +25,8 @@
 #include "analysis.hpp"
 #include "immerdink/detail/constants.hpp"
 #include "immerdink/immerdink_host.h"
+#include "k4_launches.hpp"
+#include "k4_wgmma.hpp"
 
 namespace imd::detail {
 namespace {
@@ -36,6 +38,7 @@ namespace c = imd::constants;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Woverlength-strings"
 #include "perf_calib_default.inc"
+#include "perf_calib_h200.inc"
 #pragma GCC diagnostic pop
 
 constexpr int kP = IMD_PERF_MAX_PARAMS;
@@ -84,14 +87,34 @@ constexpr bool optional_param(int cl, int j) {
 }
 // v1.19 (§6c.9, host API 13, no struct growth): the optional key warm.kl_drop, the share of the
 // REPEAT / WARM saving that KL reads do not get, lives in param[IMD_PERF_PARAM_KL_DROP_SLOT],
-// the last slot (IMD_PERF_PARAM_CAPACITY holds four classes more than IMD_PERF_CLASS_COUNT; the
-// slots between are unused and 0). 0 = absent = the saving of every reading phase as before;
+// the last slot (the slots before it, 90..94, are the optional class sm90's, below). 0 = absent = the saving of every reading phase as before;
 // format 2 only, in [0, 1]. The file names the key: the text format does not depend on the slot.
 constexpr int kKlDropIdx = IMD_PERF_PARAM_KL_DROP_SLOT;
 static_assert(IMD_PERF_CLASS_COUNT * kP <= IMD_PERF_PARAM_KL_DROP_SLOT,
               "warm.kl_drop slot is past every class's slots");
 static_assert(kKlDropIdx == IMD_PERF_PARAM_CAPACITY - 1, "warm.kl_drop slot");
 constexpr const char* kKlDropKey = "warm.kl_drop";
+// Issue 23 (§6c.11, host API 17): the optional class of the H100 / H200 kernels, sm90. It is not one
+// of the IMD_PERF_CLASS_COUNT classes every calibration has: its five keys (and band.sm90,
+// sm90.kernels) are all there or all absent, and a calibration without them predicts exactly as
+// before. Its sixth slot is warm.kl_drop's, so nothing here may touch more than kSm90Params slots.
+constexpr int kSm90 = IMD_PERF_CLASS_SM90 * kP;
+enum { kSm90Wave = 0, kSm90WaveK = 1, kSm90Slot = 2, kSm90SlotMod = 3, kSm90Reread = 4, kSm90Params = 5 };
+const char* const kSm90Names[kSm90Params] = {"wave", "wave_k", "slot", "slot_mod", "reread"};
+constexpr const char* kSm90Prefix = "sm90";
+constexpr const char* kSm90KernelsKey = "sm90.kernels";
+constexpr int32_t kSm90KernelsMax = 1000000;
+constexpr const char* kSm90BandKey = "band.sm90";
+static_assert(IMD_PERF_CLASS_COUNT <= IMD_PERF_CLASS_SM90 && IMD_PERF_CLASS_SM90 < IMD_PERF_CLASS_CAPACITY,
+              "sm90 is past the classes every calibration has");
+static_assert(kSm90 + kSm90Params <= IMD_PERF_PARAM_KL_DROP_SLOT, "sm90 slots end before warm.kl_drop");
+// Does the calibration describe the H100 / H200 kernels?
+bool has_sm90(const imd_perf_calib_t& cal) { return cal.param[kSm90 + kSm90WaveK] > 0; }
+bool any_sm90(const imd_perf_calib_t& cal) {
+  for (int j = 0; j < kSm90Params; ++j)
+    if (cal.param[kSm90 + j] != 0) return true;
+  return false;
+}
 // v1.15 / v1.17: the retired op_eps keys (formats 1 and 2): accepted (a number >= 0, at most
 // once) and discarded, never written.
 constexpr const char* kRetiredKeys[] = {"kf.op_eps", "kl.op_eps", "pack.op_eps"};
@@ -257,6 +280,8 @@ void to_format1_params(imd_perf_calib_t* cal) {
     for (int j = 0; j < kP; ++j)
       if (kFormat2Param[cl][j]) cal->param[cl * kP + j] = 0;
   cal->param[kKlDropIdx] = 0;  // v1.19
+  for (int j = 0; j < kSm90Params; ++j) cal->param[kSm90 + j] = 0;  // host API 17
+  cal->sm90_kernels = 0;
 }
 
 // ---- features -----------------------------------------------------------------------------
@@ -272,6 +297,7 @@ PerfPhase& add_phase(PerfPhases* P, int32_t phase, int32_t cls, int64_t launches
 }
 
 double dbl(int64_t v) { return static_cast<double>(v); }
+int64_t i64_sat(double v) { return v < 9.2e18 ? static_cast<int64_t>(v) : INT64_MAX; }
 
 // v1.10 (DESIGN §6c.1 "Waves and occupancy"): the busiest SM's per-thread chain of one launch of
 // grid_x x grid_y CTAs (resident r per SM) over `units` work units distributed grid-stride over
@@ -374,6 +400,108 @@ void add_kl(PerfPhases* P, const imd_perf_calib_t& cal, int32_t phase, double ro
       .in_bytes = 8 * rows * k;
 }
 
+// Issue 23 (§6c.11): one operand encoded by KL on H100 / H200. The kernel works on blocks of 4096
+// values (th rows x tk of k); a partly filled block, and a partly filled wave of blocks, takes as
+// long as a full one. So the work is counted in value slots of whole waves: waves x blocks per wave
+// x 4096 x nc (nc = blocks per row). Per slot a fixed part and a part per modulus; an operand whose
+// K indices are not one run of stride 1 is gathered element by element, which costs extra only where
+// the middle chunks of a row are read again (nc > 2).
+void add_kl_sm90(PerfPhases* P, const imd_perf_calib_t& cal, int32_t phase, const ExecPlan& e, int x,
+                 double rows, double pad, double g, int32_t lg_rows, int64_t rows_b) {
+  const KlLaunch L = kl_launch(e.pack_along_rows[x], lg_rows, e.k_hat, e.b, rows_b, e.pack_radix[x]);
+  const int32_t res = std::max(
+      resident_of(cal, L.values == 4 ? IMD_PERF_KERNEL_KL4 : IMD_PERF_KERNEL_KL8), 1);
+  const int64_t per_wave = int64_t{cal.sm_count} * res;
+  const int64_t waves = L.tiles / per_wave + (L.tiles % per_wave != 0);
+  const double nc = dbl(L.nc);
+  const double slots = dbl(waves) * dbl(per_wave) * static_cast<double>(1 << kPackTileLgElems) * nc;
+  // launch_kl's test for the direct loads (contract.cu), less the operand's 16-byte alignment
+  const KAffine ka = k_affine_of(e.vec_desc, x);
+  const bool direct = !e.pack_along_rows[x] && ka.affine && ka.stride == 1;
+  const double reread = direct ? 0.0 : slots * std::max(nc - 2, 0.0) / nc;
+  const double k = dbl(e.k), bytes = 8 * rows * k + g * pad * dbl(e.k_hat) + 3 * rows;
+  add_phase(P, phase, IMD_PERF_CLASS_SM90, 1, {0, 0, slots, slots * g, reread}, bytes).in_bytes =
+      8 * rows * k;
+}
+
+// A split of `total` into parts of `per`: the full parts and the rest (k4_for_each_launch's sizes
+// without enumerating them: k_hat may need ~2^45 chunks).
+struct SplitPart {
+  int64_t size, count;
+};
+int split_parts(int64_t total, int64_t per, SplitPart out[2]) {
+  int n = 0;
+  if (total / per > 0) out[n++] = {per, total / per};
+  if (total % per != 0) out[n++] = {total % per, 1};
+  return n;
+}
+
+// Issue 23 (§6c.11): K4 on H100 / H200, launch by launch as gemm_k4.cu decides them: the wgmma
+// kernel where k4_wgmma_pick serves the launch, else the mma.sync kernel of configuration cfg (its
+// round model, as on the 4090). Up to two phases, both "K4 gemm": one per class. A wgmma launch
+// costs waves x (fixed + rate x k); its tiles are 128 x 256 outputs, the rows rounded up to whole
+// 2 x 1 clusters (host/k4_tile_order.hpp). wgmma = false: a K4 configuration was asked for.
+void add_k4_sm90(PerfPhases* P, const imd_perf_calib_t& cal, const ExecPlan& e, int32_t cfg,
+                 bool wgmma) {
+  const int32_t sms = cal.sm_count;
+  const K4Grid G = k4_grid(e.n_hat, e.k_hat, e.b, production_launch_limits());
+  // a pack in the B role is read at its own stride, n rows per block and not n_hat (§6b.4)
+  const int64_t batch_a = e.m * e.k_hat, batch_b = ((e.packed & 2) ? e.n : e.n_hat) * e.k_hat;
+  const int occ = kK4Tables[IMD_TABLE_SM90].ctas_per_sm[cfg];
+  double w = 0, wk = 0, x[kP] = {0, 0, 0, 0, 0, 0};
+  double launches[2] = {0, 0}, ops[2] = {0, 0}, bytes[2] = {0, 0};  // [0] wgmma, [1] mma.sync
+  SplitPart gs[2], ks[2], zs[2], ns[2];
+  const int ng = split_parts(e.N, e.g, gs), nk = split_parts(e.k_hat, G.chunk, ks),
+            nn = split_parts(e.n_hat, G.n_per_launch, ns);
+  for (int ig = 0; ig < ng; ++ig) {
+    const int nz = split_parts(gs[ig].size * e.b, G.max_batch, zs);
+    for (int ik = 0; ik < nk; ++ik)
+      for (int iz = 0; iz < nz; ++iz)
+        for (int in = 0; in < nn; ++in) {
+          const int64_t kc = ks[ik].size, zc = zs[iz].size, nc = ns[in].size;
+          const double cnt = dbl(gs[ig].count) * dbl(ks[ik].count) * dbl(zs[iz].count) * dbl(ns[in].count);
+          const K4WgmmaLaunch L{e.m, nc, kc, zc, e.k_hat, e.n_hat, batch_a, batch_b, e.m * e.n_hat, 0, 0, 0, sms};
+          const bool fast = wgmma && k4_wgmma_pick(L, false).variant >= 0;
+          const int q = fast ? 0 : 1;
+          const int64_t k64 = (kc + kK4TileK - 1) / kK4TileK * kK4TileK;
+          launches[q] += cnt;
+          ops[q] += cnt * 2 * dbl(zc) * dbl(e.m) * dbl(nc) * dbl(k64);
+          // the operand rows and the W planes, written by every chunk and read by all but the first
+          const double plane = dbl(zc) * dbl(e.m) * dbl(nc);
+          bytes[q] += cnt * (dbl(zc) * dbl(e.m + nc) * dbl(kc) + 2 * plane) -
+                      (ik == 0 ? cnt / dbl(ks[0].count) * plane : 0.0);
+          if (fast) {
+            const int64_t tm = (e.m + kK4WgmmaTileM - 1) / kK4WgmmaTileM, tn = (nc + kK4WgmmaTileN - 1) / kK4WgmmaTileN;
+            const int64_t tiles = (tm + tm % 2) * tn * zc;  // <= INT32_MAX (k4_wgmma_illegal)
+            const double waves = cnt * dbl((tiles + sms - 1) / sms);
+            w += waves, wk += waves * dbl(kc);
+          } else {
+            const K4Rounds r = k4_rounds(cfg, e.m, nc, k64, zc, sms, IMD_TABLE_SM90);
+            const double full = u128_to_double(r.full), macs = u128_to_double(r.tile_macs);
+            x[0] += cnt * (full + (r.rest > 0 ? 1 : 0));
+            x[occ] += cnt * full * occ * macs;
+            if (r.rest > 0) x[r.rest] += cnt * r.rest * macs;
+            if (e.k_hat % kK4RowAlign != 0) x[kK4TailSlot] += cnt * (full * occ + r.rest) * macs;
+          }
+        }
+  }
+  if (launches[0] > 0)
+    add_phase(P, IMD_PERF_PHASE_K4, IMD_PERF_CLASS_SM90, i64_sat(launches[0]), {w, wk, 0, 0, 0}, bytes[0], ops[0], 1);
+  if (launches[1] > 0) {
+    // the DRAM term as on the 4090 (a group's operand and plane bytes beyond L2), for a call whose
+    // GEMM is all mma.sync; the few launches left over beside wgmma ones have none
+    double dram = 0;
+    const double chunks = dbl(e.k_hat / G.chunk + (e.k_hat % G.chunk != 0));
+    for (int ig = 0; ig < ng && launches[0] == 0; ++ig) {
+      const double gb = dbl(gs[ig].size) * dbl(e.b), m = dbl(e.m), nh = dbl(e.n_hat);
+      dram += dbl(gs[ig].count) *
+              std::max(0.0, gb * (m + nh) * dbl(e.k_hat) + gb * m * nh * (2 * chunks - 1) - cal.l2_bytes);
+    }
+    add_phase(P, IMD_PERF_PHASE_K4, IMD_PERF_CLASS_K4_128x256 + cfg, i64_sat(launches[1]),
+              {x[0], x[1], x[2], x[3], dram, x[kK4TailSlot]}, bytes[1], ops[1], 1);
+  }
+}
+
 }  // namespace
 
 double perf_log2_T(int N) {
@@ -423,10 +551,12 @@ void perf_contract_phases(const Analysis& an, const ExecPlan& e, int32_t flags, 
   } else {
     const bool fused = fused_path(e);
     // The calibration names no table set: the reference class's rule (issue 21 klstarve) at the calibration's
-    // SM count (klstrided, an sm_90 rule, is not modelled yet). An in-line operand without KF or KL takes K1 +
+    // SM count (klstrided, an sm_90 rule, applies with the sm90 class only). An in-line operand without KF or KL takes K1 +
     // K2/K3: its K1 is folded into its PACK phase below (one launch, two reads of the operand, the second an
     // L2 re-read, sigma and the flag; no chain term yet: a K1 phase of its own waits for the next calibration).
-    const int32_t fl = fused_large(e, IMD_TABLE_SM89, sms);
+    // Issue 23 (§6c.11): a calibration with the sm90 class describes the H100 / H200 kernels and takes their rules.
+    const bool sm90 = has_sm90(cal);
+    const int32_t fl = fused_large(e, sm90 ? IMD_TABLE_SM90 : IMD_TABLE_SM89, sms);
     const double N = e.N, g = e.g;  // g in [1, N]
     const double rows[2] = {b * m, b * n}, pad[2] = {b * m, b * nh};
     const bool inl[2] = {!(e.packed & 1), !(e.packed & 2)};
@@ -452,7 +582,10 @@ void perf_contract_phases(const Analysis& an, const ExecPlan& e, int32_t flags, 
           .in_bytes = in;
     } else {  // KL per operand of fl (v1.6: every in-line operand without KF; issue 21: less the dropped)
       for (int x = 0; x < 2; ++x)
-        if (fl & (1 << x))
+        if ((fl & (1 << x)) && sm90)
+          add_kl_sm90(&P, cal, x == 0 ? IMD_PERF_PHASE_KL_A : IMD_PERF_PHASE_KL_B, e, x, rows[x],
+                      pad[x], g, -1, x == 0 ? e.m : e.n);
+        else if (fl & (1 << x))
           add_kl(&P, cal, x == 0 ? IMD_PERF_PHASE_KL_A : IMD_PERF_PHASE_KL_B, rows[x], pad[x], k,
                  kh, g, e.pack_along_rows[x], e.k_hat, -1, e.b, x == 0 ? e.m : e.n,
                  e.pack_radix[x]);
@@ -509,8 +642,11 @@ void perf_contract_phases(const Analysis& an, const ExecPlan& e, int32_t flags, 
       if (k1) ph.in_bytes = 8 * rows[x] * k;
     }
     // K4: the A3 round model of the configuration, over the groups and the K-chunks.
-    const int32_t cfg = k4 >= 0 ? k4 : k4_select(e, sms);
+    const int32_t cfg = k4 >= 0 ? k4 : k4_select(e, sms, sm90 ? IMD_TABLE_SM90 : IMD_TABLE_SM89);
     P.k4_config = cfg;
+    if (sm90) {
+      add_k4_sm90(&P, cal, e, cfg, k4 < 0);
+    } else {  // the body keeps its indentation
     const int64_t chunk = c::kKcPrime;
     const int64_t gsz[2] = {e.g, e.N % e.g}, gcnt[2] = {e.N / e.g, e.N % e.g ? 1 : 0};
     const int64_t last = e.k_hat - (kc.k_chunks - 1) * chunk;
@@ -575,6 +711,7 @@ void perf_contract_phases(const Analysis& an, const ExecPlan& e, int32_t flags, 
     const double k4_ops = 2 * N * b * m * nh * static_cast<double>(nfull * ksz[0] + ksz[2]);
     add_phase(&P, IMD_PERF_PHASE_K4, IMD_PERF_CLASS_K4_128x256 + cfg, kc.launches,
               {x[0], x[1], x[2], x[3], dram, x[kK4TailSlot]}, k4_bytes, k4_ops, 1);
+    }
     // K5: the N planes, sigma / tau and the flags read, C written (and read if beta != 0);
     // v1.10: the chain of its launch (k5_launch, shared with contract.cu).
     const double k5_bytes = N * b * m * nh + 3 * b * (m + n) + out_bytes;
@@ -618,9 +755,11 @@ void perf_pack_phases(const PackLowered& pl, const imd_perf_calib_t& cal, PerfPh
   const int64_t work = std::max<int64_t>(e.vec_count, static_cast<int64_t>((pl.layout.total - planes_end) / 16));
   add_phase(&P, IMD_PERF_PHASE_PACK_PREP, IMD_PERF_CLASS_K0, 1,
             {1, prep, grid_chain(cal, IMD_PERF_KERNEL_PACK_PREP, work, 1)}, prep);
-  add_kl(&P, cal, IMD_PERF_PHASE_PACK_KL, b * r, b * r, k, kh, N, e.pack_along_rows[0], pl.k_hat,
-         pack_kl_lg_rows_for(e.pack_along_rows[0], pl.k_hat), pl.b, pl.r,
-         e.pack_radix[0]);
+  const int32_t lg_rows = pack_kl_lg_rows_for(e.pack_along_rows[0], pl.k_hat);
+  if (has_sm90(cal))
+    add_kl_sm90(&P, cal, IMD_PERF_PHASE_PACK_KL, e, 0, b * r, b * r, N, lg_rows, pl.r);
+  else add_kl(&P, cal, IMD_PERF_PHASE_PACK_KL, b * r, b * r, k, kh, N, e.pack_along_rows[0], pl.k_hat,
+         lg_rows, pl.b, pl.r, e.pack_radix[0]);
   P.launches = 2;
   P.inputs = 8 * b * r * k;
   P.footprint = P.inputs + static_cast<double>(pl.layout.total) + static_cast<double>(pl.ws_bytes);
@@ -629,6 +768,11 @@ void perf_pack_phases(const PackLowered& pl, const imd_perf_calib_t& cal, PerfPh
 
 double perf_phase_seconds(const imd_perf_calib_t& cal, const PerfPhase& p, double scale) {
   const double* th = cal.param + p.cls * kP;
+  if (p.cls == IMD_PERF_CLASS_SM90) {  // host API 17 (§6c.11): no clock term
+    double ns = 0;
+    for (int j = 0; j < kSm90Params; ++j) ns += th[j] * p.x[j];
+    return ns * 1e-9;
+  }
   const bool* cb = kClockBound[p.cls];
   if (p.cls >= IMD_PERF_CLASS_K4_128x256 && p.cls <= IMD_PERF_CLASS_K4_64x64) {
     // K4: a roofline, max(the A3 round model, the DRAM term).
@@ -714,6 +858,11 @@ bool calib_valid(const imd_perf_calib_t& c) {
       if (!std::isfinite(v) || (cl != IMD_PERF_CLASS_CALL && v < 0)) return false;
     }
   if (!(c.param[kKlDropIdx] >= 0 && c.param[kKlDropIdx] <= 1)) return false;  // v1.19, NaN too
+  for (int j = 0; j < kSm90Params; ++j)  // host API 17
+    if (!finite_nonneg(c.param[kSm90 + j])) return false;
+  if (any_sm90(c) && !(c.format == 2 && c.param[kSm90 + kSm90WaveK] > 0 && c.param[kSm90 + kSm90Slot] > 0 &&
+                       c.sm90_kernels >= 0 && c.sm90_kernels <= kSm90KernelsMax))
+    return false;
   if (c.format == 1) return c.param[kKlDropIdx] == 0;  // the v7 fields are migrated (resolve_calib)
   for (int k = 0; k < IMD_PERF_KERNEL_COUNT; ++k) {
     const imd_perf_kernel_t& q = c.kernel[k];
@@ -739,6 +888,7 @@ bool calib_valid(const imd_perf_calib_t& c) {
     if (!band_ok(b)) return false;
   for (int cl = 0; cl < IMD_PERF_CLASS_COUNT; ++cl)
     if (!band_ok(c.band_class[cl])) return false;
+  if (has_sm90(c) && !band_ok(c.band_class[IMD_PERF_CLASS_SM90])) return false;
   return true;
 }
 
@@ -848,7 +998,8 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
   constexpr int kBandSlot = kScalarSlot + kScalarKeyCount;  // 3 call bands, then the classes
   constexpr int kOptSlot = kBandSlot + 3 + IMD_PERF_CLASS_COUNT;  // the optional keys (kOptKeys)
   constexpr int kRetiredSlot = kOptSlot + kOptKeyCount;           // the retired op_eps keys
-  constexpr int kSeen = kRetiredSlot + kRetiredKeyCount;
+  constexpr int kSm90BandSlot = kRetiredSlot + kRetiredKeyCount;  // band.sm90, sm90.kernels
+  constexpr int kSeen = kSm90BandSlot + 2;
   int32_t seen[kSeen] = {};   // the line of each key seen (0: not seen)
   int32_t first_v2_line = 0;  // the first line of a format-2-only key
   std::string first_v2_key;
@@ -864,6 +1015,10 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
         "format", "gpu", "sm_count", "peak_dram_bytes_per_s", "peak_int8_ops_per_s",
         "peak_fp64_flops_per_s", "date", "version", "clocks", "notes", "l2_bytes"};
     if (slot < kFixed) return kFixedKeys[slot];
+    if (slot >= kFixed + kSm90 && slot < kFixed + kSm90 + kSm90Params)
+      return std::string(kSm90Prefix) + "." + kSm90Names[slot - kFixed - kSm90];
+    if (slot == kSm90BandSlot) return kSm90BandKey;
+    if (slot == kSm90BandSlot + 1) return kSm90KernelsKey;
     if (slot < kKernelSlot) {
       const int cl = (slot - kFixed) / kP, j = (slot - kFixed) % kP;
       return std::string(kClassNames[cl]) + "." + kParamNames[cl][j];
@@ -942,6 +1097,13 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
         dst[0] = d[0], dst[1] = d[1];
         slot = kBandSlot + idx, v2 = true;
       }
+      if (key == kSm90BandKey) {
+        double* dst = r.band_class[IMD_PERF_CLASS_SM90];
+        if (!parse_numbers(val, d, 2) || !(d[0] > 0) || !(d[0] <= d[1]))
+          return bad("two numbers 'lo hi', 0 < lo <= hi");
+        dst[0] = d[0], dst[1] = d[1];
+        slot = kSm90BandSlot, v2 = true;
+      }
     } else {
       for (int i = 0; i < kOptKeyCount && slot < 0; ++i)
         if (key == kOptKeys[i].key) {
@@ -960,6 +1122,21 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
         r.param[kKlDropIdx] = d;
         slot = kFixed + kKlDropIdx, v2 = true;
       }
+      if (slot < 0 && key == kSm90KernelsKey) {  // host API 17 (§6c.11)
+        int64_t v = 0;
+        if (!parse_int(val, &v) || v < 0 || v > kSm90KernelsMax) return bad("an integer in [0, 1000000]");
+        r.sm90_kernels = static_cast<int32_t>(v);
+        slot = kSm90BandSlot + 1, v2 = true;
+      }
+      for (int j = 0; j < kSm90Params && slot < 0; ++j)
+        if (key.substr(0, 5) == "sm90." && key.substr(5) == kSm90Names[j]) {
+          const bool positive = j == kSm90WaveK || j == kSm90Slot;
+          double d = 0;
+          if (!parse_number(val, &d) || d < 0 || (positive && d == 0))
+            return bad(positive ? "a finite number > 0" : "a finite number >= 0");
+          r.param[kSm90 + j] = d;
+          slot = kFixed + kSm90 + j, v2 = true;
+        }
       for (int i = 0; i < kRetiredKeyCount && slot < 0; ++i)
         if (key == kRetiredKeys[i]) {  // v1.17: accepted in formats 1 and 2, discarded
           double d = 0;
@@ -1039,8 +1216,24 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       return calib_fail(err, 0, IMD_PERF_CALIB_ERR_INCONSISTENT, "power.clock_boost_mhz",
                         "must be 0 or >= power.clock_eff_mhz");
     for (int k = IMD_PERF_KERNEL_COUNT; k < IMD_PERF_KERNEL_CAPACITY; ++k) r.kernel[k] = {};
+    // host API 17 (§6c.11): the sm90 keys, all or none
+    int sm90_keys = 0;
+    for (int j = 0; j < kSm90Params; ++j) sm90_keys += seen[kFixed + kSm90 + j] != 0;
+    for (int i = 0; i < 2; ++i) sm90_keys += seen[kSm90BandSlot + i] != 0;
+    if (sm90_keys != 0) {
+      for (int j = 0; j < kSm90Params; ++j)
+        if (seen[kFixed + kSm90 + j] == 0) return missing(kFixed + kSm90 + j);
+      for (int i = 0; i < 2; ++i)
+        if (seen[kSm90BandSlot + i] == 0) return missing(kSm90BandSlot + i);
+      // a version-6 struct cannot hold the class's band or occupancy, and its format-1 view has no
+      // encode or GEMM rates for these kernels
+      if (out->struct_size < kCalibV7Size)
+        return calib_fail(err, 0, IMD_PERF_CALIB_ERR_ARGUMENT, "",
+                          "a calibration with the sm90 class needs a version-7 imd_perf_calib_t");
+    }
     for (int cl = IMD_PERF_CLASS_COUNT; cl < IMD_PERF_CLASS_CAPACITY; ++cl)
-      r.band_class[cl][0] = r.band_class[cl][1] = 1;
+      if (cl != IMD_PERF_CLASS_SM90 || sm90_keys == 0)
+        r.band_class[cl][0] = r.band_class[cl][1] = 1;
   } else {
     migrate_v7_fields(&r);
   }
@@ -1102,6 +1295,16 @@ std::string format_calib(const imd_perf_calib_t& c) {
       s += '\n';
     }
   if (!f2) return s;
+  if (has_sm90(c)) {  // host API 17 (§6c.11)
+    s += "# H100 / H200 kernels (§6c.11): GEMM per wave and per wave and k; encode per value slot,\n"
+         "# per slot and modulus, and per slot read again; kernels = the kernel set measured.\n";
+    for (int j = 0; j < kSm90Params; ++j) {
+      s += std::string(kSm90Prefix) + "." + kSm90Names[j] + " = ";
+      append_number(&s, c.param[kSm90 + j]);
+      s += '\n';
+    }
+    s += std::string(kSm90KernelsKey) + " = " + std::to_string(c.sm90_kernels) + "\n";
+  }
   s += "# Occupancy (§6c.1): kernel.<name> = CTAs per SM, registers per thread, shared memory\n"
        "# bytes per CTA, threads per CTA (measured: imd_bench --methods occupancy).\n";
   for (int k = 0; k < IMD_PERF_KERNEL_COUNT; ++k) {
@@ -1145,6 +1348,7 @@ std::string format_calib(const imd_perf_calib_t& c) {
   for (int i = 0; i < 3; ++i) band(kBandCallKeys[i], c.band_call[i]);
   for (int cl = 0; cl < IMD_PERF_CLASS_COUNT; ++cl)
     band(std::string("band.") + kClassNames[cl], c.band_class[cl]);
+  if (has_sm90(c)) band(kSm90BandKey, c.band_class[IMD_PERF_CLASS_SM90]);
   return s;
 }
 
@@ -1157,21 +1361,36 @@ struct Shipped {
   imd_perf_calib_t cal;
   CalibErr err;  // reason OK, or why the embedded text did not parse (cal.format = 0)
 };
+Shipped parse_shipped(std::string_view text) {
+  Shipped s;
+  std::memset(&s.cal, 0, sizeof s.cal);
+  s.cal.struct_size = sizeof s.cal;
+  if (parse_calib(text, &s.cal, &s.err) != IMD_STATUS_SUCCESS) {
+    s.cal.format = 0;
+    s.err.message = "shipped calibration: " + s.err.message;
+  }
+  return s;
+}
 const Shipped& shipped() {
-  static const Shipped kShipped = [] {
-    Shipped s;
-    std::memset(&s.cal, 0, sizeof s.cal);
-    s.cal.struct_size = sizeof s.cal;
-    if (parse_calib(std::string_view(kPerfCalibDefault, sizeof kPerfCalibDefault - 1), &s.cal,
-                    &s.err) != IMD_STATUS_SUCCESS) {
-      s.cal.format = 0;
-      s.err.message = "shipped calibration: " + s.err.message;
-    }
-    return s;
-  }();
+  static const Shipped kShipped =
+      parse_shipped(std::string_view(kPerfCalibDefault, sizeof kPerfCalibDefault - 1));
+  return kShipped;
+}
+// Host API 17 (§6c.11): the H200 table, returned by imd_perf_calib_for_device only.
+const Shipped& shipped_h200() {
+  static const Shipped kShipped =
+      parse_shipped(std::string_view(kPerfCalibH200, sizeof kPerfCalibH200 - 1));
   return kShipped;
 }
 const imd_perf_calib_t* shipped_calib() { return &shipped().cal; }
+
+// Host API 17 (§6c.11): what a calibration says about itself: provisional constants, and whether it
+// was measured with this library's kernels.
+int32_t calib_marks(const imd_perf_calib_t& cal) {
+  if (!has_sm90(cal)) return 0;
+  return IMD_PERF_MARK_APPROXIMATE |
+         (cal.sm90_kernels != IMD_PERF_SM90_KERNELS ? IMD_PERF_MARK_OTHER_KERNELS : 0);
+}
 
 // The calibration a function uses: the shipped one (NULL; no copy), or the caller's,
 // validated and copied into *scratch with the v7 fields of a format-1 or version-6-sized
@@ -1221,6 +1440,31 @@ imd_status_t calib_default(imd_perf_calib_t* out, CalibErr* e) {
   fold_byte_f(&c, out->struct_size);  // v7..v10 caller (API 11)
   c.struct_size = out->struct_size;
   std::memcpy(out, &c, std::min<size_t>(out->struct_size, sizeof c));
+  return IMD_STATUS_SUCCESS;
+}
+
+// Host API 17 (§6c.11): the shipped table for a card. compute capability 9.0: the H200 table; every
+// other card: the 4090 table (the default). The marks say what does not fit.
+imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out, int32_t* marks) {
+  if (marks != nullptr) *marks = 0;
+  if (d == nullptr || out == nullptr || out->struct_size < sizeof(imd_perf_calib_t))
+    return IMD_STATUS_INVALID_VALUE;
+  imd_device_selection_t sel;
+  std::memset(&sel, 0, sizeof sel);
+  sel.struct_size = sizeof sel;
+  if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
+  if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
+  const bool hopper = d->cc_major == 9 && d->cc_minor == 0;
+  const Shipped& sh = hopper ? shipped_h200() : shipped();
+  if (sh.cal.format == 0) return IMD_STATUS_INVALID_VALUE;
+  const uint32_t size = out->struct_size;
+  std::memcpy(out, &sh.cal, sizeof sh.cal);
+  out->struct_size = size;
+  int32_t m = calib_marks(sh.cal);
+  // the table's gpu is the card's full name; a variant ("NVIDIA H200 NVL") is another card
+  if (std::strcmp(d->name, sh.cal.gpu) != 0 || d->sm_count != sh.cal.sm_count)
+    m |= IMD_PERF_MARK_OTHER_CARD;
+  if (marks != nullptr) *marks = m;
   return IMD_STATUS_SUCCESS;
 }
 
@@ -1341,7 +1585,8 @@ double phase_seconds(const imd_perf_calib_t& cal, const PerfPhase& p, double sca
                      const CacheTerms& c) {
   double t = perf_phase_seconds(cal, p, scale);
   if (c.inputs > 0 && p.in_bytes > 0) {
-    const double ns = c.res_ns * (p.cls == IMD_PERF_CLASS_KL ? c.kl_keep : 1.0) + c.call_ns;
+    const bool kl = p.cls == IMD_PERF_CLASS_KL || (p.cls == IMD_PERF_CLASS_SM90 && p.phase != IMD_PERF_PHASE_K4);
+    const double ns = c.res_ns * (kl ? c.kl_keep : 1.0) + c.call_ns;
     t = std::max(0.0, t + ns * 1e-9 * p.in_bytes / c.inputs);
   }
   if (p.cls == IMD_PERF_CLASS_CALL && c.clean_ns != 0) t += c.clean_ns * 1e-9;
@@ -1377,6 +1622,8 @@ double call_power(const imd_perf_calib_t& cal, const PerfPhases& P, double f, do
              p.cls == IMD_PERF_CLASS_PACK || p.cls == IMD_PERF_CLASS_K5 ||
              p.cls == IMD_PERF_CLASS_DIRECT)
       alu += p.x[2];
+    else if (p.cls == IMD_PERF_CLASS_SM90)
+      alu += p.x[kSm90SlotMod];  // the encode's residues, in whole waves
   }
   const double dyn = std::pow(f / cal.clock_eff_mhz, cal.energy_gamma);
   const double dram = P.footprint > cal.warm_l2_bytes ? bytes : 0.0;
@@ -1573,10 +1820,13 @@ using imd::detail::kPerfV1Size;
 extern "C" {
 
 const char* imd_perf_class_name(int32_t cls) {
+  if (cls == IMD_PERF_CLASS_SM90) return imd::detail::kSm90Prefix;  // host API 17
   return cls >= 0 && cls < IMD_PERF_CLASS_COUNT ? imd::detail::kClassNames[cls] : nullptr;
 }
 
 const char* imd_perf_param_name(int32_t cls, int32_t j) {
+  if (cls == IMD_PERF_CLASS_SM90)
+    return j >= 0 && j < imd::detail::kSm90Params ? imd::detail::kSm90Names[j] : nullptr;
   if (cls < 0 || cls >= IMD_PERF_CLASS_COUNT || j < 0 || j >= IMD_PERF_MAX_PARAMS) return nullptr;
   return imd::detail::kParamNames[cls][j];
 }
@@ -1596,6 +1846,37 @@ imd_status_t imd_perf_calib_default(imd_perf_calib_t* out) {
 imd_status_t imd_perf_calib_default_ex(imd_perf_calib_t* out, imd_perf_calib_error_t* err) {
   return imd::detail::with_error(err, [&](imd::detail::CalibErr* e) {
     return imd::detail::calib_default(out, e);
+  });
+}
+
+imd_status_t imd_perf_calib_for_device(const imd_device_class_t* device, imd_perf_calib_t* out,
+                                       int32_t* marks) {
+  return imd::detail::guarded([&] { return imd::detail::calib_for_device(device, out, marks); });
+}
+
+imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* prediction,
+                            int32_t* marks) {
+  if (marks == nullptr) return IMD_STATUS_INVALID_VALUE;
+  *marks = 0;
+  if (prediction != nullptr && (prediction->struct_size < kPerfV1Size || prediction->num_phases < 0 ||
+                                prediction->num_phases > IMD_PERF_MAX_PHASES))
+    return IMD_STATUS_INVALID_VALUE;
+  return imd::detail::guarded([&] {
+    imd_perf_calib_t scratch;
+    const imd_perf_calib_t* cal = nullptr;
+    if (const imd_status_t st = imd::detail::resolve_calib(calib, &scratch, &cal);
+        st != IMD_STATUS_SUCCESS)
+      return st;
+    int32_t m = imd::detail::calib_marks(*cal);
+    if (prediction != nullptr && imd::detail::has_sm90(*cal))
+      for (int i = 0; i < prediction->num_phases; ++i) {
+        const int32_t c = prediction->phase[i].cls;
+        if (c == IMD_PERF_CLASS_PACK || c == IMD_PERF_CLASS_DIRECT || c == IMD_PERF_CLASS_BETA ||
+            (c >= IMD_PERF_CLASS_K4_128x256 && c <= IMD_PERF_CLASS_K4_64x64))
+          m |= IMD_PERF_MARK_NOT_MEASURED;
+      }
+    *marks = m;
+    return IMD_STATUS_SUCCESS;
   });
 }
 

@@ -304,7 +304,8 @@ Prediction.to_prediction = _to_prediction
 
 
 def _phase(self, name):
-    """The host.PhasePrediction with this name, or None."""
+    """The host.PhasePrediction with this name, or None. With an H100 / H200 table a call can
+    have two "K4 gemm" phases (DESIGN §6c.11): this is the first; sum over .phases."""
     return next((p for p in self.phases if p.name == name), None)
 
 

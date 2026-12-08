@@ -784,6 +784,47 @@ int main(void) {
             imd_perf_calib_error_name(-1) == NULL);
 #undef PARSE_EX
     }
+    /* host API 17 (DESIGN §6c.11): the table of a card, its marks, the optional class sm90 */
+    {
+      static imd_perf_calib_t hc;
+      static char ht[16700];
+      imd_device_class_t card;
+      size_t hn = 0;
+      int32_t mk = -1;
+      imd_perf_calib_error_t e;
+      memset(&card, 0, sizeof card);
+      card.struct_size = sizeof card, card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
+      strcpy(card.name, "NVIDIA H200");
+      memset(&hc, 0x5a, sizeof hc);
+      hc.struct_size = sizeof hc;
+      CHECK(IMD_HOST_API_VERSION >= 17 && offsetof(imd_perf_calib_t, sm90_kernels) == 12);
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
+            mk == IMD_PERF_MARK_APPROXIMATE && hc.sm90_kernels == IMD_PERF_SM90_KERNELS &&
+            hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0 &&
+            hc.param[IMD_PERF_PARAM_KL_DROP_SLOT] == 0);
+      CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
+      CHECK(imd_perf_marks(NULL, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+      CHECK(imd_perf_marks(NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_perf_calib_for_device(NULL, &hc, &mk) == IMD_STATUS_INVALID_VALUE &&
+            imd_perf_calib_for_device(&card, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
+      /* a version-6 struct cannot hold the class: refused by the parser, not folded */
+      CHECK(imd_perf_calib_format(&hc, ht, sizeof ht, &hn) == IMD_STATUS_SUCCESS);
+      memset(&e, 0, sizeof e);
+      e.struct_size = sizeof e;
+      hc.struct_size = (uint32_t)offsetof(imd_perf_calib_t, kernel);
+      CHECK(imd_perf_calib_parse_ex(ht, hn, &hc, &e) == IMD_STATUS_INVALID_VALUE &&
+            e.reason == IMD_PERF_CALIB_ERR_ARGUMENT);
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_INVALID_VALUE);
+      /* a hand-built struct with part of the class is not a calibration */
+      hc.struct_size = sizeof hc;
+      CHECK(imd_perf_calib_parse_ex(ht, hn, &hc, &e) == IMD_STATUS_SUCCESS);
+      hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 2] = 0;
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
+      CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_SM90), "sm90") == 0 &&
+            strcmp(imd_perf_param_name(IMD_PERF_CLASS_SM90, 4), "reread") == 0 &&
+            imd_perf_param_name(IMD_PERF_CLASS_SM90, 5) == NULL);
+    }
     CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_KL), "kl") == 0);
     CHECK(strcmp(imd_perf_param_name(IMD_PERF_CLASS_K4_64x64, 3), "mac3") == 0);
     CHECK(strcmp(imd_perf_param_name(IMD_PERF_CLASS_K4_64x64, 4), "byte") == 0);
