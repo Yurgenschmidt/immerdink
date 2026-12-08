@@ -463,9 +463,11 @@ enum {
   /* Host API 17 (§6c.11), past the count, optional: (sm90) the H100 / H200 kernels. GEMM with the
      wgmma instructions: wave (per wave of tiles and K chunk), wave_k (per wave and unit of k).
      Encode of long rows (KL, imd_pack): slot (per value slot of whole waves of blocks), slot_mod
-     (per slot and modulus), reread (per slot of a gathered operand that is read again). A phase
-     uses the GEMM features or the encode features; the others are 0. A calibration with these
-     keys is predicted with the H100 / H200 kernel rules, one without them as before.            */
+     (per slot and modulus), reread (per slot of a gathered operand that is read again). x[5] of an
+     encode phase = the bytes of a directly loaded operand that are read again; their rate is the
+     class kl's l2byte (0 in the H200 table). A phase uses the GEMM features or the encode features;
+     the others are 0. A calibration with these keys is predicted with the H100 / H200 kernel rules,
+     one without them as before.                                                                 */
   IMD_PERF_CLASS_SM90 = 15
 };
 /* Phases (imd_perf_phase_name: the tags of imd_bench's per-phase profile). */

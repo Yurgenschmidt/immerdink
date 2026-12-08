@@ -4542,16 +4542,21 @@ takes as long as a full one):
 
 | phase | time |
 |---|---|
-| encode of one operand (KL, `imd_pack`) | `slots · (slot + slot_mod · g + reread · r)` |
+| encode of one operand (KL, `imd_pack`) | `slots · (slot + slot_mod · g + reread · r)`; loaded directly: `8 · kl.l2byte` for `reread` |
 | GEMM launch served by `wgmma` | `waves · (wave + wave_k · k_c)` |
 
 - **Slots.** KL works on blocks of 4096 values, th rows × tk of k (§4 KL). A row takes `nc = ceil(k_hat / tk)` blocks.
   `slots = W · S · o · 4096 · nc`, with `W = ceil(tiles / (S · o))` waves, `tiles` from `kl_launch` and o = 2 blocks per
   SM for nc ≤ 2, else 1 (the occupancy entries `kl8`, `kl4`).
-- **Re-read.** r = 0 if the kernel loads the operand directly: its contracted indices form one run of stride 1
-  (`k_affine_of`, the test `launch_kl` uses). Otherwise every value is gathered on its own and `r = max(nc − 2, 0) / nc`,
-  the share of the row that is read again. The kernel also needs a 16-byte aligned operand for direct loads; the model
-  assumes it.
+- **Re-read.** `r = max(nc − 2, 0) / nc` is the share of a row that is read a second time. Its price depends on how the
+  kernel loads the operand. If the contracted indices form one run of stride 1 (`k_affine_of`, the test `launch_kl`
+  uses), it loads whole vectors directly, and the rate is `8 · kl.l2byte` (ns per byte, 8 bytes per value). Otherwise it
+  gathers every value on its own, and the rate is `reread`. The kernel also needs a 16-byte aligned operand for direct
+  loads; the model assumes it.
+- **Why `kl.l2byte`.** The class `sm90` has no free parameter slot. `kl.l2byte` already means "a byte read again" in the
+  4090's KL formula, which a table with `sm90` keys does not use. It is 0 in the H200 table, whose predictions are
+  therefore unchanged. An offline fit gives about 2.5 ps per value on the H100 and 0.6 ps on the H200, so an H100 table
+  needs it. A file that takes its `kl` keys from the 4090 table must set this one to 0 or to its own rate.
 - **GEMM waves.** `ceil(T / S)` with `T = 2 ceil(ceil(m / 128) / 2) · ceil(n_c / 256) · z_c`: output tiles of 128 × 256,
   rows rounded to pairs, over the launch's columns n_c and batches z_c. k_c is the length of its K chunk.
 - **Which GEMM kernel.** `k4_wgmma_pick` decides per launch, as in `gemm_k4.cu`. Launches it does not serve use the
@@ -6942,5 +6947,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - The optional calibration class `sm90`, `imd_perf_calib_t.sm90_kernels` (was `reserved`), `IMD_PERF_SM90_KERNELS`,
   `imd_perf_calib_for_device`, `imd_perf_marks`, `IMD_PERF_MARK_*`. No struct grows. Python: `Calibration.for_device`,
   `perf_marks`, `PERF_MARKS`.
+- Added later, without a new host API number: the second read of long rows that the kernel loads directly, feature x[5] of
+  an encode phase, priced with `kl.l2byte` (§6c.11 "Re-read"). The H200 table has 0 there and predicts as before.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
