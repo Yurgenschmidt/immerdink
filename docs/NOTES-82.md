@@ -4,7 +4,7 @@
 
 **Why.** Today the whole FP64 operand must be on the GPU to pack it, and must stay there for the contraction. FP64 operands take 24-49 % of the memory of the large coupled-cluster calls we looked at.
 
-This note is the contract between immerdink and its main caller, the planner ehrenfest2. Status: built, except the time prediction of a piece (point 3). The functions are declared in `include/immerdink/immerdink.h` and `immerdink_host.h`; the design is in DESIGN §6b.12.
+This note is the contract between immerdink and its main caller, the planner ehrenfest2. Status: built. The functions are declared in `include/immerdink/immerdink.h` and `immerdink_host.h`; the design is in DESIGN §6b.12.
 
 ## Terms
 
@@ -42,7 +42,7 @@ This note is the contract between immerdink and its main caller, the planner ehr
 
 **2. Exact sizes before allocation.** Pack bytes: `imd_pack_layout` (exists). Workspace of a piece: `imd_pack_piece_layout` (new). Workspace of the contraction: `imd_workspace_size_packed` (exists).
 
-**3. Predicted time.** A new host query for `begin` and for a piece; `imd_perf_predict` for the contraction (exists). The query for pieces is not built yet. For H200 there is a first, approximate table, which also tells contiguous from split contracted indices (DESIGN §6c.11, `imd_perf_calib_for_device`); an H100 uses the same table, marked as another card's. With the RTX 4090 table the model is about a third too low for one long pack read across rows, and it does not see whether the contracted index is contiguous: do not use that table to choose piece layouts.
+**3. Predicted time.** A new host query, `imd_perf_predict_pack_piece`, for `begin` and for a piece; `imd_perf_predict` for the contraction (exists). Pieces on one stream run one after the other, so their times add up. Transfers are not included. On an RTX 4090 the query put all measured piece sizes in the right order, except where they differed by less than 2 %, and apart from very small pieces its times were 0.78 to 1.20 times the measured ones. For H200 there is a first, approximate table, which also tells contiguous from split contracted indices (DESIGN §6c.11, `imd_perf_calib_for_device`); an H100 uses the same table, marked as another card's. With the RTX 4090 table the model is about a third too low for one long pack read across rows, and it does not see whether the contracted index is contiguous: do not use that table to choose piece layouts.
 
 **4. What a pack is tied to.** N, rounding, the label classes and their orders, the extents, the strides in the descriptor, and the K alignment. A contraction that does not match returns `IMD_STATUS_PACK_MISMATCH` with a reason, as today. A pack is not tied to g, to the A or B role, or to the GPU class: the bytes are the same on every card. Use one descriptor for the pack and for the plan's operand: the same modes in the same order, with the same extents and strides. The label numbers may differ. They are matched by position: mode 1 of the pack is mode 1 of the operand, and so on, one to one and with the same classes (kept, contracted, batch). So one pack of B serves both operands of V(a c b d) = B(a c Q) B(b d Q). **The library cannot detect two kept modes that are exchanged between pack and operand, and without the FP64 data the result is then a wrong finite number.** Its strides must give every element its own address; `begin`, `piece` and the query will refuse others, because two different row orders could otherwise look the same.
 
@@ -53,7 +53,7 @@ This note is the contract between immerdink and its main caller, the planner ehr
 - Same rows sent twice: allowed if the second is ordered after the first; the last one counts. Overlapping pieces running at the same time are a caller error.
 - The FP64 buffer and the workspace of a piece may be reused once that piece's work on its stream has finished: later work on the same stream, or an event recorded after the call.
 - The caller must order `begin` before the pieces of its fill, `begin` and all pieces before any contraction that reads the pack, and every earlier call on the packed buffer before the next `begin`. The last rule includes the pieces of a fill that was given up. **The library does not detect a violation, and the result can be a wrong finite number.**
-- The C library keeps no record of which pieces arrived. The Python wrapper does, and refuses to contract an incomplete pack.
+- The C library keeps no record of which pieces arrived. In Python, a `PackedBuffer` does: it refuses to contract an incomplete pack. It also refuses a refill without `begin`, but only once a contraction was given the complete pack (or after `imd_pack`). Before that, a new piece looks like a repeated one, so call `begin` yourself after giving up a fill. Raw pointers are not checked.
 
 **6. Inf and NaN without the FP64 data.** Passing `data = NULL` is the opt-in. Outputs whose A row or B column is flagged become NaN; all others keep exactly the bits of the call with data. No status reports this, because the call returns before the GPU runs. To find out, check the result or a norm. To find the cause, read the pack's flag bytes, one per row at a public offset: 0 good, 1 held Inf or NaN, 2 never packed. An in-line operand that is flagged in the same output also leads to NaN. `data = NULL` is refused where the FP64 is always needed: in-line operands, and plans that run in native FP64.
 
@@ -80,7 +80,7 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 ## Finding a broken order
 
 - On one stream, the GPU runs the calls in program order, so a contraction issued before the last piece gives NaN. Wrong finite numbers come from work that overlaps (several streams, or a copy on another stream that refills a piece buffer too early), or from a forgotten `begin` together with a forgotten piece.
-- To check, run once with a synchronization after every copy, piece and contraction, and compare with the normal run. Correct runs are bit-identical, so any difference is an ordering error. An error that does not show up in that run stays hidden. The comparison does not find a forgotten `begin`: both runs then give the same wrong result. The record in the Python wrapper does.
+- To check, run once with a synchronization after every copy, piece and contraction, and compare with the normal run. Correct runs are bit-identical, so any difference is an ordering error. An error that does not show up in that run stays hidden. The comparison does not find a forgotten `begin`: both runs then give the same wrong result. The record of a Python `PackedBuffer` finds it if the old pack was contracted before the refill (point 5).
 - Version 1 has no checking mode in the library: it does not see the caller's copies or events.
 
 ## Storage layout
@@ -88,18 +88,31 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 Layout is a speed choice, never a requirement. ehrenfest2 should be able to optimize it, but cannot always guarantee a good one, and its support for choosing layouts may come later.
 
 - immerdink accepts any strides of a piece buffer. The packed bytes do not depend on them.
-- Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. Exactly: the contracted indices form one block with stride 1, in the order the pack uses for them, and the piece starts at a 16-byte aligned address. On an H200, the contiguous layout saved 20 to 28 % of building and reading the two forms of V (three plans measured); H100 is not measured yet.
+- Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. Exactly: the contracted indices form one block with stride 1, in the order the pack uses for them, and the piece starts at a 16-byte aligned address. In three plans, the contiguous layout saved 20 to 28 % of the time to build and read the two forms of V on an H200, and 21 to 28 % on an H100 (two of the plans cut smaller there, to fit its memory).
 - The piece buffer may have another layout than the tensor, so one good layout there is enough, where ehrenfest2 can produce it.
 - With the H200 table, the time prediction tells the two layouts apart, so that a planner can choose.
 
 ## Advice for callers
 
 - Keep the contracted indices contiguous in the piece buffer where possible.
-- Size pieces by rows (several hundred or more), not by a fixed count.
+- Choose the rows per piece so that every piece fills the GPU, ideally several times. The encode kernel handles blocks of 4096 values, and the GPU runs a fixed number of blocks at once (a **wave**). Every piece is a kernel launch of its own, so a last wave that is only partly full can cost almost as much as a full one. Rows per wave, for a row of k contracted values and a GPU with S cores (SMs; 128 on an RTX 4090, 132 on H100 and H200):
+
+  | fastest index in the piece buffer (smallest stride) | k | rows in one wave |
+  |---|---|---|
+  | a contracted one | above 8192 | S |
+  | a contracted one | 2049 to 8192 | 2 S |
+  | a contracted one | 1025 to 2048 | 4 S; doubles each time k halves, up to 128 S |
+  | a kept one | above 1024 | 8 S, see below |
+
+  The first three lines also hold for a split tensor such as V(a c b d), if the pack lists its fastest contracted index first (here d). In the last line the kernel takes 8 neighbours along the fastest kept index into one block. A piece with only 2 indices there gets 2 S rows per wave. So give it a multiple of 8 of them, for example when the tensor is cut along that index.
+
+  Measured on an RTX 4090, against one piece with the whole tensor: 4 pieces with full waves cost 0.99 to 1.04 times as much; 8 pieces with 2.25 waves each, 1.31 to 1.35; pieces of 48 or 64 rows, 2.3 to 9.7. In addition each piece costs about 5 to 13 us. H100 and H200 are not measured yet.
+
+  A planner can compare piece sizes with `imd_perf_predict_pack_piece`. The H200 table counts every started wave in full. The RTX 4090 table does so only in part and can underestimate the cost of a bad cut: for the 2.25 waves above it gives 1.20 to 1.24.
 - On H100 and H200, a pack used as the GEMM's B operand should have a multiple of 16 rows. Otherwise the fast GEMM is refused.
 - Create the pack handle while the GPU that will pack is current; this selects the kernels. This needs PR #81. Without it every pack uses the untuned kernels, and the layout advice above has no effect.
 
 ## Open between the repos
 
-- The host API number. ehrenfest2 needs the options struct of API 16, which is only on the native-FP64 branch; `dev` is at 14. To be settled before this feature merges into `dev`.
+- The host API number. ehrenfest2 needs the options struct of API 16, which is only on the native-FP64 branch; `dev` is at 17, and this feature is 18. To be settled before this feature merges into `dev`.
 - The name. "Packed" already means symmetric storage in ehrenfest2, so "residue copy" is suggested there.

@@ -36,7 +36,7 @@ __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "work
            "workspace_layout", "plan_bytes", "lowering", "g_tradeoff", "PackSpec", "pack_layout",
            "PieceLayout", "pack_piece_layout",
            "pack_desc_for", "REGIONS", "STATUS", "PACK_MISMATCH", "Calibration", "predict",
-           "predict_pack", "rank", "param_names", "PERF_CLASSES", "PERF_PHASES", "Accuracy",
+           "predict_pack", "predict_pack_begin", "predict_pack_piece", "rank", "param_names", "PERF_CLASSES", "PERF_PHASES", "Accuracy",
            "ErrEstimate", "err_estimate", "min_moduli", "ERR_METRICS", "ERR_BASES",
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
            "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
@@ -418,6 +418,9 @@ class HostLibrary:
                                            C.POINTER(_Perf)]),
             "imd_perf_predict_pack": (C.c_int, [C.POINTER(_PackDesc), C.POINTER(_PerfRequest),
                                                 C.POINTER(_PerfCalib), C.POINTER(_Perf)]),
+            "imd_perf_predict_pack_piece": (C.c_int, [C.POINTER(_PackDesc), C.POINTER(_Piece),
+                                                      C.POINTER(_PerfRequest),
+                                                      C.POINTER(_PerfCalib), C.POINTER(_Perf)]),
             "imd_perf_rank": (C.c_int, [T, T, T, O, C.POINTER(_RankRequest),
                                         C.POINTER(_PerfCalib), C.POINTER(_Candidate), C.c_int32,
                                         C.POINTER(C.c_int32)]),
@@ -802,6 +805,22 @@ class PieceLayout:
     legal_extent: tuple = None
 
 
+class _PieceArg:
+    """imd_piece_t of a box; strides None: dense, the last mode fastest. Keeps its arrays alive."""
+
+    def __init__(self, start, extent, strides):
+        n = len(extent)
+        if strides is None:
+            strides, acc = [0] * n, 1
+            for d in reversed(range(n)):
+                strides[d], acc = acc, acc * max(int(extent[d]), 1)
+        if not len(start) == n == len(strides):
+            raise ValueError("start, extent and strides need one entry per mode of X")
+        V = C.c_int64 * max(n, 1)
+        self.arrays = V(*start), V(*extent), V(*strides)
+        self.p = _Piece(C.sizeof(_Piece), n, *self.arrays)
+
+
 def pack_piece_layout(pack, start, extent, strides=None, *, lib=None):
     """imd_pack_piece_layout: may the box [start, start + extent) of X (per mode) be packed as one
     piece of the PackSpec? strides: those of the piece's own buffer (None: dense, the last mode
@@ -809,19 +828,12 @@ def pack_piece_layout(pack, start, extent, strides=None, *, lib=None):
     "NOT_SUPPORTED"."""
     h = load(lib) if not isinstance(lib, HostLibrary) else lib
     arg = _PackArg(pack)
-    n = len(extent)
-    if strides is None:
-        strides, acc = [0] * n, 1
-        for d in reversed(range(n)):
-            strides[d], acc = acc, acc * max(int(extent[d]), 1)
-    if not len(start) == n == len(strides):
-        raise ValueError("start, extent and strides need one entry per mode of X")
+    pc, n = _PieceArg(start, extent, strides), len(extent)
     V = C.c_int64 * max(n, 1)
-    s, e, t, ls, le = V(*start), V(*extent), V(*strides), V(), V()
+    ls, le = V(), V()
     r = _PieceLayout()
     r.struct_size = C.sizeof(_PieceLayout)
-    st = h.lib.imd_pack_piece_layout(C.byref(arg.d), C.byref(_Piece(C.sizeof(_Piece), n, s, e, t)),
-                                     C.byref(r), ls, le)
+    st = h.lib.imd_pack_piece_layout(C.byref(arg.d), C.byref(pc.p), C.byref(r), ls, le)
     if st not in (0, 2):
         raise ImmerdinkError(st, "imd_pack_piece_layout")
     refused = PIECE_REASONS[r.reason] in ("CUTS_K", "NOT_A_RUN")
@@ -1320,9 +1332,7 @@ def perf_marks(prediction=None, *, calib=None, lib=None):
     return _marks(m.value)
 
 
-def predict_pack(pack, *, eps_fraction=None, regime="DEFAULT", cache="COLD", clock_mhz=0.0,
-                 calib=None, lib=None):
-    """imd_perf_predict_pack: the predicted imd_pack of a PackSpec."""
+def _predict_pack(name, pack, args, eps_fraction, regime, cache, clock_mhz, calib, lib):
     h = load(lib) if not isinstance(lib, HostLibrary) else lib
     arg = _PackArg(pack)
     r = _Perf()
@@ -1331,8 +1341,30 @@ def predict_pack(pack, *, eps_fraction=None, regime="DEFAULT", cache="COLD", clo
                        PERF_REGIMES[regime], PERF_CACHES[cache], float(clock_mhz))
     if calib is None:
         h.check_shipped_calib()
-    st = h.lib.imd_perf_predict_pack(C.byref(arg.d), C.byref(req), _calib_arg(calib), C.byref(r))
+    st = getattr(h.lib, name)(C.byref(arg.d), *args, C.byref(req), _calib_arg(calib), C.byref(r))
     return _prediction(r, st)
+
+
+def predict_pack(pack, *, eps_fraction=None, regime="DEFAULT", cache="COLD", clock_mhz=0.0,
+                 calib=None, lib=None):
+    """imd_perf_predict_pack: the predicted imd_pack of a PackSpec."""
+    return _predict_pack("imd_perf_predict_pack", pack, (), eps_fraction, regime, cache, clock_mhz,
+                         calib, lib)
+
+
+def predict_pack_begin(pack, *, regime="DEFAULT", cache="COLD", clock_mhz=0.0, calib=None, lib=None):
+    """imd_perf_predict_pack_piece without a piece: the predicted imd_pack_begin of a PackSpec."""
+    return _predict_pack("imd_perf_predict_pack_piece", pack, (None,), None, regime, cache, clock_mhz,
+                         calib, lib)
+
+
+def predict_pack_piece(pack, start, extent, strides=None, *, regime="DEFAULT", cache="COLD",
+                       clock_mhz=0.0, calib=None, lib=None):
+    """imd_perf_predict_pack_piece: the predicted imd_pack_piece of the box [start, start + extent)
+    of X; strides as in pack_piece_layout. A refused piece has .status "NOT_SUPPORTED"."""
+    pc = _PieceArg(start, extent, strides)
+    return _predict_pack("imd_perf_predict_pack_piece", pack, (C.byref(pc.p),), None, regime, cache,
+                         clock_mhz, calib, lib)
 
 
 @dataclass(frozen=True)

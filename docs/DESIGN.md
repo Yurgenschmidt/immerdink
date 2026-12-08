@@ -2576,7 +2576,7 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
 
 ### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.23]
 
-**State.** Implemented, except the time prediction of a piece (`imd_perf_predict_pack_piece`).
+**State.** Implemented.
 
 **What and why.** `imd_pack` needs the whole FP64 operand X in GPU memory, and a contraction
 keeps needing it, because outputs that meet an Inf or NaN are recomputed from it. In the large
@@ -2730,6 +2730,22 @@ own strides; the instruction-sequence set is the handle's. `begin` is a small ke
 **[tests: `packed_pieces`, `packed_pieces_seq*`: every byte after `begin` and after each piece
 against the oracle; `host_python`: the query; `graph_capture`]**
 
+**Predicted time.** `imd_perf_predict_pack_piece` uses the terms of `imd_pack` (§6c, phases
+`pack prep`, `pack KL`, `call`) with the piece's rows, strides and workspace. The prep phase writes only
+the piece's scatter vectors, because `begin` has zeroed the rest. Every piece is a launch of its own. The
+H100 / H200 model (§6c.11) counts its partly filled last wave in full; the RTX 4090 model does so only in
+its wave and chain terms, so it can underestimate the cost of small pieces. `begin` is one `pack prep` phase (the flags, the gaps and
+the tail) and the call term; its kernel has no calibration row and uses that of `kp_prep`. No rate was
+fitted for pieces. **[test: `host_perf`]**
+
+**Python.** `Pack.begin`, `Pack.pack_piece`, `Pack.piece_layout`, and `None` for a packed operand of
+`Plan.contract` (§6d.2). A `PackedBuffer` (§6g.5) also records the rows written since `begin`.
+A contraction is refused while rows are missing. After a contraction was given the complete buffer, or
+after `Pack.pack`, the next piece needs a new `begin`. The record follows the order of the host calls,
+not of the GPU work, so it does not find a missing event between streams. **[tests: `python_device`:
+the record without a GPU; a tensor in host memory streamed through two small buffers on two streams
+gives the bits of the ordinary call, and a forgotten block gives NaN in its outputs only]**
+
 ## 6d. Python front end (ROADMAP B1) [v1.9]
 
 `python/immerdink` gains the device API: contractions on caller-owned CUDA arrays from
@@ -2796,6 +2812,11 @@ p8 = imd.Pack(spec.with_moduli(8))                            # the same descrip
 buf = imd.PackedBuffer(bufA)                                  # records the last Pack.pack
 p8.pack(A, out=buf, workspace=pws, stream=s); buf.last_pack   # PackRecord(N=8, ...)
 plan.contract(A, B, C, workspace=ws, packed=(buf, None))      # N = 14 plan: PackMismatchError
+# [v1.23] packing in pieces, contracting without the FP64 data (§6b.12)
+pa.begin(buf, stream=s)
+pa.pack_piece(block, buf, start=(i0, 0), workspace=pws, stream=s)     # A[i0 : i0 + len(block), :]
+buf.missing_rows                                              # [(lo, hi), ...] until all arrived
+plan.contract(None, B, C, workspace=ws, stream=s, packed=(buf, None))
 
 cache = imd.PlanCache()                  # imd.default_plan_cache is the default one
 cache.get("ik,kj->ij", A, B, C, N=14)    # warm before a capture, then
@@ -7112,8 +7133,10 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 ## v1.23 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07)
 
 - Implemented 2026-12-08: `imd_contract_packed` with `data = NULL` for a packed operand of an EMULATE plan, and NaN for
-  rows with flag 2; `imd_pack_begin`, `imd_pack_piece` and `imd_pack_piece_layout`. Not implemented:
-  `imd_perf_predict_pack_piece`.
+  rows with flag 2; `imd_pack_begin`, `imd_pack_piece`, `imd_pack_piece_layout` and
+  `imd_perf_predict_pack_piece`. Python: `Pack.begin`, `Pack.pack_piece`, `Pack.piece_layout`,
+  `PackedBuffer.missing_rows`, `Plan.contract` with `None` for a packed operand, `host.predict_pack_begin`,
+  `host.predict_pack_piece`.
 
 - Specification: new module `PackPieces`; `PackedOperand` (missing data, dropping X after the pack), `IndexMap`
   (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already

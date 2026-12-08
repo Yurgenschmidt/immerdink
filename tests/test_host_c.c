@@ -975,6 +975,18 @@ int main(void) {
     CHECK(pr.num_phases == 3 && pr.phase[0].phase == IMD_PERF_PHASE_PACK_PREP &&
           pr.phase[1].phase == IMD_PERF_PHASE_PACK_KL && pr.pack_bytes == pl.pack_bytes &&
           pr.pack_ws_bytes == pl.pack_ws_bytes && pr.time_s > 0);
+    /* predict_pack_piece: the whole tensor as one piece, and begin (no piece) */
+    {
+      const double whole = pr.phase[1].time_s;
+      int64_t zero[8] = {0};
+      const imd_piece_t pc = {sizeof pc, pa2.tensor->rank, zero, pa2.tensor->extent, pa2.tensor->stride};
+      CHECK(imd_perf_predict_pack_piece(&pa2, &pc, NULL, NULL, &pr) == IMD_STATUS_SUCCESS);
+      CHECK(pr.num_phases == 3 && pr.phase[1].time_s == whole && pr.pack_ws_bytes == pl.pack_ws_bytes);
+      CHECK(imd_perf_predict_pack_piece(&pa2, NULL, NULL, NULL, &pr) == IMD_STATUS_SUCCESS);
+      CHECK(pr.num_phases == 2 && pr.phase[0].phase == IMD_PERF_PHASE_PACK_PREP && pr.pack_ws_bytes == 0);
+      CHECK(imd_perf_predict_pack_piece(NULL, &pc, NULL, NULL, &pr) == IMD_STATUS_INVALID_VALUE &&
+            imd_perf_predict_pack_piece(&pa2, &pc, NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+    }
 
     /* rank: N = 9, every g, both vec modes, A packed or not: 36 candidates, all SUCCESS */
     const int32_t Ns[1] = {9};
