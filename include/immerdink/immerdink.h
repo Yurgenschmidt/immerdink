@@ -111,8 +111,10 @@ IMD_API imd_status_t imd_plan_create_packed(imd_handle_t handle, const imd_tenso
 
 /* One operand of imd_contract_packed. */
 typedef struct {
-  const double* data;   /* the FP64 operand (always: K5's native path for flagged outputs,
-                           DIRECT, and the in-line operand)                                 */
+  const double* data;   /* the FP64 operand. NULL is allowed for a packed slot of an
+                           IMD_EMULATE plan: the FP64 operand need not exist any more. Outputs
+                           that would need it (a row of A or column of B, packed or in-line,
+                           holds Inf or NaN) are then NaN; all others keep the same bits    */
   const void* packed;   /* imd_pack's output for a packed slot of the plan, else NULL       */
   size_t packed_bytes;  /* bytes at `packed`                                                */
   imd_pack_t pack;      /* packed slot: a handle whose key equals the plan's (any handle of
@@ -122,12 +124,14 @@ typedef struct {
 /* imd_contract for a plan from imd_plan_create_packed. Checks, in order:
  *   1. A or B NULL -> INVALID_VALUE; an in-line slot with packed or pack non-NULL, or a
  *      packed slot whose pack is NULL or has another key -> PACK_MISMATCH;
- *   2. imd_contract's null rule with `data`, plus a packed slot's `packed` when it is read
- *      (alpha != 0, k != 0, the emulated GEMM, pack_bytes > 0) -> INVALID_VALUE;
+ *   2. imd_contract's null rule with `data` (NULL is allowed for a packed slot of an
+ *      IMD_EMULATE plan, also with an empty output), plus a packed slot's `packed` when it is
+ *      read (alpha != 0, k != 0, the emulated GEMM, pack_bytes > 0) -> INVALID_VALUE;
  *   3. an empty output -> SUCCESS, nothing touched;
  *   4. ALIASING: C vs A.data, B.data and the packed buffers [packed, packed + pack_bytes);
  *      the workspace vs all of those and C (packed buffers may overlap each other and the
- *      FP64 operands: all are only read);
+ *      FP64 operands: all are only read). A NULL `data` has no bytes: C may use the memory
+ *      the FP64 operand had, once the imd_pack that read it has completed;
  *   5. MISALIGNED (packed buffers 256 bytes);
  *   6. ws_bytes < the packed plan's workspace size (imd_workspace_size_packed), or a
  *      non-NULL packed with packed_bytes < pack_bytes -> INSUFFICIENT_WORKSPACE.

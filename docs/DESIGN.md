@@ -102,7 +102,7 @@ before) is now the optional key `warm.kl_drop` (§6c.9), so a hand-built `imd_pe
 zero `param`.
 The change lists are at the end.
 v1.20 (§6h, issue 18, docs/NOTES-18.md) adds the device class, the table-set selection rule and the plan status on host API 14: what the library knows about the GPU it runs on, which fitted constants it uses for it, and whether it can run there at all. No semantic, layout, launch, pack-format or TLA+ change; results are bit-identical on every card that runs. Changed text is marked **[v1.20]**.
-v1.22 (§6b.12, issue 82, docs/NOTES-82.md) is **designed and not implemented**: packing an operand in pieces, and contracting a packed operand without its FP64 data. The specification and the oracle have it; the library does not. Its text is marked **[v1.22, not implemented]**. (v1.21 is used by the native FP64 branch.)
+v1.23 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.23]**. Packing an operand in pieces is **designed and not implemented**: the specification and the oracle have it, the library does not; marked **[v1.23, not implemented]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model.)
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -2316,7 +2316,7 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
      iff the plan packs it, and then `pack` non-NULL with a key equal to the plan's slot
      key, else PACK_MISMATCH (host-only compare of O(rank) words);
   2. §6's null rule with `data` for A and B, plus `packed` when α ≠ 0, k ≠ 0, the dispatch
-     is EMULATE and `pack_bytes > 0` → INVALID_VALUE. **[v1.22, not implemented]** `data` of a
+     is EMULATE and `pack_bytes > 0` → INVALID_VALUE. **[v1.23]** `data` of a
      packed operand may be NULL when the plan's mode is EMULATE (§6b.12);
   3. an empty output → SUCCESS, nothing touched;
   4. ALIASING: C ∩ any of A.data, B.data, A.packed, B.packed; ws ∩ any of those or C
@@ -2383,7 +2383,7 @@ descriptor (format 2), and the library cannot tell; the caller compares `format`
 - **The FP64 operand** must hold the values that were packed from the start of `imd_pack`
   until every contract using that pack has completed: K5's native path reads it for flagged
   outputs, and a result mixing two versions is neither contraction
-  (`neg_stream_writex_early`). If X changes, re-pack. **[v1.22, not implemented]** A contract
+  (`neg_stream_writex_early`). If X changes, re-pack. **[v1.23]** A contract
   that gets `data = NULL` does not read it: X's memory is then free once `imd_pack`, or the
   piece that read it, has completed (§6b.12; `pos_stream_drop_x`).
 - **[v1.19] Re-packing in place** (precision phases, §6g; e.g. the same X at another N):
@@ -2419,7 +2419,7 @@ flagged outputs it equals the unpacked result in the pack's K order. Results do 
 on whether the pack was made by this or an earlier call, g, parts, chunking, K4
 configuration, `vec_mode` or KF. **[spec: PackedOperand SigmaEqual, WEqual, CEqual,
 EmulatedOrderFree over N ∈ {2, 3}, RN and TRUNC, both roles, g ∈ 1..N, one or two packed
-operands, non-finite inputs]** **[v1.22, not implemented]** Without the FP64 data of a packed
+operands, non-finite inputs]** **[v1.23]** Without the FP64 data of a packed
 operand, flagged outputs are NaN and all others are unchanged (§6b.12).
 
 ### 6b.9 Implementation-phase spec items (done in v1.7)
@@ -2569,7 +2569,11 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
   an empty pack). Step 6's `packed_bytes < pack_bytes` applies to a non-NULL `packed`.
   Tested (tests/test_packed.py suite api).
 
-### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.22, not implemented]
+### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.23]
+
+**State.** Implemented: "Contracting without the data" below, flag value 2 included. Not
+implemented yet: the new functions (`begin`, pieces and their host queries), so no library call
+writes a 2 today.
 
 **What and why.** `imd_pack` needs the whole FP64 operand X in GPU memory, and a contraction
 keeps needing it, because outputs that meet an Inf or NaN are recomputed from it. In the large
@@ -2680,9 +2684,13 @@ What an output becomes depends on the flags of its A row and B column, packed or
 
 NaN replaces the product: α and β then apply as usual, so the output is NaN. A 2 gives NaN even
 when the data is there: the native path could compute the value, but a forgotten piece must not
-go unnoticed. K5 therefore has to distinguish 2 from 1; today it only tests for zero. **[flags 0
+go unnoticed. K5 tests the flags for zero, as before; only an output with a flag
+tells 2 from 1 (`flagged_out`, src/contract.cu). Missing data is not tested in the kernel: the host
+passes the length and the start value of the native sum, 0 and NaN without the data, so nothing is
+read. **[flags 0
 and 1: spec PackedOperand NoDataOutcome, NoMissingRead; Pipeline NoDataNotRead, CorrectPath. Flag
-2 without data: spec PackPieces Outcome. Flag 2 with data: oracle test (14) only]** A null pointer has no bytes in the
+2 without data: spec PackPieces Outcome. Flag 2 with data: oracle test (14). GPU against the oracle:
+`packed_nodata`, and `packed_nodata_k5set*` for the K5 kernels of H100 / H200]** A null pointer has no bytes in the
 ALIASING check, so C may use the memory X had **[spec: pos_nodata_reuse,
 neg_witness_reuse_tile]**.
 
@@ -6995,7 +7003,10 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Tests: `host_devices`, `device_kernel_sites`, `device_status`, `device_status_eager`; `tools/device_status_check.sh`
   (three builds on the 4090: native, PTX-only, foreign architecture).
 
-## v1.22 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07, NOT implemented)
+## v1.23 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07)
+
+- Implemented 2026-12-08: `imd_contract_packed` with `data = NULL` for a packed operand of an EMULATE plan, and NaN for
+  rows with flag 2. Not implemented: `imd_pack_begin`, `imd_pack_piece` and their host queries.
 
 - Specification: new module `PackPieces`; `PackedOperand` (missing data, dropping X after the pack), `IndexMap`
   (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already

@@ -4,7 +4,7 @@
 
 **Why.** Today the whole FP64 operand must be on the GPU to pack it, and must stay there for the contraction. FP64 operands take 24-49 % of the memory of the large coupled-cluster calls we looked at.
 
-This note is the contract between immerdink and its main caller, the planner ehrenfest2. Status: design, nothing is built. The split of decisions is agreed; function names and fields can change until the specification (`spec/PackPieces.tla` and the changes to the existing modules) is reviewed.
+This note is the contract between immerdink and its main caller, the planner ehrenfest2. Status: contracting without the FP64 data (point 6) is built; `begin` and pieces are design. The split of decisions is agreed; function names and fields can change until the specification (`spec/PackPieces.tla` and the changes to the existing modules) is reviewed.
 
 ## Terms
 

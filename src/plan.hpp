@@ -21,7 +21,8 @@ namespace imd::detail {
 // caller when p.swapped). Reads `p` only. Returns SUCCESS or CUDA_ERROR (launch errors
 // only; no sync). v1.7 (DESIGN §6b): packed[x] is the packed buffer of the GEMM's operand x
 // (post-swap) when p.packed has bit x (read only: its sigma, flags and residues at
-// p.pack_off[x]); nullptr otherwise or when it is not read.
+// p.pack_off[x]); nullptr otherwise or when it is not read. §6b.12: A (B) may be null when it
+// is packed and the path is the emulated GEMM: flagged outputs are then NaN.
 imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, const double* B,
                               double beta, double* C, void* ws, cudaStream_t stream,
                               const void* const* packed = nullptr);

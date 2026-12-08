@@ -22,6 +22,7 @@
 #include <atomic>
 #include <climits>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #include <cuda_runtime.h>
@@ -454,8 +455,11 @@ __global__ void __launch_bounds__(kThreads) k23_zero_rows(int8_t* R, int64_t row
 
 // ---- K5 and DIRECT: §3.6 CRT, §3.7 output -----------------------------------------------
 
+// A row's flag byte (§6b.4): 0 finite, 1 holds Inf or NaN, 2 begun but never packed (§6b.12).
+constexpr unsigned kFlagNeverPacked = 2;
+
 struct OutArgs {
-  const double* A;
+  const double* A;  // null: a packed operand without its FP64 data (§6b.12)
   const double* B;
   double* C;
   const int64_t *a_row, *a_k, *a_bat, *b_k, *b_col, *b_bat, *c_row, *c_col, *c_bat;
@@ -467,15 +471,31 @@ struct OutArgs {
   const uint8_t* W;  // [l][lambda][m][n_hat]
   int N;
   double alpha, beta;
+  int64_t flagged_k;  // K5's flagged outputs (flagged_out): k and +0, or 0 and NaN without A or B
+  double flagged_0;
 };
 
-// §3.7 native path: acc = +0; acc = fma(a_h, b_h, acc) in canonical k-bar order.
-__device__ __forceinline__ double native_dot(const OutArgs& a, int64_t lam, int64_t i, int64_t j) {
+// acc = fma(a_h, b_h, acc) over the first k of the canonical k-bar order.
+__device__ __forceinline__ double native_sum(const OutArgs& a, int64_t lam, int64_t i, int64_t j,
+                                             int64_t k, double acc) {
   const double* A = a.A + (a.a_bat[lam] + a.a_row[i]);
   const double* B = a.B + (a.b_bat[lam] + a.b_col[j]);
-  double acc = 0.0;
-  for (int64_t h = 0; h < a.k; ++h) acc = __fma_rn(A[a.a_k[h]], B[a.b_k[h]], acc);
+  for (int64_t h = 0; h < k; ++h) acc = __fma_rn(A[a.a_k[h]], B[a.b_k[h]], acc);
   return acc;
+}
+// §3.7 native path: the sum over all k, from +0.
+__device__ __forceinline__ double native_dot(const OutArgs& a, int64_t lam, int64_t i, int64_t j) {
+  return native_sum(a, lam, i, j, a.k, 0.0);
+}
+// K5: D of an output whose A row or B column is flagged; f = the two flags or-ed, not 0 (§6b.12).
+// A row that was never packed: NaN. Otherwise the native path, or NaN when the call has no FP64
+// data for it: the host then sets flagged_k = 0 and flagged_0 = NaN, and nothing is read. (Testing
+// the pointers here instead costs the K5 kernels registers, also in calls without any flag.)
+__device__ __forceinline__ double flagged_out(const OutArgs& a, int64_t lam, int64_t i, int64_t j,
+                                              unsigned f) {
+  const bool never = (f & kFlagNeverPacked) != 0;
+  return native_sum(a, lam, i, j, never ? 0 : a.flagged_k,
+                    never ? __longlong_as_double(0x7FF8000000000000LL) : a.flagged_0);
 }
 
 // §3.7 scaling: E = alpha == 1 ? D : RN(alpha D); C = beta == 0 ? E : fma(beta, C, E).
@@ -730,14 +750,14 @@ __device__ __forceinline__ void k5_elems_n(const OutArgs& a, int64_t lam, int64_
   } else {
     crt_planes_n<N, L, E>(x, wv);
   }
-  const bool fa = a.fA[row] != 0;
+  const unsigned fa = a.fA[row];
   const int sa = a.sA[row];
 #pragma unroll
   for (int e = 0; e < E; ++e) {
     const int64_t j = j0 + e;
     if (j < a.n) {
-      if (fa || a.fB[lam * a.n + j] != 0) {
-        D[e] = native_dot(a, lam, i, j);
+      if (const unsigned f = fa | a.fB[lam * a.n + j]; f != 0) {
+        D[e] = flagged_out(a, lam, i, j, f);
       } else {
         D[e] = crt_round<L, N, F1>(x[e], -(sa + int{a.sB[lam * a.n + j]}));  // crt_finish + round_scaled, or F1
       }
@@ -912,13 +932,13 @@ __device__ __forceinline__ void k5f_elems(const OutArgs& a, uint32_t t, uint32_t
       crt_f64_elem<N, L, 0, true>(wv, e, x[e]);
     }
   }
-  const bool fa = a.fA[t] != 0;
+  const unsigned fa = a.fA[t];
   const int sa = a.sA[t];
   const int64_t bo = int64_t{lam} * a.n + j0;
   if constexpr (E == 4) {
     if (vmeta) {
       const uint32_t fb = __ldg(reinterpret_cast<const uint32_t*>(a.fB + bo));
-      if (!fa && fb == 0) {   // no native element in the group: the 4 finishes are straight-line
+      if ((fa | fb) == 0) {   // no native element in the group: the 4 finishes are straight-line
         const uint2 sb = __ldg(reinterpret_cast<const uint2*>(a.sB + bo));
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -935,8 +955,8 @@ __device__ __forceinline__ void k5f_elems(const OutArgs& a, uint32_t t, uint32_t
   for (int e = 0; e < E; ++e) {
     const int64_t j = int64_t{j0} + e;
     if (j < a.n) {
-      if (fa || a.fB[bo + e] != 0) {
-        D[e] = native_dot(a, lam, t - lam * static_cast<uint32_t>(a.m), j);
+      if (const unsigned f = fa | a.fB[bo + e]; f != 0) {
+        D[e] = flagged_out(a, lam, t - lam * static_cast<uint32_t>(a.m), j, f);
       } else if constexpr (Ro) {
         D[e] = k5f_finish_ro_s<N, L>(wv, e, rs[e], -(sa + int{a.sB[bo + e]}));
       } else {
@@ -2539,6 +2559,9 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
   out.c_row = vec + vo.c_row, out.c_col = vec + vo.c_col, out.c_bat = vec + vo.c_bat;
   out.m = p.m, out.n = p.n, out.k = p.k, out.b = p.b, out.n_hat = p.n_hat;
   out.N = p.N;
+  const bool has_data = A != nullptr && B != nullptr;  // §6b.12: false only for packed operands
+  out.flagged_k = has_data ? p.k : 0;
+  out.flagged_0 = has_data ? 0.0 : std::numeric_limits<double>::quiet_NaN();
   out.alpha = alpha;
   out.beta = beta;
   const unsigned out_blocks = blocks_for(p.b * p.m * p.n);
