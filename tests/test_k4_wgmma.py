@@ -62,6 +62,8 @@ CASES = [
     # 33 x 33 = 1089 tiles per batch: the swizzle-8 / AlongN scheduler path of the R2 table, with tails in m and n (4100 = 32 * 128 + 4,
     # 8208 = 32 * 256 + 16); about 0.5 GB of W. Skipped (and said so) below BIG_FREE_BYTES of free device memory.
     (dict(gemm("swizzle8_tails", 4100, 8200, 256, 14), big=True), "swizzle 8 / AlongN with tails (>= 1024 tiles per batch)"),
+    (dict(gemm("swizzle8_ksplit", 4100, 8200, 256, 14, limits=(128, 0, 0)), big=True), "the same with two K chunks: a tile computed twice by the add-mod kernel changes C"),
+    (gemm("wide_ksplit", 130, 1100, 520, 14, limits=(256, 0, 0)), "2 x 5 tiles: the scheduler's raster order AlongM, store-mod and add-mod"),
 ]
 BIG_FREE_BYTES = 3 << 30
 

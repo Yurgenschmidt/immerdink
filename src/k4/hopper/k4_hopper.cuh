@@ -142,8 +142,9 @@ class K4ModEpilogue {
   Params params;
 };
 
-// One Hopper K4 kernel: tile, cluster, schedule, epilogue body.
-template <class Tile, class Cluster, class Sched, bool kAdd, bool kFast>
+// One Hopper K4 kernel: tile, cluster, schedule, epilogue body, tile scheduler (void: CUTLASS's own, as the rung programs ran it; the
+// library uses ExactTiles, k4/hopper/exact_tile_scheduler.hpp).
+template <class Tile, class Cluster, class Sched, bool kAdd, bool kFast, class TileSched = void>
 struct Variant {
   using Epi = cutlass::epilogue::collective::detail::Sm90TmaWarpSpecializedAdapter<K4ModEpilogue<kAdd, kFast>>;
   using Main = typename cutlass::gemm::collective::CollectiveBuilder<
@@ -155,7 +156,7 @@ struct Variant {
   static_assert(cute::size<2>(Tile{}) != 128 || (cute::is_same_v<typename Main::SmemLayoutAtomA, cute::GMMA::Layout_K_SW128_Atom<int8_t>> &&
                                                   cute::is_same_v<typename Main::SmemLayoutAtomB, cute::GMMA::Layout_K_SW128_Atom<int8_t>>),
                 "a 128-wide K tile must use the 128-byte swizzle");
-  using Kernel = cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Main, Epi>;
+  using Kernel = cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Main, Epi, TileSched>;
 };
 
 }  // namespace imd::hopper
