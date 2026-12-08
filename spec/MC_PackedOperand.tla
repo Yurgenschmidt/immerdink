@@ -65,6 +65,18 @@
 (*   pos_reason_both     both packed, formats forced apart                 *)
 (*   neg_reason_fmt_first  FormatMeansSameTensor  the pre-review order     *)
 (*                 (FORMAT word first) reports FORMAT for "kset"           *)
+(* Contraction without the FP64 data (§6b.12; non-finite entries in X and  *)
+(* in Y):                                                                  *)
+(*   pos_nodata          X packed without data, Y in-line                  *)
+(*   pos_nodata_fmt2     the same in format 2                              *)
+(*   pos_nodata_both     both packed, both without data                    *)
+(*   pos_nodata_one      both packed, only X without data                  *)
+(*   neg_nodata_reads    NoMissingRead  the native path ignores nodata     *)
+(*   neg_nodata_crt      NoDataOutcome  flagged outputs fall back to CRT   *)
+(*   neg_nodata_ownflag  NoMissingRead  only the flags of the operand      *)
+(*                       without data give NaN, not its partner's          *)
+(*   neg_witness_partner_nan  NeverPartnerNaN (pos_nodata reaches NaN      *)
+(*                       through the in-line partner's flag alone)         *)
 (* Witnesses (must fail: the positives are not vacuous):                   *)
 (*   neg_witness_mismatch      NeverMismatch    (pos_key_check rejects)    *)
 (*   neg_witness_native_order  NativeOrderFree  (pos_flags: a flagged      *)
@@ -87,19 +99,30 @@
 (*   neg_stream_writex_early FP64 X overwritten while a contract may still *)
 (*                           read it (K5's native path)                    *)
 (* Witness: neg_witness_concurrent  NeverConcurrentReads (pos_stream_events)*)
+(* Without the FP64 data (§6b.12):                                         *)
+(*   pos_stream_drop_x       neg_stream_writex_early with data = NULL: X   *)
+(*                           is overwritten right after the pack, on the   *)
+(*                           pack's stream, with no edge from the          *)
+(*                           contracts                                     *)
+(*   neg_stream_drop_x_early PackReadsX1  X overwritten on another stream  *)
+(*                           without waiting for the PACK                  *)
+(*   neg_witness_drop_x      NeverDropBeforeUse (pos_stream_drop_x: the    *)
+(*                           overwrite finishes before a contract starts)  *)
 (***************************************************************************)
 EXTENDS PackedOperand
 
 VXa   == {-3, 1, 2}
 VYa   == {3, -2, 1}
 VXinf == {-3, 2, INF}
+VYinf == {3, -2, INF}
 
 \* kpmin: the toy K_PAD64_MIN (k = 4 here; 8: AUTO gives format 1, 3: format
 \* 2); hookPlan / hookPack: 0 = AUTO, 1 / 2 = the format forced by the test hook
 CmpBase == [N |-> 2, rnd |-> "RN", roles |-> {"A", "B"}, gs |-> {1, 2},
             defOrder |-> "21", both |-> FALSE, muts |-> {"none"},
             check |-> FALSE, vx |-> VXa, vy |-> VYa,
-            kpmin |-> 8, hookPlan |-> 0, hookPack |-> 0, fmtFirst |-> FALSE]
+            kpmin |-> 8, hookPlan |-> 0, hookPack |-> 0, fmtFirst |-> FALSE,
+            nodata |-> {}, ndBug |-> "none"]
 CmpTrunc2   == [CmpBase EXCEPT !.rnd = "TRUNC"]
 CmpRN3      == [CmpBase EXCEPT !.N = 3, !.gs = {1, 2, 3}]
 CmpBoth     == [CmpBase EXCEPT !.both = TRUE]
@@ -137,15 +160,26 @@ CmpReasonHook   == [CmpKeyCheck EXCEPT !.hookPack = 2, !.muts = {"none", "N", "r
 CmpReasonBoth   == [CmpKeyCheckBoth EXCEPT !.kpmin = 3, !.hookPack = 1]
 CmpReasonOld    == [CmpKeyCheckFmt2 EXCEPT !.fmtFirst = TRUE]
 
+\* §6b.12: packed operands without their FP64 data
+CmpNoData     == [CmpFlags EXCEPT !.vy = VYinf, !.nodata = {"X"}]
+CmpNoDataFmt2 == [CmpNoData EXCEPT !.kpmin = 3]
+CmpNoDataBoth == [CmpNoData EXCEPT !.both = TRUE, !.nodata = {"X", "Y"}]
+CmpNoDataOne  == [CmpNoData EXCEPT !.both = TRUE]
+CmpNoDataReads   == [CmpNoData EXCEPT !.ndBug = "reads"]
+CmpNoDataCrt     == [CmpNoData EXCEPT !.ndBug = "crt"]
+CmpNoDataOwnflag == [CmpNoData EXCEPT !.ndBug = "ownflag"]
+
 \* streams: pack, c1, c2, the later write (post) on postSt
 StrmSame    == [pack |-> 1, c1 |-> 1, c2 |-> 1, postSt |-> 1, post |-> "repack",
-                raw |-> FALSE, war |-> FALSE]
+                raw |-> FALSE, war |-> FALSE, nodata |-> FALSE]
 StrmEvents  == [pack |-> 1, c1 |-> 2, c2 |-> 3, postSt |-> 1, post |-> "repack",
-                raw |-> TRUE, war |-> TRUE]
+                raw |-> TRUE, war |-> TRUE, nodata |-> FALSE]
 StrmFree    == [StrmEvents EXCEPT !.post = "free"]
 StrmWriteX  == [StrmEvents EXCEPT !.post = "writeX"]
 StrmNoRaw   == [StrmEvents EXCEPT !.raw = FALSE]
 StrmNoWar   == [StrmEvents EXCEPT !.war = FALSE]
 StrmFreeEarly  == [StrmFree EXCEPT !.war = FALSE]
 StrmWriteXEarly == [StrmWriteX EXCEPT !.war = FALSE]
+StrmDropX       == [StrmWriteXEarly EXCEPT !.nodata = TRUE]
+StrmDropXEarly  == [StrmDropX EXCEPT !.postSt = 4]
 =============================================================================

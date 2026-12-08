@@ -353,6 +353,53 @@ imd_status_t imd_pack(imd_pack_t pack, const double* X, void* packed, size_t pac
   }
 }
 
+imd_status_t imd_pack_begin(imd_pack_t pack, void* packed, size_t packed_bytes, cudaStream_t stream) {
+  // DESIGN §6b.12 order: null pointers and X's addresses; empty pack; MISALIGNED; the size.
+  if (pack == nullptr) return IMD_STATUS_INVALID_VALUE;
+  const uint64_t need = pack->pl.layout.total;
+  if ((need > 0 && packed == nullptr) || !pack->pl.one_address) return IMD_STATUS_INVALID_VALUE;
+  if (need == 0) return IMD_STATUS_SUCCESS;
+  if (!aligned(packed, c::kRegionAlign)) return IMD_STATUS_MISALIGNED;
+  if (packed_bytes < need) return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+  try {
+    return imd::detail::enqueue_pack_begin(pack->exec, pack->pl.layout, packed, stream);
+  } catch (...) {
+    return IMD_STATUS_CUDA_ERROR;
+  }
+}
+
+imd_status_t imd_pack_piece(imd_pack_t pack, const imd_piece_t* piece, const double* X, void* packed,
+                            size_t packed_bytes, void* ws, size_t ws_bytes, cudaStream_t stream) {
+  if (pack == nullptr) return IMD_STATUS_INVALID_VALUE;
+  try {
+    // DESIGN §6b.12 checks 1-4 (libimmerdink_host, as imd_pack_piece_layout), then pointers,
+    // ALIASING, MISALIGNED, sizes.
+    const TensorCopy& t = pack->tensor;
+    const imd_tensor_t Xd{static_cast<int32_t>(t.label.size()), t.extent.data(), t.stride.data(), t.label.data()};
+    imd::detail::PieceLowered pc;
+    if (const imd_status_t st = imd::detail::piece_lower(Xd, pack->pl, piece, &pc); st != IMD_STATUS_SUCCESS)
+      return st;
+    if (pc.rows == 0) return IMD_STATUS_SUCCESS;  // an empty piece or pack: nothing touched
+    if (X == nullptr || packed == nullptr || ws == nullptr) return IMD_STATUS_INVALID_VALUE;
+    const uint64_t need = pack->pl.layout.total, need_ws = pc.view.ws_bytes;
+    const ByteInterval iX = byte_interval(TensorCopy({Xd.rank, piece->extent, piece->stride, Xd.label}), X),
+                       iP = bytes_at(packed, need), iW = bytes_at(ws, need_ws);
+    if (overlap(iP, iX) || overlap(iW, iX) || overlap(iW, iP)) return IMD_STATUS_ALIASING;
+    if (!aligned(X, 8) || !aligned(packed, c::kRegionAlign) || !aligned(ws, c::kRegionAlign))
+      return IMD_STATUS_MISALIGNED;
+    if (packed_bytes < need || ws_bytes < need_ws) return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+    imd::detail::ExecPlan e;
+    imd::detail::pack_exec(pc.view, &e);
+    e.kl_lg_rows = imd::detail::pack_kl_lg_rows(e);
+    e.seq = pack->exec.seq;  // the handle's kernel set
+    return imd::detail::enqueue_pack_piece(pack->exec, pack->pl.layout, e, pc.first_row, X, packed, ws, stream);
+  } catch (const std::bad_alloc&) {
+    return IMD_STATUS_ALLOC_FAILED;
+  } catch (...) {
+    return IMD_STATUS_CUDA_ERROR;
+  }
+}
+
 imd_status_t imd_plan_destroy(imd_plan_t plan) {
   delete plan;
   return IMD_STATUS_SUCCESS;
@@ -426,13 +473,17 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
       return IMD_STATUS_PACK_MISMATCH;  // host-only compare of O(rank) words
     }
   }
-  // §6 null rule with `data`; a packed slot's buffer whenever it is read.
+  // §6 null rule with `data`; a packed slot's buffer whenever it is read. §6b.12: a packed
+  // operand of an EMULATE plan may come without its FP64 data (flagged outputs are then NaN).
+  // Only the mode and the slot decide that. No such plan takes the native kernel: a pack has k != 1.
   const bool reads_ab = alpha != 0.0 && e.k != 0;
   const bool reads_pack = reads_ab && imd::detail::emulates(e);
   const uint64_t need = e.layout.total;
-  if (C == nullptr || (reads_ab && (A->data == nullptr || B->data == nullptr)) ||
-      (need > 0 && ws == nullptr))
-    return IMD_STATUS_INVALID_VALUE;
+  if (C == nullptr || (need > 0 && ws == nullptr)) return IMD_STATUS_INVALID_VALUE;
+  for (int x = 0; x < 2; ++x)
+    if (reads_ab && op[x]->data == nullptr &&
+        (plan->slot_key[x].empty() || plan->options.mode != IMD_EMULATE))
+      return IMD_STATUS_INVALID_VALUE;
   for (int x = 0; x < 2; ++x)
     if (!plan->slot_key[x].empty() && reads_pack && e.pack_bytes[role[x]] > 0 &&
         op[x]->packed == nullptr)

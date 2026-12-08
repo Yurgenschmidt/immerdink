@@ -738,37 +738,78 @@ void perf_contract_phases(const Analysis& an, const ExecPlan& e, int32_t flags, 
     P.launches = plan_launches(e, fused, fl, resident, kc.launches);
   }
   P.footprint += P.inputs;  // F = I + workspace (+ packed buffers) + the output
+  // The fitted per-launch coefficient corrects for launches that have a phase of their own (it can
+  // be negative). k5_nan (§6b.12) has none, so it is not counted here.
+  const int64_t own_phase = P.launches - (emulates(e) && e.packed != 0 ? 1 : 0);
   add_phase(&P, IMD_PERF_PHASE_CALL, IMD_PERF_CLASS_CALL, 0,
-            {1, static_cast<double>(P.launches)}, 0);
+            {1, static_cast<double>(own_phase)}, 0);
 }
 
+namespace {
+
+// The 16-byte words from the end of the last residue plane to the end of the pack.
+int64_t pack_tail_words(const PackLowered& pl) {
+  const uint64_t planes_end = pl.layout.offset[kPackRes] +
+                              static_cast<uint64_t>(pl.N) * static_cast<uint64_t>(pl.b * pl.r * pl.k_hat);
+  return static_cast<int64_t>((pl.layout.total - planes_end) / 16);
+}
+
+// The prep launch, KL and the call term of v's rows. v: a whole pack, or PieceLowered::view. zeros,
+// zero_words: the bytes and 16-byte words the prep launch zeros (0 for a piece: begin did it).
+void pack_rows_phases(const PackLowered& v, double zeros, int64_t zero_words,
+                      const imd_perf_calib_t& cal, PerfPhases* out) {
+  PerfPhases& P = *out;
+  ExecPlan e;
+  pack_exec(v, &e);
+  const double b = dbl(v.b), r = dbl(v.r), k = dbl(v.k), kh = dbl(v.k_hat), N = v.N;
+  const double prep = 8 * (r + k + b) + zeros;
+  // kp_prep's grid (contract.cu launch_kp_prep): max(vec entries, the tail's 16-byte words).
+  const int64_t work = std::max<int64_t>(e.vec_count, zero_words);
+  add_phase(&P, IMD_PERF_PHASE_PACK_PREP, IMD_PERF_CLASS_K0, 1,
+            {1, prep, grid_chain(cal, IMD_PERF_KERNEL_PACK_PREP, work, 1)}, prep);
+  const int32_t lg_rows = pack_kl_lg_rows_for(e.pack_along_rows[0], v.k_hat);
+  if (has_sm90(cal))
+    add_kl_sm90(&P, cal, IMD_PERF_PHASE_PACK_KL, e, 0, b * r, b * r, N, lg_rows, v.r);
+  else add_kl(&P, cal, IMD_PERF_PHASE_PACK_KL, b * r, b * r, k, kh, N, e.pack_along_rows[0], v.k_hat,
+         lg_rows, v.b, v.r, e.pack_radix[0]);
+  P.launches = 2;
+  P.inputs = 8 * b * r * k;
+  P.footprint = P.inputs + zeros + 3 * b * r + N * b * r * kh + static_cast<double>(v.ws_bytes);
+  add_phase(&P, IMD_PERF_PHASE_CALL, IMD_PERF_CLASS_CALL, 0, {1, 2}, 0);
+}
+
+}  // namespace
+
 void perf_pack_phases(const PackLowered& pl, const imd_perf_calib_t& cal, PerfPhases* out) {
+  *out = PerfPhases{};
+  if (pl.layout.total == 0) return;
+  const double rows = dbl(pl.b) * dbl(pl.r);
+  // every byte KL does not write (gaps, tail)
+  const double zeros = static_cast<double>(pl.layout.total) - 3 * rows - pl.N * rows * dbl(pl.k_hat);
+  pack_rows_phases(pl, zeros, pack_tail_words(pl), cal, out);
+}
+
+void perf_pack_begin_phases(const PackLowered& pl, const imd_perf_calib_t& cal, PerfPhases* out) {
   PerfPhases& P = *out;
   P = PerfPhases{};
   if (pl.layout.total == 0) return;
-  ExecPlan e;
-  pack_exec(pl, &e);
-  const double b = static_cast<double>(pl.b), r = static_cast<double>(pl.r),
-               k = static_cast<double>(pl.k), kh = static_cast<double>(pl.k_hat),
-               N = static_cast<double>(pl.N);
-  // The prep launch: X's scatter vectors and every byte KL does not write (gaps, tail).
-  const double zeros = static_cast<double>(pl.layout.total) - 3 * b * r - N * b * r * kh;
-  const double prep = 8 * (r + k + b) + zeros;
-  // kp_prep's grid (contract.cu launch_kp_prep): max(vec entries, the tail's 16-byte words).
-  const uint64_t planes_end = pl.layout.offset[kPackRes] +
-                              static_cast<uint64_t>(pl.N) * static_cast<uint64_t>(pl.b * pl.r * pl.k_hat);
-  const int64_t work = std::max<int64_t>(e.vec_count, static_cast<int64_t>((pl.layout.total - planes_end) / 16));
+  const double rows = dbl(pl.b) * dbl(pl.r);
+  // one flag byte per row, the gaps and the tail: everything but sigma and the planes
+  const double bytes = static_cast<double>(pl.layout.total) - 2 * rows - pl.N * rows * dbl(pl.k_hat);
+  // kp_begin's grid (contract.cu enqueue_pack_begin). It has no calibration row; kp_prep's occupancy
+  // stands in (256 threads and little state in both).
+  const int64_t flag_words = static_cast<int64_t>((pl.layout.offset[kPackRes] - pl.layout.offset[kPackFlag]) / 16);
+  const int64_t work = std::max<int64_t>({flag_words, pack_tail_words(pl), 1});
   add_phase(&P, IMD_PERF_PHASE_PACK_PREP, IMD_PERF_CLASS_K0, 1,
-            {1, prep, grid_chain(cal, IMD_PERF_KERNEL_PACK_PREP, work, 1)}, prep);
-  const int32_t lg_rows = pack_kl_lg_rows_for(e.pack_along_rows[0], pl.k_hat);
-  if (has_sm90(cal))
-    add_kl_sm90(&P, cal, IMD_PERF_PHASE_PACK_KL, e, 0, b * r, b * r, N, lg_rows, pl.r);
-  else add_kl(&P, cal, IMD_PERF_PHASE_PACK_KL, b * r, b * r, k, kh, N, e.pack_along_rows[0], pl.k_hat,
-         lg_rows, pl.b, pl.r, e.pack_radix[0]);
-  P.launches = 2;
-  P.inputs = 8 * b * r * k;
-  P.footprint = P.inputs + static_cast<double>(pl.layout.total) + static_cast<double>(pl.ws_bytes);
-  add_phase(&P, IMD_PERF_PHASE_CALL, IMD_PERF_CLASS_CALL, 0, {1, 2}, 0);
+            {1, bytes, grid_chain(cal, IMD_PERF_KERNEL_PACK_PREP, work, 1)}, bytes);
+  P.launches = 1;
+  P.footprint = bytes;
+  add_phase(&P, IMD_PERF_PHASE_CALL, IMD_PERF_CLASS_CALL, 0, {1, 1}, 0);
+}
+
+void perf_pack_piece_phases(const PieceLowered& pc, const imd_perf_calib_t& cal, PerfPhases* out) {
+  *out = PerfPhases{};
+  if (pc.rows > 0) pack_rows_phases(pc.view, 0, 0, cal, out);
 }
 
 double perf_phase_seconds(const imd_perf_calib_t& cal, const PerfPhase& p, double scale) {
@@ -1779,6 +1820,29 @@ imd_status_t predict_pack(const imd_pack_desc_t& d, const KAlignSel& sel, const 
   return IMD_STATUS_SUCCESS;
 }
 
+// piece NULL: imd_pack_begin (§6b.12).
+imd_status_t predict_pack_piece(const imd_pack_desc_t& d, const imd_piece_t* piece, const KAlignSel& sel,
+                                const Req& q, const imd_perf_calib_t& cal, imd_perf_t* r) {
+  PackLowered pl;
+  if (const imd_status_t st = pack_lower(d, sel, &pl); st != IMD_STATUS_SUCCESS) return st;
+  PerfPhases P;
+  uint64_t ws = 0;
+  if (piece == nullptr) {
+    if (!pl.one_address) return IMD_STATUS_INVALID_VALUE;
+    perf_pack_begin_phases(pl, cal, &P);
+  } else {
+    PieceLowered pc;
+    if (const imd_status_t st = piece_lower(*d.tensor, pl, piece, &pc); st != IMD_STATUS_SUCCESS) return st;
+    if (pc.rows > 0) ws = pc.view.ws_bytes;
+    perf_pack_piece_phases(pc, cal, &P);
+  }
+  r->dispatch = IMD_DISPATCH_EMULATE;
+  r->pack_bytes = pl.layout.total;
+  r->pack_ws_bytes = ws;
+  fill_prediction(cal, P, q, r);
+  return IMD_STATUS_SUCCESS;
+}
+
 // v1.15: still validated (NaN, > 1: invalid), then ignored
 bool eps_valid(double f) { return f < 0 || (f >= 0 && f <= 1); }
 
@@ -1999,6 +2063,28 @@ imd_status_t imd_perf_predict_pack(const imd_pack_desc_t* desc,
         st != IMD_STATUS_SUCCESS)
       return st;
     return imd::detail::predict_pack(*desc, imd::detail::k_align_sel(), q, *cal, &r);
+  });
+  return imd::detail::finish(r, out);
+}
+
+imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t* desc, const imd_piece_t* piece,
+                                         const imd_perf_request_t* request,
+                                         const imd_perf_calib_t* calib, imd_perf_t* out) {
+  if (desc == nullptr || out == nullptr || out->struct_size < kPerfV1Size)
+    return IMD_STATUS_INVALID_VALUE;
+  imd::detail::Req q;
+  if (!imd::detail::request_valid(request, &q)) return IMD_STATUS_INVALID_VALUE;
+  q.flags = 0, q.k4 = -1;  // of the request only eps, regime, cache and clock are used
+  imd_perf_t r;
+  std::memset(&r, 0, sizeof r);
+  r.struct_size = out->struct_size;
+  r.status = imd::detail::guarded([&] {
+    imd_perf_calib_t scratch;
+    const imd_perf_calib_t* cal = nullptr;
+    if (const imd_status_t st = imd::detail::resolve_calib(calib, &scratch, &cal);
+        st != IMD_STATUS_SUCCESS)
+      return st;
+    return imd::detail::predict_pack_piece(*desc, piece, imd::detail::k_align_sel(), q, *cal, &r);
   });
   return imd::detail::finish(r, out);
 }

@@ -102,6 +102,7 @@ before) is now the optional key `warm.kl_drop` (§6c.9), so a hand-built `imd_pe
 zero `param`.
 The change lists are at the end.
 v1.20 (§6h, issue 18, docs/NOTES-18.md) adds the device class, the table-set selection rule and the plan status on host API 14: what the library knows about the GPU it runs on, which fitted constants it uses for it, and whether it can run there at all. No semantic, layout, launch, pack-format or TLA+ change; results are bit-identical on every card that runs. Changed text is marked **[v1.20]**.
+v1.23 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.23]**. Packing an operand in pieces is implemented too, except its time prediction. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model.)
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -841,7 +842,8 @@ v1.2 keeps the one-launch K1.
   keeps runs `compute-sanitizer --tool initcheck` clean.
 
 Properties checked by **[spec: Pipeline]**:
-- **Exactly once.** Every C element is written exactly once, by K5, after all N planes are
+- **Exactly once.** Every C element is written exactly once, by K5 (with a packed operand,
+  `k5_nan` may then overwrite flagged ones: §6b.12), after all N planes are
   final (each plane is tagged with the K positions folded in: `PlanesFinalAtCRT`).
 - **No stale reads.**
   - No buffer is read before it is written for the current group or chunk (the scatter
@@ -2166,7 +2168,7 @@ never read it. k = 0 or b·r = 0: a valid pack of 0 bytes (`imd_pack` does nothi
 ```
 region  bytes                      contents
 sig     2·b·r                      int16 σ of row (λ, ρ) at index λ·r + ρ
-flag    1·b·r                      u8 non-finite flag, same index
+flag    1·b·r                      u8 non-finite flag, same index (0 or 1; 2: §6b.12)
 res     N·b·r·k̂ + (⌈r⌉₁₆ − r)·k̂    int8 residue of plane l ∈ [0, N), batch λ, row ρ, k̄:
                                    offset l·b·r·k̂ + (λ·r + ρ)·k̂ + k̄
                                    k̄ ∈ [k, k̂): 0;  the last (⌈r⌉₁₆ − r)·k̂ bytes ("tail"): 0
@@ -2288,7 +2290,7 @@ imd_status_t imd_plan_create_packed(imd_handle_t, const imd_tensor_t* A,
                                     imd_plan_t*);        /* NULL pack: that operand in-line */
 
 typedef struct {
-  const double* data;          /* the FP64 operand (always: K5's native path, DIRECT)     */
+  const double* data;          /* the FP64 operand; [v1.23] NULL: §6b.12                  */
   const void*   packed;        /* imd_pack's output, or NULL when the plan packs in-line   */
   size_t        packed_bytes;
   imd_pack_t    pack;          /* a handle whose key equals the plan's slot key, or NULL   */
@@ -2317,7 +2319,8 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
      iff the plan packs it, and then `pack` non-NULL with a key equal to the plan's slot
      key, else PACK_MISMATCH (host-only compare of O(rank) words);
   2. §6's null rule with `data` for A and B, plus `packed` when α ≠ 0, k ≠ 0, the dispatch
-     is EMULATE and `pack_bytes > 0` → INVALID_VALUE;
+     is EMULATE and `pack_bytes > 0` → INVALID_VALUE. **[v1.23]** `data` of a
+     packed operand may be NULL when the plan's mode is EMULATE (§6b.12);
   3. an empty output → SUCCESS, nothing touched;
   4. ALIASING: C ∩ any of A.data, B.data, A.packed, B.packed; ws ∩ any of those or C
      (byte intervals as §5 row 6; a packed buffer's interval is `[packed, packed +
@@ -2335,7 +2338,7 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
   vectors: K5's native path reads X through them.
 - **KF / fused paths**: the plan-time choice is unchanged in form; KF (and D4's fused
   variants) scale and pack only the in-line operand. With both operands packed no scale or
-  pack kernel runs: K0 (generate mode), K4, K5.
+  pack kernel runs: K0 (generate mode), K4, K5, `k5_nan` (§6b.12).
 - **K4**: `k4_select` has the same inputs (m, n̂, k̂, b, N, g, SMs); a packed operand
   changes only K4's operand pointer and, in the B role, its batch stride (r·k̂). `k4_tune`
   times the plan's own parameters on its private temporary memory, as now.
@@ -2383,7 +2386,10 @@ descriptor (format 2), and the library cannot tell; the caller compares `format`
 - **The FP64 operand** must hold the values that were packed from the start of `imd_pack`
   until every contract using that pack has completed: K5's native path reads it for flagged
   outputs, and a result mixing two versions is neither contraction
-  (`neg_stream_writex_early`). If X changes, re-pack.
+  (`neg_stream_writex_early`). If X changes, re-pack. **[v1.23]** A contract
+  that gets `data = NULL` does not read it: X's memory is then free once `imd_pack`, or the
+  piece that read it, **and every contract that was given its address** have completed (§6b.12;
+  `pos_stream_drop_x`, `neg_stream_writex_early`).
 - **[v1.19] Re-packing in place** (precision phases, §6g; e.g. the same X at another N):
   - A packed buffer holds the pack of its **last** `imd_pack` only. Every contract that reads
     it must pass a handle whose key is that pack's key.
@@ -2417,7 +2423,8 @@ flagged outputs it equals the unpacked result in the pack's K order. Results do 
 on whether the pack was made by this or an earlier call, g, parts, chunking, K4
 configuration, `vec_mode` or KF. **[spec: PackedOperand SigmaEqual, WEqual, CEqual,
 EmulatedOrderFree over N ∈ {2, 3}, RN and TRUNC, both roles, g ∈ 1..N, one or two packed
-operands, non-finite inputs]**
+operands, non-finite inputs]** **[v1.23]** Without the FP64 data of a packed
+operand, flagged outputs are NaN and all others are unchanged (§6b.12).
 
 ### 6b.9 Implementation-phase spec items (done in v1.7)
 
@@ -2457,6 +2464,7 @@ operands, non-finite inputs]**
 4. **FP64 data required at contract** (recommended: bit-exact, flagged outputs need it;
    costs nothing unless an output is flagged) — or optional with a documented deviation
    (`data = NULL` ⇒ flagged outputs are NaN), which lets a caller drop X after packing.
+   **[v1.23] Superseded:** the second form is adopted for EMULATE plans (§6b.12).
 5. **Orders.** AUTO = X's stride order by default plus GIVEN and `imd_pack_desc_for`
    (recommended) — or GIVEN only, or AUTO only. With AUTO only, C writes in the B role and
    the partner's gather may be strided (§6b.2), and flagged outputs may differ from the
@@ -2550,7 +2558,7 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
   only, `fused` = 0 when both are packed; `fused_large` has no bit of a packed operand (also
   under the test hook). `kernel_launches` = (fused ? 1 : v + #in-line) + per group the
   in-line operands' packs (B: + the zero-rows launch) except group 1's after KF / KL +
-  gemm_launches + 1; both packed: v + gemm_launches + 1.
+  gemm_launches + 2; both packed: v + gemm_launches + 2 (K5 and, since v1.23, `k5_nan`: §6b.12).
 - **K4 on a pack**: the operand pointer of group g₀ is `res + g₀·b·r·k̂` with batch stride
   `r·k̂` (both roles; for A it equals the workspace's m·k̂), passed per call.
 - **imd_pack_t** holds a copy of X's descriptor (the position map; X's byte interval for
@@ -2565,6 +2573,178 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
   2's INVALID_VALUE when it would be read, and allowed when it is not (α = 0, k = 0, DIRECT,
   an empty pack). Step 6's `packed_bytes < pack_bytes` applies to a non-NULL `packed`.
   Tested (tests/test_packed.py suite api).
+
+### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.23]
+
+**State.** Implemented.
+
+**What and why.** `imd_pack` needs the whole FP64 operand X in GPU memory, and a contraction
+keeps needing it, because outputs that meet an Inf or NaN are recomputed from it. In the large
+coupled-cluster calls behind issue 82, FP64 operands are 24-49 % of the memory. This section
+removes both needs: X is encoded **piece** by piece, each from a small buffer, and the
+contraction runs from the packed bytes alone. The agreement with the caller is
+docs/NOTES-82.md. The packed format, the key and the existing functions do not change.
+
+Words used here: a **mode** is one dimension of a tensor and its **label** the index name; the
+**execution mode** is the plan option EMULATE or DIRECT (native FP64). A **row** is all
+contracted elements of one combination of kept indices; σ is its power-of-two scale and k̂ its
+stored length, k rounded up to 16 or 64. **K5** is the kernel that turns residues back into FP64
+outputs. An operand is **in-line** when the contraction encodes it itself, else **packed**.
+
+**Functions.**
+```c
+/* immerdink_host.h */
+typedef struct {
+  uint32_t struct_size;     /* sizeof(imd_piece_t) as the caller compiled it                 */
+  int32_t  rank;            /* the rank of the pack descriptor's tensor X                    */
+  const int64_t* start;     /* first index per mode of X                                     */
+  const int64_t* extent;    /* length per mode                                               */
+  const int64_t* stride;    /* elements, any sign: the piece's own FP64 buffer               */
+} imd_piece_t;
+enum { IMD_PIECE_OK = 0, IMD_PIECE_INVALID = 1, IMD_PIECE_CUTS_K = 2, IMD_PIECE_NOT_A_RUN = 3,
+       IMD_PIECE_PACK = 4 };  /* 4: the pack descriptor itself is refused; status says why   */
+typedef struct {
+  uint32_t struct_size;     /* in                                                            */
+  int32_t  status, reason;  /* as returned; IMD_PIECE_*                                      */
+  int32_t  mode;            /* CUTS_K, NOT_A_RUN: a mode that must be complete, else -1      */
+  int64_t  first_row, rows; /* the rows λ·r + ρ of the pack that the piece fills             */
+  uint64_t ws_bytes;        /* workspace of imd_pack_piece; 0 for an empty piece             */
+} imd_piece_layout_t;
+/* legal_start, legal_extent: NULL, or arrays of rank entries. For CUTS_K and NOT_A_RUN they get
+ * the smallest legal piece that contains the request; otherwise they are not written. */
+imd_status_t imd_pack_piece_layout(const imd_pack_desc_t*, const imd_piece_t*, imd_piece_layout_t* out,
+                                   int64_t* legal_start, int64_t* legal_extent);
+imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t*, const imd_piece_t*,   /* NULL: begin */
+                                         const imd_perf_request_t*, const imd_perf_calib_t*, imd_perf_t* out);
+/* immerdink.h */
+imd_status_t imd_pack_begin(imd_pack_t, void* packed, size_t packed_bytes, cudaStream_t);
+imd_status_t imd_pack_piece(imd_pack_t, const imd_piece_t*, const double* X, void* packed,
+                            size_t packed_bytes, void* ws, size_t ws_bytes, cudaStream_t);
+```
+
+**Which pieces are legal.** A piece contains every contracted index, because a row has one σ
+computed from the whole row. Its rows must be consecutive in the pack. List the kept labels in
+the pack's order, R then L, first fastest, without those of extent 1: the piece has complete
+labels, then at most one range, then single indices. The two statements are equivalent
+**[spec: PackPieces RuleIsRun]**. A refused piece comes with the smallest legal one around it
+**[spec: EncloseLeast]**. An empty piece is legal and does nothing. Modes that share a label
+must have the same range.
+
+**X needs one address per element.** X may never exist as a whole, so a piece is identified by
+its indices, while the key (§6b.2) compares only fused extents and strides. If two elements of X
+share an address, two different row orders can have equal keys. `imd_pack_begin`,
+`imd_pack_piece` and the query therefore apply C's stride rule (§5 row 4) to the descriptor,
+after merging repeated labels → INVALID_VALUE **[spec: KeyFixesRows]**. `imd_pack` does not need
+this and keeps accepting such tensors. The strides of a piece's own buffer are free.
+
+**One descriptor for the pack and the plan.** The plan must describe the operand with the same
+modes in the same order, with the same extents and strides, as the pack descriptor. The label
+numbers may differ: they are matched by mode position (§6b.11), one to one and with the same
+classes (kept, contracted, batch), so one pack of B serves both operands of
+V(a c b d) = B(a c Q) B(b d Q). The key contains no labels. With `imd_pack` that is harmless, because the addresses in X decide which
+element is which. Without X nothing does: pack X(a, b, k) with strides (1, 2, 4) in pieces, plan
+with X(b, a, k) and the same strides, and for equal extents of a and b the keys match while a and
+b are exchanged. **The library cannot detect this, and the result is a wrong finite number.**
+
+**`imd_pack_begin`** sets the flag of every row to 2 ("never packed") and zeros the bytes that
+belong to no row (alignment gaps and the tail). It is required before every fill, also a refill:
+without it a forgotten piece keeps the old rows with good flags **[spec: MissingMarked]**.
+Checks, in order: a NULL handle, or NULL `packed` with `pack_bytes > 0`, or X's strides →
+INVALID_VALUE; an empty pack → SUCCESS; MISALIGNED; `packed_bytes` → INSUFFICIENT_WORKSPACE.
+
+**`imd_pack_piece`** writes σ, the flag and all N planes, K padding included, of the piece's
+rows, and no other byte **[spec: OwnRowsOnly]**. `X` points to the first element of the piece.
+The orders of the labels, k̂ and the distance between planes (b·r·k̂) are those of the whole
+pack, never of the piece. Checks, in order:
+  1. a NULL `pack`, `piece` or array, `struct_size`, rank, X's strides → INVALID_VALUE;
+  2. the range, and §5 row 5 (int64 overflow) on the piece's merged strides and address span →
+     INVALID_VALUE;
+  3. an empty piece or pack → SUCCESS, nothing touched, whatever its other ranges are;
+  4. CUTS_K or NOT_A_RUN → NOT_SUPPORTED;
+  5. NULL `X`, `packed` or `ws` → INVALID_VALUE;
+  6. ALIASING: the piece's buffer, `ws` and the whole packed range, pairwise;
+  7. MISALIGNED (as `imd_pack`);
+  8. `packed_bytes` below the whole pack, or `ws_bytes` below the piece's → INSUFFICIENT_WORKSPACE.
+
+After `begin` and pieces that cover X, the packed bytes equal those of one `imd_pack` of X, for
+every order of the pieces and with repeats **[spec: CoveredIsPack; oracle: test (14)]**.
+
+**`struct_size`.** For the input struct: below the first version's size → INVALID_VALUE;
+non-zero bytes beyond the size the library knows → NOT_SUPPORTED. The output struct follows
+`imd_pack_layout_t`: the library writes the fields that fit and does not read the rest.
+
+**Contracting without the data.** `data = NULL` in `imd_operand_t` is allowed for a packed
+operand of a plan whose execution mode is EMULATE. Only these two facts decide it, not the
+extents, so an empty output changes nothing. It stays INVALID_VALUE for an in-line operand and in
+execution mode DIRECT, unless α = 0 or k = 0, where neither operand is read **[spec: IndexMap NoNullDeref]**.
+What an output of the emulated path becomes depends on the flags of its A row and B column, packed
+or in-line (mode DIRECT, α = 0 and k = 0 never read the flags, so a 2 changes nothing there):
+
+| flags of the two sides | both `data` given | a `data` is NULL |
+|---|---|---|
+| both 0 | emulated | emulated, the same bits |
+| a 1, no 2 | native path (§3.7) | NaN |
+| a 2 | NaN | NaN |
+
+NaN replaces the product: α and β then apply as usual, so the output is NaN. A 2 gives NaN even
+when the data is there: the native path could compute the value, but a forgotten piece must not
+go unnoticed. K5 only tests the flags for zero and is unchanged. Every emulated
+call with a packed operand therefore has one more small kernel after it, `k5_nan` (src/contract.cu):
+it reads the flags of all rows and writes NaN to the outputs of those that need it, flag 2 with the
+data, flags 1 and 2 without. Without the data K5 gets k = 0, so its native path reads nothing and
+leaves a placeholder for `k5_nan` to overwrite. Until the call has finished, C can hold such
+placeholders. Calls without packs run the same kernels as before. (Deciding inside K5 was tried: the
+compiler then orders its loads differently, and one variant became 35 % slower on an RTX 4090.) **[flags 0
+and 1: spec PackedOperand NoDataOutcome, NoMissingRead; Pipeline NoDataNotRead, CorrectPath. Flag
+2 without data: spec PackPieces Outcome. Flag 2 with data: oracle test (14). GPU against the oracle:
+`packed_nodata`, and `packed_nodata_k5set*` for the K5 kernels of H100 / H200]** A null pointer has no bytes in the
+ALIASING check, so C may use the memory X had **[spec: pos_nodata_reuse,
+neg_witness_reuse_tile]**.
+
+**What the caller orders** (by stream or event), in addition to §6b.7: filling a piece's buffer
+before the piece, and the piece before the buffer or its workspace is reused; `begin` before
+every piece of its fill; pieces that share a row one after the other; `begin` and every piece
+before any contraction that reads the pack; every earlier call on the packed buffer before the
+next `begin`, also the pieces of a fill that was given up. Pieces without a common row
+may run at the same time on several streams, each with its own workspace. Each of these edges is
+necessary, and with all of them no output is a wrong number **[spec: PackPieces OrderSpec
+NeverWrong, Outcome]**. `begin` protects against a forgotten piece, **not against a race**: a
+contraction that overlaps a piece can read old residues and then a new, good flag. The library
+does not detect that.
+
+The two device calls only launch kernels, as `imd_pack` does: no GPU allocation, no
+synchronization, and they can be captured in a CUDA graph (`begin` must be part of the replay).
+
+**How a piece runs on the GPU.** `imd_pack` encodes with the kernel KL (§4, one launch for σ, flags
+and all planes). A piece uses KL too, and no kernel was added or changed for it. The variant
+"klwarp" of KL takes its row and tile counts from the host. There the arguments `b` and `rows_pad`
+only set two things: the distance between planes, b·rows_pad·k̂, and the place of row r of batch λ,
+λ·rows_pad + r. A legal piece has a single batch (λ = 0) or all rows of each of its batches. So the
+host passes (b·r, 1) in the first case and (b, r) in the second, with b and r of the **whole** pack,
+and pointers to the piece's first row. Both give the pack's distance b·r·k̂, and KL's zeroing of
+padding rows (rows_pad > rows) never runs (`KlPiece`, src/contract.cu). The other KL variants compute
+the row count from `b`, so a piece always takes klwarp, also on the RTX 4090, where `imd_pack` does
+not. The packed bytes are the same. The read order, tile shape and direct loads follow the piece's
+own strides; the instruction-sequence set is the handle's. `begin` is a small kernel of its own
+(`kp_begin`).
+**[tests: `packed_pieces`, `packed_pieces_seq*`: every byte after `begin` and after each piece
+against the oracle; `host_python`: the query; `graph_capture`]**
+
+**Predicted time.** `imd_perf_predict_pack_piece` uses the terms of `imd_pack` (§6c, phases
+`pack prep`, `pack KL`, `call`) with the piece's rows, strides and workspace. The prep phase writes only
+the piece's scatter vectors, because `begin` has zeroed the rest. Every piece is a launch of its own. The
+H100 / H200 model (§6c.11) counts its partly filled last wave in full; the RTX 4090 model does so only in
+its wave and chain terms, so it can underestimate the cost of small pieces. `begin` is one `pack prep` phase (the flags, the gaps and
+the tail) and the call term; its kernel has no calibration row and uses that of `kp_prep`. No rate was
+fitted for pieces. **[test: `host_perf`]**
+
+**Python.** `Pack.begin`, `Pack.pack_piece`, `Pack.piece_layout`, and `None` for a packed operand of
+`Plan.contract` (§6d.2). A `PackedBuffer` (§6g.5) also records the rows written since `begin`.
+A contraction is refused while rows are missing. After a contraction was given the complete buffer, or
+after `Pack.pack`, the next piece needs a new `begin`. The record follows the order of the host calls,
+not of the GPU work, so it does not find a missing event between streams. **[tests: `python_device`:
+the record without a GPU; a tensor in host memory streamed through two small buffers on two streams
+gives the bits of the ordinary call, and a forgotten block gives NaN in its outputs only]**
 
 ## 6d. Python front end (ROADMAP B1) [v1.9]
 
@@ -2632,6 +2812,11 @@ p8 = imd.Pack(spec.with_moduli(8))                            # the same descrip
 buf = imd.PackedBuffer(bufA)                                  # records the last Pack.pack
 p8.pack(A, out=buf, workspace=pws, stream=s); buf.last_pack   # PackRecord(N=8, ...)
 plan.contract(A, B, C, workspace=ws, packed=(buf, None))      # N = 14 plan: PackMismatchError
+# [v1.23] packing in pieces, contracting without the FP64 data (§6b.12)
+pa.begin(buf, stream=s)
+pa.pack_piece(block, buf, start=(i0, 0), workspace=pws, stream=s)     # A[i0 : i0 + len(block), :]
+buf.missing_rows                                              # [(lo, hi), ...] until all arrived
+plan.contract(None, B, C, workspace=ws, stream=s, packed=(buf, None))
 
 cache = imd.PlanCache()                  # imd.default_plan_cache is the default one
 cache.get("ik,kj->ij", A, B, C, N=14)    # warm before a capture, then
@@ -2910,7 +3095,7 @@ fraction (below), `L2` = the calibration's `l2_bytes`. Only **in-line** operands
 | `K5 crt` | EMULATE | K5 | 1 | `N·b·m·n̂ + 3b(m+n) + 8bmn(1+β')` | `N·L32·b·m·n` limb operations | | |
 | `DIRECT` | DIRECT dispatch | DIRECT | 1 | `8b(mk + nk) + 8bmn(1+β')` | `2bmnk` FP64 flops | | |
 | `K5 beta-only` | SCALE dispatch or α = 0 | BETA | 1 | `8bmn(1+β')` | | | |
-| `call` | every non-NOOP call | CALL | 1 | `kernel_launches` | | | |
+| `call` | every non-NOOP call | CALL | 1 | `kernel_launches` (without `k5_nan`, §6b.12) | | | |
 | `pack prep` (imd_pack) | every non-empty pack | K0 | 1 | `8(r+k+b)` + the zeroed gaps and tail | | | |
 | `pack KL` (imd_pack) | every non-empty pack | KL | as KL with g = N, rows = pad = b·r, x the pack's one-operand view (`pack_exec`) | | | | |
 
@@ -6951,3 +7136,22 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   an encode phase, priced with `kl.l2byte` (§6c.11 "Re-read"). The H200 table has 0 there and predicts as before.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
+
+## v1.23 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07)
+
+- Implemented 2026-12-08: `imd_contract_packed` with `data = NULL` for a packed operand of an EMULATE plan, and NaN for
+  rows with flag 2; `imd_pack_begin`, `imd_pack_piece`, `imd_pack_piece_layout` and
+  `imd_perf_predict_pack_piece`. Python: `Pack.begin`, `Pack.pack_piece`, `Pack.piece_layout`,
+  `PackedBuffer.missing_rows`, `Plan.contract` with `None` for a packed operand, `host.predict_pack_begin`,
+  `host.predict_pack_piece`.
+
+- Specification: new module `PackPieces`; `PackedOperand` (missing data, dropping X after the pack), `IndexMap`
+  (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already
+  does), `Pipeline` (`NoData`). Oracle: `pack_begin`, `pack_piece`, `piece_layout`, `contract_tensor` with `buf = None`;
+  test (14).
+- `kernel_launches` of an emulated plan with a packed operand is one higher (`k5_nan`). The time
+  prediction does not count it yet: the call term's coefficient is a correction for launches that have a phase. Plans
+  without packs: no change.
+- No change to the packed format, the key, §3 or any existing call that is accepted today. New: two device functions, two
+  host functions, `data = NULL` for a packed operand, and the flag value 2.
+- Host API 18 (17 is the H100 / H200 time model, 15 and 16 the native FP64 branch).

@@ -26,6 +26,7 @@ Suites:
 import argparse
 import itertools
 import ctypes as C
+import dataclasses
 import math
 import os
 import random
@@ -533,6 +534,95 @@ def check_pack_layout(p, what):
     return want_st, pv
 
 
+def check_piece(p, start, extent, strides, what, seen):
+    """host.pack_piece_layout == the oracle (piece_layout, and pack_piece's overflow rule)."""
+    od = oracle_pack(p)
+    merged = {}
+    for l, s in zip(od.tensor.label, strides):
+        merged[l] = merged.get(l, 0) + s
+    big = 2**63 - 1
+    try:
+        first, rows, ws = oracle.piece_layout(od, start, extent)
+        if rows and (any(abs(s) > big for s in merged.values()) or
+                     sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big):
+            raise oracle.InvalidValue("row 5")
+        want = ("SUCCESS", "OK", -1, first, rows, ws, None, None)
+    except oracle.PieceRefused as x:
+        want = ("NOT_SUPPORTED", x.reason, x.mode, 0, 0, 0, tuple(x.start), tuple(x.extent))
+        if any(abs(s) > big for s in merged.values()) or \
+                sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big:
+            want = ("INVALID_VALUE",)
+    except oracle.InvalidValue:
+        want = ("INVALID_VALUE",)
+    except oracle.NotSupported:
+        want = ("NOT_SUPPORTED", "PACK", -1, 0, 0, 0, None, None)
+    bad_pack = False
+    try:
+        oracle._piece_parent(od, None)
+    except (oracle.InvalidValue, oracle.NotSupported):
+        bad_pack = True
+    # The C call itself: every output field, and the legal box written only for a refused piece.
+    n, arg = len(extent), host._PackArg(p)
+    V = C.c_int64 * n
+    r, ls, le = host._PieceLayout(C.sizeof(host._PieceLayout)), V(*[-9] * n), V(*[-9] * n)
+    pc = host._Piece(C.sizeof(host._Piece), n, V(*start), V(*extent), V(*strides))
+    st = host.load().lib.imd_pack_piece_layout(C.byref(arg.d), C.byref(pc), C.byref(r), ls, le)
+    full = want if len(want) > 1 else (want[0], "PACK" if bad_pack else "INVALID", -1, 0, 0, 0, None, None)
+    raw = (host.STATUS[st], host.PIECE_REASONS[r.reason], r.mode, r.first_row, r.rows, r.ws_bytes) + \
+        tuple(None if list(x) == [-9] * n else tuple(x) for x in (ls, le))
+    if raw != full or r.status != st:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: C call {raw}, oracle {full}")
+    try:
+        r = host.pack_piece_layout(p, start, extent, strides)
+        got = (r.status, r.reason, r.mode, r.first_row, r.rows, r.ws_bytes, r.legal_start, r.legal_extent)
+    except host.ImmerdinkError as e:
+        got = (e.status,)
+    if got != want:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: {got}, oracle {want}")
+    kind = got[0] if len(got) == 1 else got[1] if got[1] != "OK" else "OK" if got[4] else "empty"
+    seen[kind] = seen.get(kind, 0) + 1
+
+
+def check_pieces(rng, cases):
+    """DESIGN §6b.12, imd_pack_piece_layout: every box of small packs, then random ones (repeated
+    labels, batches, both orders, empty pieces, ranges outside X, strides near the int64 limit)."""
+    seen = {}
+    for t in range(cases):
+        n = rng.randint(1, 5)
+        labels = [rng.choice(range(1, n + 1)) if rng.random() < 0.15 else d + 1 for d in range(n)]
+        ext = {l: rng.choice((1, 2, 3, 4) if t % 9 else (0, 1, 2, 5)) for l in labels}
+        extent = [ext[l] for l in labels]
+        order, stride, acc = rng.sample(range(n), n), [0] * n, 1
+        for d in order:
+            stride[d] = acc * rng.choice((1, 1, -1))
+            acc = acc * max(extent[d], 1) + rng.choice((0, 0, 2))
+        if rng.random() < 0.1:
+            stride[rng.randrange(n)] = rng.choice((0, 1))        # two elements may share an address
+        distinct = rng.sample(sorted(ext), len(ext))
+        K = distinct[:rng.randint(1, max(1, len(distinct) // 2))]
+        L = [l for l in distinct[len(K):] if rng.random() < 0.3]
+        R = [l for l in distinct if l not in K + L]
+        given = rng.random() < 0.5
+        p = host.PackSpec(host.Desc(tuple(extent), tuple(stride), tuple(labels)), rng.randint(2, 20),
+                          rng.choice(("RN", "TRUNC")), "GIVEN" if given else "AUTO", tuple(K), tuple(L),
+                          tuple(R) if given else ())
+        spans = [[(a, e) for a in range(x + 1) for e in range(x - a + 1)] for x in extent]
+        boxes = list(itertools.product(*spans)) if math.prod(map(len, spans)) <= 200 else \
+            [tuple(rng.choice(s) for s in spans) for _ in range(60)]
+        for bx in boxes:
+            at = dict(zip(labels, bx))
+            bx = [at[l] for l in labels] if rng.random() < 0.9 else list(bx)
+            if rng.random() < 0.02:
+                bx[rng.randrange(n)] = rng.choice(((-1, 1), (0, 6), (2**63 - 1, 1), (1, 2**63 - 1), (0, -1)))
+            st = [rng.choice((1, 3, -7, 0)) for _ in range(n)]
+            if rng.random() < 0.05:
+                st[rng.randrange(n)] = rng.choice((2**63 - 1, -2**63, 2**62, -2**62))
+            check_piece(p, [a for a, _ in bx], [e for _, e in bx], st, f"pieces[{t}]", seen)
+    missing = {"OK", "empty", "CUTS_K", "NOT_A_RUN", "PACK", "INVALID_VALUE"} - set(seen)
+    if missing:
+        raise Fail(f"pieces: no case of {missing}")
+
+
 def spec_packed_expect(descs, opts, packing):
     """(status, reason, roles, view) of a packed plan from the oracle (lower_packed, Plan)."""
     N, g, rnd, mode, vec = opts
@@ -657,7 +747,8 @@ def check_packed(direct, descs, opts, rng, what):
             pa, pb = (0 if pbits & 1 else 1), (0 if pbits & 2 else 1 + zr)
             head = 1 if fused else k0 + (0 if pbits & 1 else 1) + (0 if pbits & 2 else 1)
             group1 = 0 if fused else (0 if fl & 1 else pa) + (0 if fl & 2 else pb)
-            want_l = head + (low["num_groups"] - 1) * (pa + pb) + group1 + low["gemm_launches"] + 1
+            want_l = head + (low["num_groups"] - 1) * (pa + pb) + group1 + low["gemm_launches"] + 1 \
+                + (1 if pbits else 0)          # K5; §6b.12: and k5_nan
             if low["kernel_launches"] != want_l or low["fused"] != int(fused) or \
                     low["fused_large"] != fl:
                 raise Fail(f"{what}: packed launches {low['kernel_launches']} fused "
@@ -753,6 +844,7 @@ def suite_host(args):
     check_kl_strided(direct)
     check_kl_starved(direct)
     # Random descriptors and options; every 4th also with packed operands (DESIGN §6b).
+    check_pieces(random.Random(82), args.cases // 10)
     packed_seen = {}
     for t in range(args.cases):
         descs, opts = random_descs(rng), random_opts(rng)
@@ -2538,6 +2630,62 @@ def suite_perf_sm90(cal):
     return count + 15
 
 
+def check_piece_predictions(cal):
+    """DESIGN §6b.12, imd_perf_predict_pack_piece: a piece costs what KL costs on its rows alone,
+    partly filled waves included; begin is one launch."""
+    h200 = host.Calibration.load(os.path.join(ROOT, "src/host/calib/h200_sm90.calib"))
+    # X(l, i, j, c, k): rows i, j, batch l, contracted c, k; contiguous, across rows, split
+    ext = (3, 40, 12, 8, 500)
+    for st in ((1920000, 48000, 4000, 500, 1), (240000, 6000, 1, 12, 480000 * 3), (1, 1500, 60000, 720000, 3)):
+        for N, (cname, c) in itertools.product((8, 14), (("4090", cal), ("h200", h200))):
+            what = f"piece prediction {st} N={N} {cname}"
+            X = host.Desc(ext, st, (9, 1, 2, 3, 4))
+            ps = host.PackSpec(X, N, "RN", "GIVEN", (4, 3), (9,), (2, 1))   # j fastest, then i, then l
+            whole, pack = host.predict_pack_piece(ps, (0,) * 5, ext, st, calib=c), host.predict_pack(ps, calib=c)
+            if whole.phase("pack KL") != pack.phase("pack KL") or whole.phase("call") != pack.phase("call") or \
+                    not whole.phase("pack prep").time_s <= pack.phase("pack prep").time_s or \
+                    (whole.pack_bytes, whole.pack_ws_bytes) != (pack.pack_bytes, pack.pack_ws_bytes):
+                raise Fail(f"{what}: one whole piece {whole}, imd_pack {pack}")
+            for start, e in (((1, 8, 0, 0, 0), (1, 16, 12, 8, 500)), ((2, 5, 3, 0, 0), (1, 1, 7, 8, 500)),
+                             ((1, 0, 0, 0, 0), (2, 40, 12, 8, 500))):
+                got = host.predict_pack_piece(ps, start, e, st, calib=c)
+                alone = host.predict_pack(dataclasses.replace(ps, tensor=host.Desc(e, st, X.label)), calib=c)
+                lay = host.pack_piece_layout(ps, start, e, st)
+                if [q.name for q in got.phases] != ["pack prep", "pack KL", "call"] or \
+                        got.phase("pack KL") != alone.phase("pack KL") or got.pack_bytes != pack.pack_bytes or \
+                        got.pack_ws_bytes != lay.ws_bytes or not 0 < got.time_s < pack.time_s:
+                    raise Fail(f"{what}: {start} {e}: {got}, alone {alone}")
+            b = host.predict_pack_begin(ps, calib=c)
+            if [q.name for q in b.phases] != ["pack prep", "call"] or b.kernel_launches != 1 or \
+                    b.pack_ws_bytes != 0 or b.pack_bytes != pack.pack_bytes or not 0 < b.time_s < whole.time_s:
+                raise Fail(f"{what}: begin {b}")
+    # The piece's own strides count, not the tensor's: a split tensor from a contiguous buffer, and back
+    e, split, dense = (300, 64, 200), (64, 1, 64 * 300), (12800, 1, 64)
+    t = {}
+    for tensor, buffer in itertools.product((split, dense), repeat=2):
+        p = host.PackSpec(host.Desc(e, tensor, (1, 3, 4)), 8, contracted=(3, 4))
+        t[tensor, buffer] = host.predict_pack_piece(p, (0, 0, 0), e, buffer, calib=h200).phase("pack KL").time_s
+    if not (t[split, dense] == t[dense, dense] and t[split, split] == t[dense, split] > 1.2 * t[dense, dense]):
+        raise Fail(f"piece prediction: strides {t}")
+    # H200, 132 SMs, rows of 3 x 4096 values: one block per SM and row, so 132 rows fill a wave
+    ps = host.PackSpec(host.Desc((1320, 12288), (12288, 1), (1, 3)), 8, contracted=(3,))
+    kl = {r: sum(host.predict_pack_piece(ps, (i, 0), (min(r, 1320 - i), 12288), calib=h200).phase("pack KL").time_s
+                 for i in range(0, 1320, r)) for r in (1320, 264, 132, 110)}
+    if not (close(kl[264], kl[1320], 1e-12) and close(kl[132], kl[1320], 1e-12) and
+            close(kl[110], 1.2 * kl[1320], 1e-12)):
+        raise Fail(f"piece prediction: waves {kl}")
+    empty = host.predict_pack_piece(ps, (5, 0), (0, 12288))
+    if empty.status != "SUCCESS" or empty.phases or empty.time_s != 0 or empty.pack_ws_bytes != 0:
+        raise Fail(f"piece prediction: empty {empty}")
+    shared = host.PackSpec(host.Desc((4, 5), (1, 1), (1, 3)), 8, contracted=(3,))
+    for got, want in ((host.predict_pack_piece(ps, (0, 0), (8, 100)), "NOT_SUPPORTED"),
+                      (host.predict_pack_piece(ps, (1319, 0), (2, 12288)), "INVALID_VALUE"),
+                      (host.predict_pack_piece(shared, (0, 0), (4, 5)), "INVALID_VALUE"),
+                      (host.predict_pack_begin(shared), "INVALID_VALUE"), (host.predict_pack(shared), "SUCCESS")):
+        if got.status != want:
+            raise Fail(f"piece prediction: {got.status}, want {want}")
+
+
 def suite_perf(args):
     host.load(args.host_lib)
     os.environ["IMMERDINK_HOST_LIB"] = args.host_lib
@@ -2786,11 +2934,14 @@ def suite_perf(args):
     p = host.predict(spec, ext, N=14, packing=(pa, None))
     if p.phase("KL A") is not None or p.phase("KL B") is None or p.phase("K2 pack A"):
         raise Fail(f"packed A: {[q.name for q in p.phases]}")
+    if p.phase("call").x[1] != p.kernel_launches - 1:  # §6b.12: k5_nan is not in the call term
+        raise Fail(f"packed A: call {p.phase('call').x}, {p.kernel_launches} launches")
     pp = host.predict_pack(pa)
     lay = host.pack_layout(pa)
     if [q.name for q in pp.phases] != ["pack prep", "pack KL", "call"] or \
             pp.pack_bytes != lay.pack_bytes or pp.pack_ws_bytes != lay.pack_ws_bytes:
         raise Fail(f"predict_pack: {pp}")
+    check_piece_predictions(cal)
     # --- rank: exact footprints, budget, order --------------------------------------------
     n_rank = 0
     for spec, ext in (("ik,jk->ij", dict(i=2048, j=1000, k=3000)),

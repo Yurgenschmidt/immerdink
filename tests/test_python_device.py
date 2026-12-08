@@ -13,6 +13,7 @@ PyTorch interop runs when importable.
 
 import ctypes as C
 import dataclasses
+import math
 import os
 import random
 import re
@@ -58,6 +59,10 @@ class Cuda:
             "cudaGraphInstantiate": [C.POINTER(C.c_void_p), C.c_void_p, C.c_ulonglong],
             "cudaGraphLaunch": [C.c_void_p, C.c_void_p], "cudaGraphDestroy": [C.c_void_p],
             "cudaGraphExecDestroy": [C.c_void_p],
+            "cudaMemcpyAsync": [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_void_p],
+            "cudaEventCreate": [C.POINTER(C.c_void_p)], "cudaEventDestroy": [C.c_void_p],
+            "cudaEventRecord": [C.c_void_p, C.c_void_p],
+            "cudaStreamWaitEvent": [C.c_void_p, C.c_void_p, C.c_uint],
         }.items():
             getattr(rt, name).argtypes = args
             getattr(rt, name).restype = C.c_int
@@ -80,6 +85,18 @@ class Cuda:
 
     def upload(self, addr, arr):
         self.ok(self.rt.cudaMemcpy(addr, arr.ctypes.data, arr.nbytes, self.H2D), "H2D")
+
+    def upload_async(self, addr, arr, stream):
+        """The caller keeps arr until the stream has run."""
+        self.ok(self.rt.cudaMemcpyAsync(addr, arr.ctypes.data, arr.nbytes, self.H2D, stream), "H2D async")
+
+    def after(self, second, first):
+        """Work enqueued on stream `second` from here on waits for what `first` holds now."""
+        e = C.c_void_p()
+        self.ok(self.rt.cudaEventCreate(C.byref(e)), "cudaEventCreate")
+        self.ok(self.rt.cudaEventRecord(e, first), "cudaEventRecord")
+        self.ok(self.rt.cudaStreamWaitEvent(second, e, 0), "cudaStreamWaitEvent")
+        self.ok(self.rt.cudaEventDestroy(e), "cudaEventDestroy")
 
     def download(self, arr, addr):
         self.ok(self.rt.cudaMemcpy(arr.ctypes.data, addr, arr.nbytes, self.D2H), "D2H")
@@ -291,8 +308,8 @@ def run_plan(cuda, shim, spec, ext, strides=None, kinds=("cai", "cai", "cai"), a
 def test_capi_declares_every_function():
     hdr = open(os.path.join(ROOT, "include", "immerdink", "immerdink.h")).read()
     names = set(re.findall(r"IMD_API\s+imd_status_t\s+(\w+)\s*\(", hdr))
-    assert len(names) == 14 and names <= set(_capi.SIGNATURES), names - set(_capi.SIGNATURES)
-    for n in ("imd_tensor_t", "imd_options_t", "imd_operand_t"):
+    assert len(names) == 16 and names <= set(_capi.SIGNATURES), names - set(_capi.SIGNATURES)
+    for n in ("imd_tensor_t", "imd_options_t", "imd_operand_t", "imd_piece_t"):
         assert n in hdr or n in open(os.path.join(ROOT, "include", "immerdink",
                                                   "immerdink_host.h")).read()
 
@@ -482,6 +499,86 @@ def test_packed(cuda, shim, which):
                       packed=pbuf)
         same_bits(ops[2].result(), want, f"packed {which} after Pack.close()")
     assert all(not p._fin.alive and p._h is None for p in live)   # destroyed with the plan
+
+
+@pytest.mark.parametrize("N", [8, 14])
+def test_streamed_pack(cuda, shim, N):
+    """Issue 82, the point of packing in pieces: V(a c b d) stays in host memory. Two streams send it
+    in blocks of b, each through one FP64 buffer and one workspace of its own, in a mixed order; then
+    V t2 -> R runs without V's FP64 data. The same bits as the ordinary call. A block that never
+    arrives gives NaN in exactly its outputs."""
+    spec, ext, nb = "acbd,ijcd->abij", dict(a=24, b=45, c=20, d=33, i=5, j=7), 6
+    rng = np.random.default_rng(82)
+    V, T2 = (rng.standard_normal([ext[x] for x in lab]) * np.exp2(rng.integers(-30, 30, [ext[x] for x in lab]))
+             for lab in ("acbd", "ijcd"))
+    lay = [imd.Layout([ext[x] for x in lab]) for lab in ("acbd", "ijcd", "abij")]
+    size_r = 8 * math.prod(lay[2].shape)
+    ps = imd.pack_spec(spec, *lay, operand=0, N=N)
+    ps = dataclasses.replace(ps, rows=(ord("a"), ord("b")))         # b slowest: blocks of b are runs of rows
+    pk = imd.Pack(ps)
+    starts = list(range(0, ext["b"], nb))
+    random.Random(N).shuffle(starts)
+
+    def down(ptr):
+        cuda.sync()
+        out = np.empty(lay[2].shape)
+        cuda.download(out, ptr)
+        return out
+
+    streams = [cuda.stream(), cuda.stream()]
+    P, t2, R = cuda.malloc(pk.pack_bytes), cuda.malloc(T2.nbytes), cuda.malloc(size_r)
+    cuda.upload(t2, T2)
+    T, C_ = imd.DeviceArray(t2, lay[1].shape), imd.DeviceArray(R, lay[2].shape)
+    ws_piece = max(pk.piece_layout((0, 0, s, 0), (ext["a"], ext["c"], min(nb, ext["b"] - s), ext["d"])).ws_bytes
+                   for s in starts)
+    bytes_piece = 8 * ext["a"] * ext["c"] * nb * ext["d"]
+    lanes = [(s, cuda.malloc(bytes_piece), cuda.malloc(ws_piece)) for s in streams]
+    assert 2 * bytes_piece < V.nbytes / 3       # the FP64 memory of the fill, against all of V
+    keep = []
+
+    def fill(out, skip=None):
+        pk.begin(out, stream=streams[0])
+        cuda.after(streams[1], streams[0])      # begin before the pieces of the other stream
+        for n, s0 in enumerate(starts):
+            if s0 == skip:
+                continue
+            s, x, w = lanes[n % 2]
+            block = np.ascontiguousarray(V[:, :, s0:s0 + nb])
+            keep.append(block)
+            cuda.upload_async(x, block, s)      # reuses the buffer: ordered by the stream
+            pk.pack_piece(imd.DeviceArray(x, block.shape), out, (0, 0, s0, 0), workspace=(w, ws_piece), stream=s)
+        cuda.after(streams[0], streams[1])      # every piece before the contraction
+
+    with imd.Plan(spec, *lay, N=N, packs=(pk, None)) as plan:
+        W = (cuda.malloc(plan.workspace_bytes), plan.workspace_bytes)
+        buf, n0 = imd.PackedBuffer((P, pk.pack_bytes)), allocs(shim)
+        fill(buf)
+        plan.contract(None, T, C_, workspace=W, packed=(buf, None), stream=streams[0])
+        assert allocs(shim) == n0, "the fill or the contraction allocated"
+        got = down(R)
+        # one block is forgotten: the record refuses; without a record its outputs are NaN
+        lost = starts[3]
+        fill(buf, skip=lost)
+        rows = ext["a"] * min(nb, ext["b"] - lost)
+        with pytest.raises(imd.PackMismatchError, match=f"{rows} of {ext['a'] * ext['b']} rows"):
+            plan.contract(None, T, C_, workspace=W, packed=(buf, None), stream=streams[0])
+        plan.contract(None, T, C_, workspace=W, packed=((P, pk.pack_bytes), None), stream=streams[0])
+        holes = down(R)
+    # the ordinary call, with all of V in GPU memory
+    v = cuda.malloc(V.nbytes)
+    cuda.upload(v, V)
+    with imd.Plan(spec, *lay, N=N) as plan:
+        plan.contract(imd.DeviceArray(v, V.shape), T, C_,
+                      workspace=(cuda.malloc(plan.workspace_bytes), plan.workspace_bytes))
+    want = down(R)
+    assert np.isfinite(want).all() and np.abs(want).max() > 0
+    same_bits(got.ravel(), want.ravel(), "streamed pack")
+    gone = np.zeros(lay[2].shape, bool)
+    gone[:, lost:lost + nb] = True
+    assert np.isnan(holes[gone]).all(), "an output of a missing block is not NaN"
+    same_bits(holes[~gone], want[~gone], "the other outputs")
+    for s in streams:
+        cuda.ok(cuda.rt.cudaStreamDestroy(s), "cudaStreamDestroy")
 
 
 def test_pack_mismatch_reason(cuda):
@@ -858,6 +955,15 @@ class _FakeC:
         self.calls.append(("pack", self.n_of[h], packed, nbytes))
         return self.pack_status
 
+    def imd_pack_begin(self, h, packed, nbytes, stream):
+        self.calls.append(("begin", self.n_of[h], packed, nbytes))
+        return self.pack_status
+
+    def imd_pack_piece(self, h, piece, X, packed, nbytes, ws, wsb, stream):
+        p = piece._obj
+        self.calls.append(("piece", X) + tuple(tuple(a[:p.rank]) for a in (p.start, p.extent, p.stride)))
+        return self.pack_status
+
     def imd_plan_create_packed(self, h, A, B, C, o, pa, pb, out):
         return self._new(out)
 
@@ -997,6 +1103,105 @@ def test_packed_buffer_guard_cpu():
     assert "N=8" in repr(capped) and "never packed" in repr(imd.PackedBuffer((1, 2)))
     for x in (p14, p8):
         x.close()
+
+
+def test_piece_record_cpu():
+    """Pack.begin / Pack.pack_piece through a fake library (DESIGN §6b.12): a PackedBuffer knows
+    the rows that arrived, and a contraction before the last one is refused; a refill needs begin()."""
+    lib = _FakeLib()
+    spec = "ik,kj->ij"
+    lay = (imd.Layout((10, 7)), imd.Layout((7, 4)), imd.Layout((10, 4)))
+    ps = imd.pack_spec(spec, *lay, operand=0, N=8, lib=lib)
+    pk, pk9 = imd.Pack(ps, lib=lib), imd.Pack(ps.with_moduli(9), lib=lib)
+    B, Cc = Cai(0x200000, (7, 4)), Cai(0x300000, (10, 4))
+    plan = imd.Plan(spec, *lay, N=8, packs=(pk, None), lib=lib)
+    W, PW, calls = (0x900000, 4096), (0xA00000, 256), lib.lib.calls
+    buf = imd.PackedBuffer((0x800000, pk9.pack_bytes))
+
+    def piece(lo, hi, pack=pk, out=buf):
+        pack.pack_piece(Cai(0x100000, (hi - lo, 7), (64, 8 * 100)), out, (lo, 0), workspace=PW)
+
+    def refused(match, f):
+        n0 = len(calls)
+        with pytest.raises(imd.PackMismatchError, match=match):
+            f()
+        assert len(calls) == n0, "a refused call reached the library"
+
+    def contract():
+        plan.contract(None, B, Cc, workspace=W, packed=(buf, None))
+
+    refused("begin", lambda: piece(0, 4))               # no begin
+    assert pk.begin(buf) is buf and calls[-1] == ("begin", 8, 0x800000, pk9.pack_bytes)
+    assert buf.missing_rows == [(0, 10)] and buf.last_pack == pk.record
+    refused("10 of 10 rows", contract)
+    refused("begin", lambda: piece(0, 4, pk9))          # another pack's piece
+    piece(6, 10)
+    assert calls[-1] == ("piece", 0x100000, (6, 0), (4, 7), (8, 100))   # the array's own strides, in elements
+    piece(0, 2)
+    piece(5, 5)                                         # an empty piece adds nothing
+    assert buf.missing_rows == [(2, 6)]
+    refused("4 of 10 rows were not packed since begin.., the first is row 2", contract)
+    piece(1, 5)                                         # overlaps the second
+    assert buf.missing_rows == [(5, 6)]
+    piece(5, 6)
+    piece(0, 2)                                         # a repeat before the contraction
+    assert buf.missing_rows == []
+    contract()
+    contract()
+    refused("begin", lambda: piece(0, 4))               # a refill without begin
+    pk.begin(buf)
+    piece(0, 10)
+    contract()
+    pk.pack(Cai(0x100000, (10, 7)), buf, workspace=PW)  # imd_pack is a complete fill
+    refused("begin", lambda: piece(0, 4))
+    contract()
+    # a rejected call adds no rows; after a CUDA error nothing is known
+    pk.begin(buf)
+    lib.lib.pack_status = 4
+    with pytest.raises(imd.InsufficientWorkspaceError):
+        piece(0, 10)
+    assert buf.missing_rows == [(0, 10)]
+    lib.lib.pack_status = 6
+    with pytest.raises(imd.CudaError):
+        piece(0, 10)
+    assert buf.last_pack is None
+    with pytest.raises(imd.CudaError):
+        pk.begin(buf)
+    lib.lib.pack_status = 2                             # what the library says to a piece that cuts k
+    pk_raw = (0x800000, pk.pack_bytes)
+    with pytest.raises(imd.NotSupportedError, match=r"CUTS_K, mode 1; .* start \(2, 0\), extent \(3, 7\)"):
+        pk.pack_piece(Cai(0x100000, (3, 5)), pk_raw, (2, 1), workspace=PW)
+    lib.lib.pack_status = 0
+    piece(3, 4, out=pk_raw)                             # a raw buffer has no record
+    plan.contract(None, B, Cc, workspace=W, packed=(pk_raw, None))
+    with pytest.raises(ValueError, match="modes"):
+        pk.pack_piece(Cai(0x100000, (3, 7)), pk_raw, (0,), workspace=PW)
+    with pytest.raises(TypeError, match="float64"):
+        pk.pack_piece(Cai(0x100000, (3, 7), typestr="<f4"), pk_raw, (0, 0), workspace=PW)
+    with pytest.raises(ValueError, match="B is None"):
+        plan.contract(None, None, Cc, workspace=W, packed=(buf, None))
+    # a batch label: the rows of every batch count
+    bl = (imd.Layout((3, 5, 7)), imd.Layout((3, 7, 4)), imd.Layout((3, 5, 4)))
+    bps = imd.pack_spec("lik,lkj->lij", *bl, operand=0, N=8, lib=lib)
+    with imd.Pack(bps, lib=lib) as bk:
+        bk.begin(buf)
+        assert buf.missing_rows == [(0, 15)]
+        bk.pack_piece(Cai(0x100000, (1, 5, 7)), buf, (1, 0, 0), workspace=PW)
+        assert buf.missing_rows == [(0, 5), (10, 15)]
+    # k = 0: nothing to pack, so nothing is missing
+    el = (imd.Layout((10, 0)), imd.Layout((0, 4)), imd.Layout((10, 4)))
+    with imd.Pack(imd.pack_spec(spec, *el, operand=0, N=8, lib=lib), lib=lib) as ek:
+        ek.begin(buf)
+        assert buf.missing_rows == []
+    with imd.Plan(spec, *lay, N=8, lib=lib) as inline, pytest.raises(ValueError, match="A is None"):
+        inline.contract(None, B, Cc, workspace=W)
+    plan.close()
+    for p in (pk, pk9):
+        p.close()
+        with pytest.raises(ValueError, match="closed"):
+            p.begin(pk_raw)
+        with pytest.raises(ValueError, match="closed"):
+            piece(0, 4, p, pk_raw)
 
 
 def test_precision_plans_cpu():

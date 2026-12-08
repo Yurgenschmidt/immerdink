@@ -378,7 +378,8 @@ inline K5Launch k5_launch(bool batch_fast, int64_t b, int64_t m, int64_t n, int 
 // scale launch per operand (K1 of it, or v1.6 KL), then per residue group two packs (+ one
 // launch zeroing the B rows n..n_hat-1 if n_hat > n), except group 1's packs of KF (both
 // operands) or of the KL operands (KL_B zeroes those rows itself), the K4 launches, and K5.
-// v1.7: a packed operand (e.packed) has no scale and no pack launch.
+// v1.7: a packed operand (e.packed) has no scale and no pack launch; v1.23 (§6b.12): a call with
+// one has one more launch after K5 (k5_nan).
 // `fused`, `fused_large` and `resident` are the plan's choices (fused_path, fused_large,
 // vec_mode = IMD_VEC_RESIDENT); `k4_launches` is plan_k4_counts.
 IMD_HOST_INTERNAL int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large,

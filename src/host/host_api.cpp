@@ -69,6 +69,8 @@ static_assert(sizeof(imd_region_t) == 16, "imd_region_t layout changed");
 static_assert(sizeof(imd_pack_desc_t) == 72, "imd_pack_desc_t v1 layout changed");
 static_assert(sizeof(imd_pack_layout_t) == 136, "imd_pack_layout_t v1 layout changed");
 constexpr uint32_t kPackLayoutV1Size = 136;
+static_assert(sizeof(imd_piece_layout_t) == 40 && sizeof(imd_piece_t) == 32, "piece structs v1 layout changed");
+constexpr uint32_t kPieceLayoutV1Size = 40;
 
 using imd::detail::analyze_with;
 using imd::detail::PackLowered;
@@ -271,6 +273,35 @@ imd_status_t imd_workspace_layout_packed(const imd_tensor_t* A, const imd_tensor
                                          int32_t capacity, int32_t* num_regions,
                                          size_t* total) {
   return layout_impl(A, B, C, options, packing, regions, capacity, num_regions, total);
+}
+
+imd_status_t imd_pack_piece_layout(const imd_pack_desc_t* desc, const imd_piece_t* piece,
+                                   imd_piece_layout_t* out, int64_t* legal_start,
+                                   int64_t* legal_extent) {
+  if (out == nullptr || out->struct_size < kPieceLayoutV1Size) return IMD_STATUS_INVALID_VALUE;
+  imd_piece_layout_t r;
+  std::memset(&r, 0, sizeof r);
+  r.struct_size = out->struct_size;
+  r.reason = IMD_PIECE_INVALID;
+  r.mode = -1;
+  r.status = guarded([&] {
+    if (desc == nullptr) return IMD_STATUS_INVALID_VALUE;
+    PackLowered pl;
+    if (const imd_status_t st = imd::detail::pack_lower(*desc, &pl); st != IMD_STATUS_SUCCESS) {
+      r.reason = IMD_PIECE_PACK;
+      return st;
+    }
+    imd::detail::PieceLowered pc;
+    const imd_status_t st = imd::detail::piece_lower(*desc->tensor, pl, piece, &pc);
+    r.reason = pc.reason, r.mode = pc.mode;
+    if (st == IMD_STATUS_SUCCESS && pc.rows > 0)
+      r.first_row = pc.first_row, r.rows = pc.rows, r.ws_bytes = pc.view.ws_bytes;
+    if (legal_start != nullptr) std::copy(pc.start.begin(), pc.start.end(), legal_start);
+    if (legal_extent != nullptr) std::copy(pc.extent.begin(), pc.extent.end(), legal_extent);
+    return st;
+  });
+  std::memcpy(out, &r, std::min<size_t>(out->struct_size, sizeof r));
+  return static_cast<imd_status_t>(r.status);
 }
 
 imd_status_t imd_pack_layout(const imd_pack_desc_t* desc, imd_pack_layout_t* out) {

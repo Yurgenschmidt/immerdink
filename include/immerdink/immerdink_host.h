@@ -27,7 +27,7 @@ extern "C" {
 
 /* Version of the host query API (§6a "ABI stability"). It grows by one whenever a function
  * or a trailing struct field is added; nothing that exists changes meaning or layout. */
-#define IMD_HOST_API_VERSION 17 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 18 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -70,7 +70,10 @@ extern "C" {
                                       IMD_PERF_CLASS_SM90 (optional calibration keys sm90.*,
                                       band.sm90), imd_perf_calib_t sm90_kernels (was reserved),
                                       imd_perf_calib_for_device, imd_perf_marks,
-                                      IMD_PERF_MARK_* */
+                                      IMD_PERF_MARK_*;
+                                  18: packing in pieces (§6b.12, issue 82): imd_piece_t,
+                                      imd_pack_piece_layout, IMD_PIECE_*,
+                                      imd_perf_predict_pack_piece */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -278,7 +281,8 @@ IMD_API imd_status_t imd_lowering(const imd_tensor_t* A, const imd_tensor_t* B,
  * k_hat = ceil(k)_16; format 2, host API 9: k_hat = ceil(k)_64; a pack's format is that of
  * its k, 2 iff k > 96, §4b):
  *   sig   int16 sigma of row (lambda, rho) at index lambda r + rho
- *   flag  u8 flag, same index
+ *   flag  u8 flag, same index: 0 finite, 1 the row holds an Inf or NaN, 2 never packed (set by
+ *         imd_pack_begin until a piece fills the row; a contraction gives NaN for it)
  *   res   int8 residue of plane l, row (lambda, rho), k-bar at l b r k_hat + (lambda r + rho)
  *         k_hat + k-bar; zero K padding; a zeroed tail of (ceil(r)_16 - r) k_hat bytes
  * regions at 256-aligned offsets, every byte written (gaps 0). imd_pack (immerdink.h) writes
@@ -371,6 +375,46 @@ typedef struct {
  * promise (a caller sizing imd_pack's workspace once takes the maximum over its N). */
 IMD_API imd_status_t imd_pack_layout(const imd_pack_desc_t* desc, imd_pack_layout_t* out);
 
+/* ---- Packing in pieces (host API 18, DESIGN §6b.12) ---------------------------------------
+ * A pack can be filled piece by piece (imd_pack_begin, then imd_pack_piece per piece, in
+ * immerdink.h), so that X never has to be in GPU memory as a whole. A row is all contracted
+ * elements of one combination of X's other indices. A piece is a box of X that holds complete
+ * rows which are consecutive in the pack: every contracted mode complete; of the other labels,
+ * listed in the pack's order (rows, then batch, first fastest, without extent 1), complete ones,
+ * then at most one range, then single indices. Modes that share a label have the same range. */
+typedef struct {
+  uint32_t struct_size;  /* sizeof(imd_piece_t) as the caller compiled it                   */
+  int32_t rank;          /* the rank of the pack descriptor's tensor X                      */
+  const int64_t* start;  /* [rank] first index per mode of X                                */
+  const int64_t* extent; /* [rank] length per mode; a 0 makes the piece empty (legal)       */
+  const int64_t* stride; /* [rank] elements, any sign: the piece's own FP64 buffer          */
+} imd_piece_t;
+enum { IMD_PIECE_OK = 0,
+       IMD_PIECE_INVALID = 1,   /* an argument, a range, or an overflow of the piece's strides */
+       IMD_PIECE_CUTS_K = 2,    /* a contracted mode is not complete                           */
+       IMD_PIECE_NOT_A_RUN = 3, /* the piece's rows are not consecutive in the pack            */
+       IMD_PIECE_PACK = 4       /* the pack descriptor is refused: by imd_pack_layout, or because
+                                   X's strides break C's rule (§5 row 4: every element has its
+                                   own address; repeated labels merged)                        */ };
+typedef struct {
+  uint32_t struct_size; /* in: sizeof(imd_piece_layout_t) as the caller compiled it         */
+  int32_t status;       /* as returned                                                      */
+  int32_t reason;       /* IMD_PIECE_*                                                      */
+  int32_t mode;         /* CUTS_K, NOT_A_RUN: a mode of X that must be complete; else -1    */
+  int64_t first_row;    /* the rows lambda r + rho of the pack that the piece fills:        */
+  int64_t rows;         /*   [first_row, first_row + rows); 0, 0 for an empty piece         */
+  uint64_t ws_bytes;    /* the workspace imd_pack_piece needs; 0 for an empty piece         */
+} imd_piece_layout_t;
+/* Is the piece legal, which rows does it fill, and what workspace does it need? SUCCESS;
+ * INVALID_VALUE (PIECE_INVALID, PIECE_PACK); NOT_SUPPORTED (CUTS_K, NOT_A_RUN; PIECE_PACK for
+ * imd_pack_layout's NOT_SUPPORTED; non-zero bytes of `piece` beyond the size this version knows).
+ * legal_start, legal_extent: NULL, or arrays of rank entries; for CUTS_K and NOT_A_RUN they get the
+ * smallest legal piece that contains the request, otherwise they are not written. `out` (required)
+ * is written unless it is NULL or its struct_size is below this version's. */
+IMD_API imd_status_t imd_pack_piece_layout(const imd_pack_desc_t* desc, const imd_piece_t* piece,
+                                           imd_piece_layout_t* out, int64_t* legal_start,
+                                           int64_t* legal_extent);
+
 /* GIVEN descriptor of operand `operand` (0 = the caller's A, 1 = B) with exactly the classes
  * and canonical orders the unpacked plan of (A, B, C, options) uses: a pack made from it
  * reproduces that contraction bit for bit (flagged outputs included). out->struct_size must
@@ -411,7 +455,8 @@ IMD_API imd_status_t imd_workspace_layout_packed(const imd_tensor_t* A, const im
 /* imd_lowering of the packed plan (imd_plan_create_packed): the same statuses as
  * imd_workspace_size_packed, then the §3.2 RN acceptance (kappa >= T -> NOT_SUPPORTED, last).
  * workspace_bytes, fused, fused_large, kernel_launches and the plan bytes describe the packed
- * plan (no K1 or pack launch for a packed operand; KF / KL work on the in-line operand only);
+ * plan (no K1 or pack launch for a packed operand; KF / KL work on the in-line operand only;
+ * one more launch after K5, see data = NULL in immerdink.h);
  * version 5 adds packed (caller's operands) and pack_mismatch (the reason of PACK_MISMATCH,
  * with lowered = 1 and the summary fields valid as for NOT_SUPPORTED). */
 IMD_API imd_status_t imd_lowering_packed(const imd_tensor_t* A, const imd_tensor_t* B,
@@ -804,6 +849,15 @@ IMD_API imd_status_t imd_perf_predict(const imd_tensor_t* A, const imd_tensor_t*
 IMD_API imd_status_t imd_perf_predict_pack(const imd_pack_desc_t* desc,
                                            const imd_perf_request_t* request,
                                            const imd_perf_calib_t* calib, imd_perf_t* out);
+
+/* Host API 18 (DESIGN §6b.12): predicted imd_pack_piece of one piece, or with piece NULL
+ * imd_pack_begin. Status: that of imd_pack_piece_layout (begin: of imd_pack_layout, and
+ * INVALID_VALUE for a tensor whose elements share addresses). pack_bytes: the whole pack's;
+ * pack_ws_bytes: the piece's workspace. An empty piece: no phases, time 0. Each piece is a launch of
+ * its own: a fill on one stream takes the time of begin plus the sum over the pieces. */
+IMD_API imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t* desc, const imd_piece_t* piece,
+                                                 const imd_perf_request_t* request,
+                                                 const imd_perf_calib_t* calib, imd_perf_t* out);
 
 /* Host API 17 (DESIGN §6c.11): the marks of a prediction made with `calib` (NULL: the default one):
  * APPROXIMATE, OTHER_KERNELS and NOT_MEASURED. prediction NULL: those of the calibration alone.

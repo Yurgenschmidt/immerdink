@@ -99,6 +99,45 @@ IMD_API imd_status_t imd_pack(imd_pack_t pack, const double* X, void* packed,
                               size_t packed_bytes, void* ws, size_t ws_bytes,
                               cudaStream_t stream);
 
+/* Packing in pieces (DESIGN §6b.12): the same packed bytes as one imd_pack, but X never has to be
+ * in GPU memory as a whole. Call imd_pack_begin once per fill, then imd_pack_piece for pieces that
+ * together cover X, in any order (imd_pack_piece_layout in immerdink_host.h says which pieces are
+ * legal and what workspace each needs). Both only launch kernels: no GPU allocation, no
+ * synchronization, capture-safe.
+ *
+ * The caller orders, by stream or event: begin before the pieces of its fill; pieces that share a
+ * row one after the other (the last one counts); begin and all pieces before any contraction that
+ * reads the pack; every earlier call on the packed buffer before the next begin; and a piece
+ * before its FP64 buffer or workspace is reused. Pieces without a common row may run at the same
+ * time on several streams, each with its own workspace. The library does not detect a violation,
+ * and the result can be a wrong finite number.
+ *
+ * X is known only by its indices here. So the plan must describe the operand with the same modes
+ * in the same order, extents and strides as the pack descriptor; a plan that exchanges two modes
+ * can match the pack's key and give wrong numbers.
+ *
+ * imd_pack_begin marks every row "never packed": an output that uses a row no piece has filled is
+ * NaN. It is needed before every fill, also when a buffer is refilled. Checks, in order: pack
+ * NULL, packed NULL with pack_bytes > 0, or X's strides break the rule C's must obey (sorted by |stride|,
+ * each |stride| exceeds the span of the faster modes, so every element has its own address; DESIGN
+ * §5 row 4, repeated labels merged) -> INVALID_VALUE; an empty pack -> SUCCESS; MISALIGNED (packed 256 bytes);
+ * packed_bytes < pack_bytes -> INSUFFICIENT_WORKSPACE. One kernel. */
+IMD_API imd_status_t imd_pack_begin(imd_pack_t pack, void* packed, size_t packed_bytes,
+                                    cudaStream_t stream);
+/* Encode one piece into the rows it fills; no other byte of `packed` is written. X points to the
+ * piece's first element (index `start`), in a buffer with the piece's own strides. Checks, in
+ * order: pack, piece or an array NULL, a too small struct_size, rank, X's strides (as
+ * imd_pack_begin), the range, overflow of the piece's strides -> INVALID_VALUE (non-zero bytes of
+ * *piece beyond the size this library knows -> NOT_SUPPORTED); an empty piece or pack -> SUCCESS,
+ * nothing touched; a contracted mode cut or rows that are not consecutive -> NOT_SUPPORTED; X,
+ * packed or ws NULL -> INVALID_VALUE; ALIASING (the piece's buffer, ws, and the whole packed
+ * buffer, pairwise); MISALIGNED (X 8 bytes, packed and ws 256); packed_bytes < pack_bytes (of the
+ * whole pack) or ws_bytes < the piece's ws_bytes -> INSUFFICIENT_WORKSPACE. Two kernels.
+ * ALLOC_FAILED: no host memory for the O(rank) tables of the call. */
+IMD_API imd_status_t imd_pack_piece(imd_pack_t pack, const imd_piece_t* piece, const double* X,
+                                    void* packed, size_t packed_bytes, void* ws, size_t ws_bytes,
+                                    cudaStream_t stream);
+
 /* imd_plan_create with packed operands (NULL pack: that operand is packed in-line; both NULL:
  * imd_plan_create): its statuses, then PACK_MISMATCH (the pack does not fit the plan:
  * imd_lowering_packed's pack_mismatch says why), then the §3.2 RN acceptance. The plan
@@ -111,8 +150,8 @@ IMD_API imd_status_t imd_plan_create_packed(imd_handle_t handle, const imd_tenso
 
 /* One operand of imd_contract_packed. */
 typedef struct {
-  const double* data;   /* the FP64 operand (always: K5's native path for flagged outputs,
-                           DIRECT, and the in-line operand)                                 */
+  const double* data;   /* the FP64 operand; may be NULL for a packed slot of an IMD_EMULATE
+                           plan ("Without the FP64 data" below)                             */
   const void* packed;   /* imd_pack's output for a packed slot of the plan, else NULL       */
   size_t packed_bytes;  /* bytes at `packed`                                                */
   imd_pack_t pack;      /* packed slot: a handle whose key equals the plan's (any handle of
@@ -122,18 +161,29 @@ typedef struct {
 /* imd_contract for a plan from imd_plan_create_packed. Checks, in order:
  *   1. A or B NULL -> INVALID_VALUE; an in-line slot with packed or pack non-NULL, or a
  *      packed slot whose pack is NULL or has another key -> PACK_MISMATCH;
- *   2. imd_contract's null rule with `data`, plus a packed slot's `packed` when it is read
- *      (alpha != 0, k != 0, the emulated GEMM, pack_bytes > 0) -> INVALID_VALUE;
+ *   2. C NULL; ws NULL when the workspace size is > 0; `data` NULL when alpha != 0 and k != 0,
+ *      except for a packed slot of an IMD_EMULATE plan; a packed slot's `packed` NULL when it
+ *      is read (alpha != 0, k != 0, the emulated GEMM, pack_bytes > 0) -> INVALID_VALUE;
  *   3. an empty output -> SUCCESS, nothing touched;
  *   4. ALIASING: C vs A.data, B.data and the packed buffers [packed, packed + pack_bytes);
  *      the workspace vs all of those and C (packed buffers may overlap each other and the
- *      FP64 operands: all are only read);
+ *      FP64 operands: all are only read). A NULL `data` has no bytes;
  *   5. MISALIGNED (packed buffers 256 bytes);
  *   6. ws_bytes < the packed plan's workspace size (imd_workspace_size_packed), or a
  *      non-NULL packed with packed_bytes < pack_bytes -> INSUFFICIENT_WORKSPACE.
  * Then as imd_contract (no allocation, no synchronization, capture-safe); the packed
  * buffers are only read, so any number of in-flight calls may read one. imd_contract on a
- * plan with a packed slot returns PACK_MISMATCH. */
+ * plan with a packed slot returns PACK_MISMATCH.
+ *
+ * Without the FP64 data (DESIGN §6b.12). A row of an operand is all its contracted elements for
+ * one combination of kept and batch indices; an output is the product of one row of A and one
+ * row of B. An output whose two rows are finite never reads `data`. If one of them, packed or
+ * in-line, holds an Inf or NaN, the output is recomputed from the FP64 values of both; when a
+ * `data` it would need is NULL, it is NaN instead, also where the recomputed value would be an
+ * Inf. Other outputs keep the same bits. No status reports this: the call returns before the GPU
+ * has run (the pack's flag bytes show which rows are affected, immerdink_host.h).
+ * The memory of the FP64 operand may be reused, also for C, once imd_pack and every contraction
+ * that was given its address have completed, or are ordered before the reuse. */
 IMD_API imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operand_t* A,
                                          const imd_operand_t* B, double beta, double* C,
                                          void* ws, size_t ws_bytes, cudaStream_t stream);

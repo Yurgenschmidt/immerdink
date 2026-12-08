@@ -63,7 +63,7 @@ CATEGORY_RULES = [
     # immerdink's own kernels (src/): k4_kernel is the INT8 GEMM mainloop, k_direct the FP64 direct mode
     ("int8_gemm", r"\bk4_kernel|\bk4_[a-z0-9_]*kernel"),
     ("fp64_gemm", r"\bk_direct"),
-    ("conversion_pack_crt", r"\b(kf_scale_pack|k0_vec|k1_scale|k1_tiled|k23_pack|k23_zero_rows|k5_crt|k5_beta_only|k45_|kl_)"),
+    ("conversion_pack_crt", r"\b(kf_scale_pack|k0_vec|k1_scale|k1_tiled|k23_pack|k23_zero_rows|k5_crt|k5_nan|k5_beta_only|k45_|kl_)"),
     # helper kernels of GEMMul8 and of the cuBLAS emulation (their names carry gemm words, e.g. oz2_int8_dgemm)
     ("conversion_pack_crt", r"^gemmul8::|^prolog_|inverse_scaling|undo_scaling|reduce_nmoduli|^sft_|minmax|"
                             r"unfused_epilogue|quantize"),

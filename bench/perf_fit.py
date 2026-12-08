@@ -589,7 +589,7 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
     params["beta.launch"] = params.get("k5.launch", 0.0)
     params["beta.byte"] = params.get("k5.byte", 0.0)
     # The call term: (t_timed - the C model's phases with these parameters, call term 0) on
-    # (1, kernel_launches).
+    # (1, kernel_launches; without k5_nan of packed calls, DESIGN 6b.12).
     params["call.call"], params["call.launch"] = 0.0, 0.0
     if seed.file_format == 1:  # a format-1 calibration has none of the format-2 parameters
         for k in host.FORMAT2_PARAMS:
@@ -598,7 +598,7 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
     Xc, rc, tc = [], [], []
     for s in samples:
         p = s.again(trial)
-        Xc.append([1.0, float(p.kernel_launches)])
+        Xc.append([1.0, float(p.phase("call").x[1])])
         rc.append(s.timed_s - p.time_s)
         tc.append(s.timed_s)
     Xc, rc, tc = np.array(Xc), np.array(rc), np.array(tc)
