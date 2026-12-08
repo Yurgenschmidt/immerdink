@@ -1,7 +1,8 @@
 // One tile variant of the Hopper K4 backend (src/k4/hopper/k4_wgmma_ops.hpp) as a K4WgmmaOps entry (issue 22, docs/NOTES-22.md "Library
 // integration (design)"). src/k4/hopper/k4_wgmma_v<i>.cu defines the variant's tile / cluster / schedule and includes this file, so every
 // CUTLASS instantiation compiles in its own translation unit. The kernels are NOT copied: this is k4_hopper.cuh's `Variant` (CUTLASS 3.x
-// main loop + K4ModEpilogue with the fast HopperEpilogue), the type rung 0 / rung 1 ran on the cards; only the launch is new. It builds
+// main loop + K4ModEpilogue with the fast HopperEpilogue), the type rung 0 / rung 1 ran on the cards, with the tile order of
+// exact_tile_scheduler.hpp (no tiles outside the matrix); the launch is new as well. It builds
 // the kernel parameters (TMA descriptors included) on the stack per launch and launches with cudaLaunchKernelEx (cluster attribute), the
 // way GemmUniversalAdapter::run does, but without the adapter's per-launch cudaFuncSetAttribute and without any query: everything per
 // device is done once in `setup` at plan creation. Compiled for sm_90a only (CMake target imd_k4_hopper); the code is never reached on
@@ -17,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include "host/k4_wgmma.hpp"
+#include "k4/hopper/exact_tile_scheduler.hpp"
 #include "k4/hopper/k4_hopper.cuh"
 #include "k4/hopper/k4_wgmma_ops.hpp"
 
@@ -28,7 +30,7 @@ using Raster = cutlass::gemm::kernel::detail::RasterOrderOptions;
 
 template <bool kAdd>
 struct W {
-  using V = imd::hopper::Variant<IMD_K4W_TILE, IMD_K4W_CLUSTER, IMD_K4W_SCHED, kAdd, /*kFast=*/true>;
+  using V = imd::hopper::Variant<IMD_K4W_TILE, IMD_K4W_CLUSTER, IMD_K4W_SCHED, kAdd, /*kFast=*/true, imd::hopper::ExactTiles>;
   using Kernel = typename V::Kernel;
   static_assert(Kernel::SharedStorageSize <= 227 * 1024, "the kernel's shared memory exceeds the sm_90 limit");
   static_assert(Kernel::MaxThreadsPerBlock == 384, "cooperative: 2 consumer warpgroups + 1 producer warpgroup");
