@@ -1,13 +1,15 @@
 // Issue 22: the Hopper K4 backend's host-side rules (src/host/k4_wgmma.hpp), CUDA-free: the device-class table, the backend resolution,
 // the legality of a launch (TMA / epilogue / CUTLASS requirements), the profitability rule (docs/NOTES-22.md "Profitability rule": the R3
 // floor sweep of 19 shapes and the R4 floor refit's 16 further shapes on H100 and H200 as expectations, margins and mutants of the constants) and the tile / scheduler choice with the
-// R2 table (docs/NOTES-22.md "Library integration (design)") including edge shapes. Runs everywhere (no GPU, no CUTLASS).
+// R2 table (docs/NOTES-22.md "Library integration (design)") including edge shapes, and the tile order (host/k4_tile_order.hpp). Runs everywhere (no GPU, no CUTLASS).
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <vector>
 
+#include "host/k4_tile_order.hpp"
 #include "host/k4_wgmma.hpp"
 
 using namespace imd::detail;
@@ -21,6 +23,31 @@ static int g_fail = 0, g_checks = 0;
       std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c);                           \
     }                                                                                    \
   } while (0)
+
+// The tile order: every cluster of a minor x major grid exactly once, strips of at most `width` whose widths differ by at most one, each
+// walked along the major dimension; CUTLASS's own order (restated: sm90_tile_scheduler.hpp get_work_idx_m_and_n) where minor is a multiple
+// of the width, the case in which its rounding of minor adds nothing.
+static bool tile_order_ok(uint32_t minor, uint32_t major, uint32_t width) {
+  const K4TileOrder o = k4_tile_order(minor, major, width);
+  const uint32_t strips = (minor + width - 1) / width;
+  if (o.major != major || o.wide >= strips || o.wide * (o.narrow + 1) + (strips - o.wide) * o.narrow != minor) return false;
+  if (o.narrow < 1 || o.narrow + (o.wide ? 1 : 0) > width) return false;
+  if (strips > 1 && 2 * o.narrow < width) return false;  // never a sliver: at least half the strip width
+  std::vector<char> seen(size_t(minor) * major, 0);
+  uint32_t id = 0;
+  for (uint32_t s = 0, first = 0; s < strips; ++s) {
+    const uint32_t w = o.narrow + (s < o.wide ? 1 : 0);
+    for (uint32_t j = 0; j < major; ++j)
+      for (uint32_t i = 0; i < w; ++i, ++id) {
+        const K4ClusterAt c = k4_cluster_at(o, id);
+        if (c.minor != first + i || c.major != j) return false;
+        if (seen[size_t(c.minor) * major + c.major]++) return false;
+        if (minor % width == 0 && (c.minor != (id / width) / major * width + id % width || c.major != (id / width) % major)) return false;
+      }
+    first += w;
+  }
+  return id == minor * major;
+}
 
 // A launch of the library as gemm_k4.cu forms it for an unpacked call: A[z][m][k_hat], B[z][n_hat][k_hat], W[z][m][n_hat], 256-byte bases.
 static K4WgmmaLaunch lib_launch(int64_t m, int64_t n_hat, int64_t kc, int64_t zc, int64_t k_hat = 0, int sms = 132) {
@@ -80,6 +107,18 @@ int main() {
   // tiles per batch 1024 is the swizzle threshold: 4096 x 8192 (512 x ... ) has 32 x 32 tiles = 1024
   CHECK(k4_wgmma_pick(lib_launch(4096, 8192, 4096, 14), false).swizzle == 8);
   CHECK(k4_wgmma_pick(lib_launch(4096, 7936, 4096, 14), false).swizzle == 1);   // 32 x 31 = 992 tiles
+  // ---- tile order: exhaustive over small grids, then the shapes that led to it (84 x 42, 84 x 61, 121 x 61 tiles with a 2 x 1 cluster),
+  // 8192^2, and the last id of a grid near the 2^31 tiles legality allows
+  for (uint32_t width : {1u, 2u, 4u, 8u})
+    for (uint32_t minor = 1; minor <= 70; ++minor)
+      for (uint32_t major = 1; major <= 40; ++major) CHECK(tile_order_ok(minor, major, width));
+  CHECK(tile_order_ok(42, 42, 8) && tile_order_ok(42, 61, 8) && tile_order_ok(61, 61, 8) && tile_order_ok(32, 32, 8) && tile_order_ok(1025, 513, 8));
+  {
+    const K4TileOrder o = k4_tile_order(42, 42, 8);
+    CHECK(o.narrow == 7 && o.wide == 0 && o.major == 42);
+    const K4ClusterAt c = k4_cluster_at(k4_tile_order(32767, 65535, 8), 32767u * 65535u - 1);
+    CHECK(c.minor == 32766 && c.major == 65534);
+  }
   // ---- profitability rule (auto) against force: spot checks (the full R3 table is below)
   CHECK(k4_wgmma_pick(lib_launch(512, 512, 512, 14), false).variant < 0);       // small: mma.sync (R3: 1.03, inside the margin)
   CHECK(k4_wgmma_pick(lib_launch(512, 512, 512, 14), true).variant == 0);       // forced: served
