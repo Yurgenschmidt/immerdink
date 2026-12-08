@@ -6159,9 +6159,18 @@ instantiates, called the same way (so the sums are the same bits: `tests/test_hw
 `c_bat[λ] + c_row[i] + c_col[j]` (or C's strides) with §3.7 `store_out`. No C^T swap (the
 store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ plus K0 and the
 packs. The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
-when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads 32 x 32
-tiles along the rows, transposes them in shared memory and writes along K; when K is fastest,
-`hw_pack_kernel` (one thread per element, K fastest) already reads coalesced. Cost model: a
+when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles
+along the rows, transposes them in shared memory and writes along K; when K is fastest,
+`hw_pack_kernel` copies in the order it writes, which already reads coalesced. On H100 and H200 the first
+versions of both were limited by instructions, not memory (the same packs took 0.31 and 0.29 ms, although
+the H200 copies 1.4 times as fast), so both now avoid 64-bit divisions per element:
+- `hw_pack_kernel`: a thread divides once, then steps through (λ, r, h) by 256 elements with precomputed digits.
+  It has 8 elements in flight; packs small enough to run in one wave use 1 (latency counts there).
+- `hw_pack_rows_kernel`: tiles of at most 1024 elements, 32 x 32 when both sides have that many. A short side
+  gives its share to the other (`hw_pack_tile`, `src/host/hw_rules.hpp`): with 2 batches as the fastest index
+  the tile is 2 x 512. A block keeps its rows for up to 8 tiles along K.
+
+Cost model: a
 pack moves (sectors read) + (bytes written) at HBM bandwidth; the element-wise pack on a
 row-fastest operand reads one 32-byte sector per 8-byte element (H100: 3.2-3.7 TB/s in sector
 terms, i.e. at the bandwidth limit), the tiled pack reads only the sectors it uses (RTX 4090:
