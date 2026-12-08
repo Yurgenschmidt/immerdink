@@ -11,7 +11,7 @@ import threading
 
 from . import host
 
-API_VERSION = 14  # IMD_HOST_API_VERSION needed: packed operands (§6b)
+API_VERSION = 18  # IMD_HOST_API_VERSION needed: packing in pieces (§6b.12)
 
 
 class Tensor(C.Structure):          # imd_tensor_t
@@ -40,6 +40,11 @@ class Packing(C.Structure):         # imd_packing_t
 class Operand(C.Structure):         # imd_operand_t
     _fields_ = [("data", C.c_void_p), ("packed", C.c_void_p), ("packed_bytes", C.c_size_t),
                 ("pack", C.c_void_p)]
+
+
+class Piece(C.Structure):           # imd_piece_t (host API 18)
+    _fields_ = [("struct_size", C.c_uint32), ("rank", C.c_int32), ("start", C.POINTER(C.c_int64)),
+                ("extent", C.POINTER(C.c_int64)), ("stride", C.POINTER(C.c_int64))]
 
 
 class DeviceClass(C.Structure):      # imd_device_class_t (host API 14)
@@ -81,6 +86,8 @@ SIGNATURES = {
     "imd_pack_destroy": (C.c_int, [_P]),
     "imd_pack_bytes": (C.c_int, [_P, _SZ, _SZ]),
     "imd_pack": (C.c_int, [_P, _P, _P, C.c_size_t, _P, C.c_size_t, _P]),
+    "imd_pack_begin": (C.c_int, [_P, _P, C.c_size_t, _P]),
+    "imd_pack_piece": (C.c_int, [_P, C.POINTER(Piece), _P, _P, C.c_size_t, _P, C.c_size_t, _P]),
     "imd_plan_create_packed": (C.c_int, [_P, _T, _T, _T, _O, _P, _P, C.POINTER(C.c_void_p)]),
     "imd_contract_packed": (C.c_int, [_P, C.c_double, C.POINTER(Operand), C.POINTER(Operand),
                                       C.c_double, _P, _P, C.c_size_t, _P]),

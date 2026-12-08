@@ -4,7 +4,7 @@
 
 **Why.** Today the whole FP64 operand must be on the GPU to pack it, and must stay there for the contraction. FP64 operands take 24-49 % of the memory of the large coupled-cluster calls we looked at.
 
-This note is the contract between immerdink and its main caller, the planner ehrenfest2. Status: contracting without the FP64 data (point 6) is built; `begin` and pieces are design. The split of decisions is agreed; function names and fields can change until the specification (`spec/PackPieces.tla` and the changes to the existing modules) is reviewed.
+This note is the contract between immerdink and its main caller, the planner ehrenfest2. Status: built, except the time prediction of a piece (point 3). The functions are declared in `include/immerdink/immerdink.h` and `immerdink_host.h`; the design is in DESIGN §6b.12.
 
 ## Terms
 
@@ -42,7 +42,7 @@ This note is the contract between immerdink and its main caller, the planner ehr
 
 **2. Exact sizes before allocation.** Pack bytes: `imd_pack_layout` (exists). Workspace of a piece: `imd_pack_piece_layout` (new). Workspace of the contraction: `imd_workspace_size_packed` (exists).
 
-**3. Predicted time.** A new host query for `begin` and for a piece; `imd_perf_predict` for the contraction (exists). Limits today: only an RTX 4090 calibration ships, the model is about a third too low for one long pack read across rows, and it does not see whether the contracted index is contiguous. Until it is refitted per card, do not use it to choose piece layouts or to compare plans on H100 and H200.
+**3. Predicted time.** A new host query for `begin` and for a piece; `imd_perf_predict` for the contraction (exists). The query for pieces is not built yet. For H200 there is a first, approximate table, which also tells contiguous from split contracted indices (DESIGN §6c.11, `imd_perf_calib_for_device`); an H100 uses the same table, marked as another card's. With the RTX 4090 table the model is about a third too low for one long pack read across rows, and it does not see whether the contracted index is contiguous: do not use that table to choose piece layouts.
 
 **4. What a pack is tied to.** N, rounding, the label classes and their orders, the extents, the strides in the descriptor, and the K alignment. A contraction that does not match returns `IMD_STATUS_PACK_MISMATCH` with a reason, as today. A pack is not tied to g, to the A or B role, or to the GPU class: the bytes are the same on every card. Use one descriptor for the pack and for the plan's operand: the same modes in the same order, with the same extents and strides. The label numbers may differ. They are matched by position: mode 1 of the pack is mode 1 of the operand, and so on, one to one and with the same classes (kept, contracted, batch). So one pack of B serves both operands of V(a c b d) = B(a c Q) B(b d Q). **The library cannot detect two kept modes that are exchanged between pack and operand, and without the FP64 data the result is then a wrong finite number.** Its strides must give every element its own address; `begin`, `piece` and the query will refuse others, because two different row orders could otherwise look the same.
 
@@ -75,7 +75,7 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 - A pack handle and a plan belong to one shape. A contraction with other extents, also smaller ones, returns `PACK_MISMATCH`.
 - The memory can be reused: any packed buffer that is large enough serves a smaller pack after a new `begin`.
 - Cost per new shape on the RTX 4090, once the kernels are loaded: 1.3 us for a pack handle, 8.4 us for a packed plan (medians of 59 shapes). Older records show about 0.5 ms per plan on H200 and H100, possibly with first-use costs; the probe measures it there.
-- Any row count is legal. On H100 and H200, a pack in the GEMM's B role whose row count is not a multiple of 16 uses the older GEMM: the same bits, only slower, never an error. The time prediction does not show this today, because it does not model the fast GEMM.
+- Any row count is legal. On H100 and H200, a pack in the GEMM's B role whose row count is not a multiple of 16 uses the older GEMM: the same bits, only slower, never an error. The time prediction shows this with the H200 table (DESIGN §6c.11).
 
 ## Finding a broken order
 
@@ -88,9 +88,9 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 Layout is a speed choice, never a requirement. ehrenfest2 should be able to optimize it, but cannot always guarantee a good one, and its support for choosing layouts may come later.
 
 - immerdink accepts any strides of a piece buffer. The packed bytes do not depend on them.
-- Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. Exactly: the contracted indices form one block with stride 1, in the order the pack uses for them, and the piece starts at a 16-byte aligned address. The size of the effect for V is modelled, not measured; the planned cluster probe times both layouts.
+- Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. Exactly: the contracted indices form one block with stride 1, in the order the pack uses for them, and the piece starts at a 16-byte aligned address. On an H200, the contiguous layout saved 20 to 28 % of building and reading the two forms of V (three plans measured); H100 is not measured yet.
 - The piece buffer may have another layout than the tensor, so one good layout there is enough, where ehrenfest2 can produce it.
-- The time prediction must learn to tell the layouts apart, so that a planner can choose. It cannot today.
+- With the H200 table, the time prediction tells the two layouts apart, so that a planner can choose.
 
 ## Advice for callers
 

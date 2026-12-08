@@ -533,6 +533,95 @@ def check_pack_layout(p, what):
     return want_st, pv
 
 
+def check_piece(p, start, extent, strides, what, seen):
+    """host.pack_piece_layout == the oracle (piece_layout, and pack_piece's overflow rule)."""
+    od = oracle_pack(p)
+    merged = {}
+    for l, s in zip(od.tensor.label, strides):
+        merged[l] = merged.get(l, 0) + s
+    big = 2**63 - 1
+    try:
+        first, rows, ws = oracle.piece_layout(od, start, extent)
+        if rows and (any(abs(s) > big for s in merged.values()) or
+                     sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big):
+            raise oracle.InvalidValue("row 5")
+        want = ("SUCCESS", "OK", -1, first, rows, ws, None, None)
+    except oracle.PieceRefused as x:
+        want = ("NOT_SUPPORTED", x.reason, x.mode, 0, 0, 0, tuple(x.start), tuple(x.extent))
+        if any(abs(s) > big for s in merged.values()) or \
+                sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big:
+            want = ("INVALID_VALUE",)
+    except oracle.InvalidValue:
+        want = ("INVALID_VALUE",)
+    except oracle.NotSupported:
+        want = ("NOT_SUPPORTED", "PACK", -1, 0, 0, 0, None, None)
+    bad_pack = False
+    try:
+        oracle._piece_parent(od, None)
+    except (oracle.InvalidValue, oracle.NotSupported):
+        bad_pack = True
+    # The C call itself: every output field, and the legal box written only for a refused piece.
+    n, arg = len(extent), host._PackArg(p)
+    V = C.c_int64 * n
+    r, ls, le = host._PieceLayout(C.sizeof(host._PieceLayout)), V(*[-9] * n), V(*[-9] * n)
+    pc = host._Piece(C.sizeof(host._Piece), n, V(*start), V(*extent), V(*strides))
+    st = host.load().lib.imd_pack_piece_layout(C.byref(arg.d), C.byref(pc), C.byref(r), ls, le)
+    full = want if len(want) > 1 else (want[0], "PACK" if bad_pack else "INVALID", -1, 0, 0, 0, None, None)
+    raw = (host.STATUS[st], host.PIECE_REASONS[r.reason], r.mode, r.first_row, r.rows, r.ws_bytes) + \
+        tuple(None if list(x) == [-9] * n else tuple(x) for x in (ls, le))
+    if raw != full or r.status != st:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: C call {raw}, oracle {full}")
+    try:
+        r = host.pack_piece_layout(p, start, extent, strides)
+        got = (r.status, r.reason, r.mode, r.first_row, r.rows, r.ws_bytes, r.legal_start, r.legal_extent)
+    except host.ImmerdinkError as e:
+        got = (e.status,)
+    if got != want:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: {got}, oracle {want}")
+    kind = got[0] if len(got) == 1 else got[1] if got[1] != "OK" else "OK" if got[4] else "empty"
+    seen[kind] = seen.get(kind, 0) + 1
+
+
+def check_pieces(rng, cases):
+    """DESIGN §6b.12, imd_pack_piece_layout: every box of small packs, then random ones (repeated
+    labels, batches, both orders, empty pieces, ranges outside X, strides near the int64 limit)."""
+    seen = {}
+    for t in range(cases):
+        n = rng.randint(1, 5)
+        labels = [rng.choice(range(1, n + 1)) if rng.random() < 0.15 else d + 1 for d in range(n)]
+        ext = {l: rng.choice((1, 2, 3, 4) if t % 9 else (0, 1, 2, 5)) for l in labels}
+        extent = [ext[l] for l in labels]
+        order, stride, acc = rng.sample(range(n), n), [0] * n, 1
+        for d in order:
+            stride[d] = acc * rng.choice((1, 1, -1))
+            acc = acc * max(extent[d], 1) + rng.choice((0, 0, 2))
+        if rng.random() < 0.1:
+            stride[rng.randrange(n)] = rng.choice((0, 1))        # two elements may share an address
+        distinct = rng.sample(sorted(ext), len(ext))
+        K = distinct[:rng.randint(1, max(1, len(distinct) // 2))]
+        L = [l for l in distinct[len(K):] if rng.random() < 0.3]
+        R = [l for l in distinct if l not in K + L]
+        given = rng.random() < 0.5
+        p = host.PackSpec(host.Desc(tuple(extent), tuple(stride), tuple(labels)), rng.randint(2, 20),
+                          rng.choice(("RN", "TRUNC")), "GIVEN" if given else "AUTO", tuple(K), tuple(L),
+                          tuple(R) if given else ())
+        spans = [[(a, e) for a in range(x + 1) for e in range(x - a + 1)] for x in extent]
+        boxes = list(itertools.product(*spans)) if math.prod(map(len, spans)) <= 200 else \
+            [tuple(rng.choice(s) for s in spans) for _ in range(60)]
+        for bx in boxes:
+            at = dict(zip(labels, bx))
+            bx = [at[l] for l in labels] if rng.random() < 0.9 else list(bx)
+            if rng.random() < 0.02:
+                bx[rng.randrange(n)] = rng.choice(((-1, 1), (0, 6), (2**63 - 1, 1), (1, 2**63 - 1), (0, -1)))
+            st = [rng.choice((1, 3, -7, 0)) for _ in range(n)]
+            if rng.random() < 0.05:
+                st[rng.randrange(n)] = rng.choice((2**63 - 1, -2**63, 2**62, -2**62))
+            check_piece(p, [a for a, _ in bx], [e for _, e in bx], st, f"pieces[{t}]", seen)
+    missing = {"OK", "empty", "CUTS_K", "NOT_A_RUN", "PACK", "INVALID_VALUE"} - set(seen)
+    if missing:
+        raise Fail(f"pieces: no case of {missing}")
+
+
 def spec_packed_expect(descs, opts, packing):
     """(status, reason, roles, view) of a packed plan from the oracle (lower_packed, Plan)."""
     N, g, rnd, mode, vec = opts
@@ -754,6 +843,7 @@ def suite_host(args):
     check_kl_strided(direct)
     check_kl_starved(direct)
     # Random descriptors and options; every 4th also with packed operands (DESIGN §6b).
+    check_pieces(random.Random(82), args.cases // 10)
     packed_seen = {}
     for t in range(args.cases):
         descs, opts = random_descs(rng), random_opts(rng)
@@ -2290,6 +2380,244 @@ def suite_calib_errors(cal, lib_path):
     return n + 8
 
 
+def sm90_expect(th, descs, ext, N, g, pack_b=False):
+    """Issue 23 (DESIGN §6c.11), written from the text and not from perf.cpp: the encode and GEMM
+    phases of a two-operand GEMM C[j + n i (+ batch)] with descs = (A, B) in the GEMM's roles, each
+    (along_rows, direct). Returns {phase: ns} and whether an mma.sync phase is expected."""
+    S = 132
+    b, m, n, k = ext
+    k_hat, n_hat = -(-k // 64) * 64, -(-n // 16) * 16
+    out, mma = {}, False
+    for x, (rows, (along, direct)) in enumerate(zip((m, n), descs)):
+        if x == 1 and pack_b:
+            continue
+        tk = 512 if along else min(4096, max(64, 2 ** math.ceil(math.log2(k_hat))))
+        nc, per = -(-k_hat // tk), S * (2 if -(-k_hat // tk) <= 2 else 1)
+        blocks = -(-(b * rows) // (4096 // tk))  # one pivot: no radix in these shapes
+        slots = -(-blocks // per) * per * 4096 * nc
+        out["KL A" if x == 0 else "KL B"] = slots * (th["slot"] + th["slot_mod"] * min(g, N) + (
+            0 if direct else th["reread"] * max(nc - 2, 0) / nc))
+    gemm = 0.0
+    for g0 in range(0, N, g):
+        z = min(g, N - g0) * b
+        for k0 in range(0, k_hat, 131008):
+            kc = min(131008, k_hat - k0)
+            tm, tn, kt = -(-m // 128), -(-n_hat // 256), -(-kc // 128)
+            w = tm * tn * z / S
+            gain = -(1.98 + w * (-0.45 - 0.53 * kt))
+            fast = (min(m, n_hat) >= 256 and kc >= 128 and tm * tn * z >= (0.5 if kt > 1 else 8) * S and
+                    gain >= max(0.75, 0.10 * 1.13 * w * kt) and not (pack_b and n != n_hat))
+            if fast:
+                gemm += -(-(tm + tm % 2) * tn * z // S) * (th["wave"] + th["wave_k"] * kc)
+            mma |= not fast
+    out["K4 gemm"] = gemm
+    return out, mma
+
+
+def suite_perf_sm90(cal):
+    """Issue 23 (DESIGN §6c.11, host API 17): the optional sm90 class, the H200 table, its choice by
+    card, the encode and GEMM terms against sm90_expect, and the marks."""
+    count = 0
+    h200, marks = host.Calibration.for_device((9, 0), 132, "NVIDIA H200")
+    with open(os.path.join(ROOT, "src/host/calib/h200_sm90.calib")) as f:
+        text = f.read()
+    if h200.format() != text or bytes(host.Calibration.parse(text)._raw) != bytes(h200._raw):
+        raise Fail("the H200 table is not its canonical text, or does not round trip")
+    if marks != {"APPROXIMATE"} or not h200.has_sm90 or h200.meta["gpu"] != "NVIDIA H200":
+        raise Fail(f"for_device(H200): {marks}")
+    rebuilt = host.Calibration.from_values(h200.meta, h200.params, extra=h200.extra)
+    if rebuilt.format() != text:
+        raise Fail("from_values of the H200 table")
+    # (1) which table a card gets
+    for cc, sms, name, hopper, want in (
+            ((9, 0), 132, "NVIDIA H100 80GB HBM3", True, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 132, "NVIDIA H200 NVL", True, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H200", True, {"APPROXIMATE", "OTHER_CARD"}),
+            ((8, 9), 128, "NVIDIA GeForce RTX 4090", False, set()),
+            ((8, 9), 80, "NVIDIA GeForce RTX 4080", False, {"OTHER_CARD"}),
+            ((12, 0), 170, "NVIDIA GeForce RTX 5090", False, {"OTHER_CARD"})):
+        c, mk = host.Calibration.for_device(cc, sms, name)
+        if mk != want or c.format() != (text if hopper else cal.format()):
+            raise Fail(f"for_device({name}): {mk}")
+        count += 1
+    try:
+        host.Calibration.for_device((7, 5), 72, "TITAN RTX")
+        raise Fail("for_device accepted compute capability 7.5")
+    except host.ImmerdinkError:
+        pass
+    # (2) grammar: all keys or none, format 2 only, rates that must be > 0
+    L = h200._lib.lib
+    keys = [f"sm90.{n}" for n in host.PERF_SM90_PARAMS] + ["sm90.kernels", "band.sm90"]
+    if [L.imd_perf_param_name(15, j) for j in range(6)] != \
+            [n.encode() for n in host.PERF_SM90_PARAMS] + [None] or \
+            [L.imd_perf_class_name(i) for i in range(12, 17)] != [None, None, None, b"sm90", None]:
+        raise Fail("names of the sm90 class")
+    lines = text.splitlines(keepends=True)
+    for key in keys:
+        line = next(ln for ln in lines if ln.startswith(key + " = "))
+        wrong = [("".join(ln for ln in lines if ln != line), "MISSING_KEY"), (text + line, "REPEATED_KEY"),
+                 (text.replace(line, f"{key} = -1\n"), "VALUE"),
+                 (cal.format() + line, "MISSING_KEY")]
+        if key in ("sm90.wave_k", "sm90.slot"):
+            wrong.append((text.replace(line, f"{key} = 0\n"), "VALUE"))
+        for t, reason in wrong:
+            try:
+                host.Calibration.parse(t)
+            except host.CalibrationError as e:
+                if reason not in str(e.reason) or e.key != key and t != cal.format() + line:
+                    raise Fail(f"{key}: {e.reason} {e.key}, want {reason}")
+                count += 1
+                continue
+            raise Fail(f"accepted a calibration with a wrong {key}")
+    with open(os.path.join(ROOT, "tests/data/perf_calib_v6_format1.calib")) as f:
+        v6 = f.read()
+    try:
+        host.Calibration.parse(v6 + "sm90.slot = 1\n")
+        raise Fail("sm90.slot accepted in format 1")
+    except host.CalibrationError as e:
+        if "FORMAT2_KEY" not in str(e.reason):
+            raise Fail(f"sm90.slot in format 1: {e.reason}")
+    if any(k.startswith("sm90") or k == "band.sm90" for k in {**cal.params, **cal.extra}):
+        raise Fail("the default calibration has sm90 keys")
+    # (3) encode and GEMM against the transcription: both layouts of each operand, batches, groups,
+    # K chunks, a packed right operand
+    th = {n: h200.params[f"sm90.{n}"] for n in host.PERF_SM90_PARAMS}
+    rng = random.Random(23)
+    seen = set()
+    for it in range(400):
+        m, n = rng.randint(1100, 9000), rng.randint(1100, 9000)
+        k1, k2 = rng.choice(((32, 40), (40, 100), (64, 200), (96, 400), (200, 700)))
+        b = rng.choice((1, 1, 1, 3))
+        k, N = k1 * k2, rng.choice((6, 8, 14))
+        g = rng.choice((N, N, 4))
+        ops, kinds = [], []
+        for rows in (m, n):  # labels 0 batch, 1 i / 2 j, 3 and 4 the K pair (3 fastest)
+            kind = rng.choice(("direct", "split", "along"))
+            if kind == "direct":
+                st = {"k1": 1, "k2": k1, "r": k, "b": k * rows}
+            elif kind == "split":
+                st = {"k1": 1, "r": k1, "k2": k1 * rows, "b": k * rows}
+            else:
+                st = {"r": 1, "k1": rows, "k2": rows * k1, "b": k * rows}
+            ops.append(st)
+            kinds.append((kind == "along", kind == "direct"))
+        A = host.Desc((b, m, k1, k2), tuple(ops[0][q] for q in ("b", "r", "k1", "k2")), (0, 1, 3, 4))
+        B = host.Desc((b, n, k1, k2), tuple(ops[1][q] for q in ("b", "r", "k1", "k2")), (0, 2, 3, 4))
+        Cd = host.Desc((b, m, n), (m * n, n, 1), (0, 1, 2))
+        if b == 1:
+            A, B, Cd = (host.Desc(d[0][1:], d[1][1:], d[2][1:]) for d in
+                        ((x.extent, x.stride, x.label) for x in (A, B, Cd)))
+        lw = host.lowering((A, B, Cd), N=N, g=g)
+        if (lw.swapped, lw.m, lw.n, lw.k, lw.b) != (False, m, n, k, b):
+            raise Fail(f"sm90 test shape: {lw}")
+        pack_b = rng.random() < 0.25
+        packing = None
+        if pack_b:
+            packing = (None, host.pack_desc_for((A, B, Cd), N=N, g=g, operand=1))
+        p = host.predict((A, B, Cd), N=N, g=g, calib=h200, packing=packing)
+        if p.status != "SUCCESS":
+            raise Fail(f"sm90 test: {p.status}")
+        want, mma = sm90_expect(th, kinds, (b, m, n, k), N, g, pack_b)
+        # operands read across long or few rows take K1 + K2 (klstrided, klstarve): no KL phase
+        for name, ns in want.items():
+            got = sum(q.time_s for q in p.phases if q.name == name and q.cls == "sm90") * 1e9
+            x = {"KL A": 0, "KL B": 1}.get(name)
+            if x is not None and not any(q.name == name for q in p.phases):
+                rows, nc = (m, n)[x], -(-(-(-k // 64) * 64) // 512)
+                if not (kinds[x][0] and (nc >= 64 or nc >= 4 and 2 * -(-b * rows // 8) <= 132)):
+                    raise Fail(f"sm90: no {name} phase for {kinds} {(b, m, n, k)}")
+                seen.add("K1")
+                continue
+            if not close(got, ns, 1e-12):
+                raise Fail(f"sm90 {name}: {got} ns, want {ns}; {kinds} {(b, m, n, k, N, g, pack_b)}")
+        if any(q.cls.startswith("k4_") for q in p.phases) != mma:
+            raise Fail(f"sm90: mma.sync phase for {(b, m, n, k, N, g, pack_b)}")
+        # (4) marks
+        mk = host.perf_marks(p, calib=h200)
+        measured = not any(q.cls == "pack" or q.cls.startswith("k4_") for q in p.phases)
+        if mk != ({"APPROXIMATE"} if measured else {"APPROXIMATE", "NOT_MEASURED"}):
+            raise Fail(f"sm90 marks {mk}")
+        seen |= {"mma" if mma else "wgmma", "groups" if g < N else "all", "pack" if pack_b else "inline"}
+        count += 1
+    # K chunks, and small shapes that the wgmma kernel does not serve
+    for (b, m, n, k), N in (((1, 4096, 4096, 300000), 8), ((1, 2048, 1536, 131008), 14), ((1, 1200, 128, 4096), 8),
+                            ((1, 4096, 4096, 64 * 2047 + 1), 8)):
+        d = (host.Desc((m, k), (k, 1), (1, 3)), host.Desc((n, k), (k, 1), (2, 3)), host.Desc((m, n), (n, 1), (1, 2)))
+        p = host.predict(d, N=N, calib=h200)
+        want, mma = sm90_expect(th, [(False, True)] * 2, (b, m, n, k), N, N)
+        for name, ns in want.items():
+            got = sum(q.time_s for q in p.phases if q.name == name and q.cls == "sm90") * 1e9
+            if not close(got, ns, 1e-12):
+                raise Fail(f"sm90 {name} {(m, n, k)}: {got}, want {ns}")
+        if any(q.cls.startswith("k4_") for q in p.phases) != mma:
+            raise Fail(f"sm90: mma.sync phase for {(m, n, k)}")
+        # a forced K4 configuration is the mma.sync kernel
+        f = host.predict(d, N=N, calib=h200, k4_config=0)
+        if {q.cls for q in f.phases if q.name == "K4 gemm"} != {"k4_128x256"}:
+            raise Fail("sm90: a forced K4 configuration")
+        count += 2
+    if not {"mma", "wgmma", "groups", "all", "pack", "inline", "K1"} <= seen:
+        raise Fail(f"sm90: cases not covered, only {seen}")
+    # (5) imd_pack: the same term with every modulus; a split operand costs more than a contiguous one
+    rows, k1, k2 = 2000, 64, 200
+    t = {}
+    for kind, st in (("direct", (k1 * k2, 1, k1)), ("split", (k1, 1, k1 * rows))):
+        q = host.predict_pack(host.PackSpec(host.Desc((rows, k1, k2), st, (1, 3, 4)), 8, contracted=(3, 4)), calib=h200)
+        want = sm90_expect(th, [(False, kind == "direct")] * 2, (1, rows, rows, k1 * k2), 8, 8)[0]["KL A"]
+        t[kind] = q.phase("pack KL").time_s * 1e9
+        if q.phase("pack KL").cls != "sm90" or not close(t[kind], want, 1e-12):
+            raise Fail(f"sm90 pack {kind}: {t[kind]}, want {want}")
+    if not t["split"] > 1.2 * t["direct"]:
+        raise Fail("sm90 pack: layouts not told apart")
+    # (6) another kernel set predicts the same and is marked
+    old = host.Calibration.parse(text.replace("sm90.kernels = 1\n", "sm90.kernels = 0\n"))
+    if host.perf_marks(calib=old) != {"APPROXIMATE", "OTHER_KERNELS"} or host.perf_marks() or \
+            host.predict(d, N=8, calib=old) != host.predict(d, N=8, calib=h200):
+        raise Fail("sm90.kernels mismatch")
+    # (7) the phases that use another card's rates are marked; K0 alone does not count
+    for kw in (dict(mode="DIRECT"), dict(alpha_zero=True), dict(k4_config=0)):
+        if "NOT_MEASURED" not in host.perf_marks(host.predict(d, N=8, calib=h200, **kw), calib=h200):
+            raise Fail(f"sm90: {kw} not marked NOT_MEASURED")
+    # (8) the keys shared with the other classes act on the sm90 phases too
+    def with_keys(**kv):
+        return host.Calibration.from_values(h200.meta, h200.params, extra={**h200.extra, **{
+            k.replace("__", "."): v for k, v in kv.items()}})
+    d2 = (host.Desc((1500, 2000), (2000, 1), (1, 3)), host.Desc((1500, 2000), (2000, 1), (2, 3)),
+          host.Desc((1500, 1500), (1500, 1), (1, 2)))
+    kl = {}
+    for drop in (0.0, 1.0):
+        c = with_keys(warm__l2_bytes=1e9, warm__l2byte=1e-4, warm__kl_drop=drop)
+        kl[drop] = [host.predict(d2, N=8, calib=c, cache=s).phase("KL A").time_s for s in ("COLD", "REPEAT")]
+    if not (kl[0.0][1] < kl[0.0][0] and kl[1.0][1] == kl[1.0][0] == kl[0.0][0]):
+        raise Fail(f"sm90: warm.kl_drop {kl}")
+    pw = with_keys(power__cap_w=560.0, power__clock_eff_mhz=1980.0, power__clock_min_mhz=1200.0, power__alu_pj=5.0)
+    ps = host.PackSpec(host.Desc((2000, 12800), (12800, 1), (1, 3)), 8, contracted=(3,))
+    if not host.predict_pack(ps, calib=pw).power_w > 0:
+        raise Fail("sm90: no encode energy")
+    # (9) hand-built structs: what is accepted can be written and read back
+    def accepted(change):
+        c = host.Calibration.parse(text)
+        change(c._raw)
+        try:
+            t = c.format()
+        except host.ImmerdinkError:
+            return False
+        return bytes(host.Calibration.parse(t)._raw) == bytes(c._raw)
+    f1 = host.Calibration.parse(text)
+    f1._raw.format = 1
+    if host.predict(d, N=8, calib=f1).status != "INVALID_VALUE":
+        raise Fail("sm90 rates accepted in a format-1 struct")
+    if not accepted(lambda r: setattr(r, "sm90_kernels", 1000000)):
+        raise Fail("sm90_kernels = 1000000 does not round trip")
+    for what, change in (("kernels", lambda r: setattr(r, "sm90_kernels", 1000001)),
+                         ("format 1", lambda r: setattr(r, "format", 1)),
+                         ("band", lambda r: r.band_class[15].__setitem__(0, 0.0)),
+                         ("rate", lambda r: r.param.__setitem__(94, -1.0))):
+        if accepted(change):
+            raise Fail(f"sm90: accepted a struct with a wrong {what}")
+    return count + 15
+
+
 def suite_perf(args):
     host.load(args.host_lib)
     os.environ["IMMERDINK_HOST_LIB"] = args.host_lib
@@ -2606,6 +2934,9 @@ def suite_perf(args):
     if args.verbose:
         print(f"  ok  v1.18: {n_v118} checks (seven optional keys, grammar, CLEAN / REPEAT cache "
               f"terms, S with planes, boost clock, busy power, DRAM energy, v12 view)")
+    n_sm90 = suite_perf_sm90(cal)  # DESIGN §6c.11 (host API 17, the H100 / H200 time model)
+    if args.verbose:
+        print(f"  ok  sm90 class and H200 table: {n_sm90} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
     n_v120 = suite_perf_v120(cal)  # DESIGN v1.20 §6c.10 (kl.chain)
     if args.verbose:

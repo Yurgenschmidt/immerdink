@@ -61,6 +61,17 @@ class Operand(C.Structure):
 ORDER_AUTO, ORDER_GIVEN = 0, 1
 
 
+class Piece(C.Structure):
+    """imd_piece_t (DESIGN §6b.12)."""
+    _fields_ = [("struct_size", C.c_uint32), ("rank", C.c_int32), ("start", C.POINTER(C.c_int64)),
+                ("extent", C.POINTER(C.c_int64)), ("stride", C.POINTER(C.c_int64))]
+
+
+def make_piece(start, extent, stride):
+    V = C.c_int64 * max(len(extent), 1)
+    return Piece(C.sizeof(Piece), len(extent), V(*start), V(*extent), V(*stride))
+
+
 def make_pack_desc(od):
     """An imd_pack_desc_t of an oracle.PackDesc (arrays kept alive on the struct)."""
     t = make_tensor(od.tensor.extent, od.tensor.stride, od.tensor.label)
@@ -118,7 +129,11 @@ class Library:
                                           C.c_size_t, C.c_void_p]
         L.imd_workspace_size_packed.argtypes = [C.POINTER(Tensor)] * 3 + \
             [C.POINTER(Options), C.c_void_p, C.POINTER(C.c_size_t)]
+        L.imd_pack_begin.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p]
+        L.imd_pack_piece.argtypes = [C.c_void_p, C.POINTER(Piece), C.c_void_p, C.c_void_p, C.c_size_t,
+                                     C.c_void_p, C.c_size_t, C.c_void_p]
         for f in ("imd_pack_create", "imd_pack_destroy", "imd_pack_bytes", "imd_pack",
+                  "imd_pack_begin", "imd_pack_piece",
                   "imd_plan_create_packed", "imd_contract_packed", "imd_workspace_size_packed"):
             getattr(L, f).restype = C.c_int
         self._handle = None
@@ -527,6 +542,14 @@ class Library:
 
     def pack(self, pack, X, packed, packed_bytes, ws, ws_bytes, stream=None):
         return STATUS[self.lib.imd_pack(pack, X, packed, packed_bytes, ws, ws_bytes, stream)]
+
+    def pack_begin(self, pack, packed, packed_bytes, stream=None):
+        return STATUS[self.lib.imd_pack_begin(pack, packed, packed_bytes, stream)]
+
+    def pack_piece(self, pack, piece, X, packed, packed_bytes, ws, ws_bytes, stream=None):
+        """piece: make_piece(...) or None."""
+        return STATUS[self.lib.imd_pack_piece(pack, C.byref(piece) if piece is not None else None, X,
+                                              packed, packed_bytes, ws, ws_bytes, stream)]
 
     def plan_create_packed(self, A, B, Cc, N, packA, packB, g=0, rounding=RN, mode=EMULATE,
                            vec=VEC_GENERATE, k4_tune=0):

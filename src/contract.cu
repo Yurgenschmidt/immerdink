@@ -2238,7 +2238,7 @@ void launch_kl_kb(int kb, unsigned grid, cudaStream_t stream, const LargeArgs& a
   if ((kb & kKlWarp) == 0) kb &= ~kKlF64;  // klf64 takes klwarp's per-row sigma
   // klcs (issue 21 task 20): only the sm_90 long-row kernel with klwarp + the direct loads + klf64 has the twin
   if (!(E == 4 && W == 2) || (kb & 7) != (kKlWarp | kKlLoad | kKlF64)) kb &= 7;
-  if constexpr ((kSeqSupported & kSeqKl) == 0) kb = 0;
+  if constexpr ((kSeqSupported & kSeqKl) == 0) kb &= kKlWarp;  // only a piece of a pack asks for it there (KlPiece)
 #ifdef IMD_BUILD_TEST_HOOKS
   test_note_kl_launch(E, kb);
 #endif
@@ -2255,13 +2255,28 @@ void launch_kl_kb(int kb, unsigned grid, cudaStream_t stream, const LargeArgs& a
     if constexpr (E == 4 && W == 2) {  // klcs (8) on Kb 7
       if (kb == 15) { kl_scale_pack<E, W, S, 15><<<grid, T, 0, stream>>>(a); return; }
     }
+  } else if (kb == kKlWarp) {
+    kl_scale_pack<E, W, S, 1><<<grid, T, 0, stream>>>(a);
+    return;
   }
   kl_scale_pack<E, W, S, 0><<<grid, T, 0, stream>>>(a);
 }
 
-// KL for operand x of the plan (DESIGN v1.6 §4): tile height and grid.
+// Issue 82 (DESIGN §6b.12): KL on a piece of a pack. The klwarp kernels take the launch's row and tile
+// counts from the host (D, n_d, tiles, nc), so b and rows_pad only give them the distance between
+// planes, b rows_pad k_hat, and the place of row (lambda, r), lambda rows_pad + r; and they zero rows
+// only if rows_pad > rows. With these two values both are the whole pack's, and no kernel is new.
+// A legal piece has one batch (lambda = 0), or all rows of each of its batches.
+struct KlPiece {
+  int64_t b, rows_pad;
+};
+KlPiece kl_piece(const ExecPlan& whole, const ExecPlan& p) {
+  return p.b == 1 ? KlPiece{whole.b * whole.m, 1} : KlPiece{whole.b, whole.m};
+}
+
+// KL for operand x of the plan (DESIGN v1.6 §4): tile height and grid. piece: see KlPiece.
 imd_status_t launch_kl(const ExecPlan& p, int x, const Operand& op, int16_t* sigma, uint8_t* flag,
-                       int8_t* R, cudaStream_t stream) {
+                       int8_t* R, cudaStream_t stream, const KlPiece* piece = nullptr) {
   LargeArgs a{};
   a.op = op;
   a.b = p.b, a.k = p.k, a.k_hat = p.k_hat;
@@ -2306,6 +2321,10 @@ imd_status_t launch_kl(const ExecPlan& p, int x, const Operand& op, int16_t* sig
     // klf64: the filter's constants are exact doubles for k_hat < 2^50 (numerics.cuh largest_u_filtered); beyond, the exact passes
     if ((kb & kKlF64) != 0 && p.k_hat >= (int64_t{1} << 50)) kb &= ~kKlF64;
     shape16 = seq_kl_shape(sb) && L.values == 8;
+  }
+  if (piece != nullptr) {
+    kb |= kKlWarp;
+    a.b = piece->b, a.rows_pad = piece->rows_pad;
   }
   a.D = p.b * op.rows / a.radix, a.nc = L.nc, a.tiles = L.tiles, a.n_d = L.tiles / a.radix;
   a.plane = a.b * a.rows_pad * a.k_hat;
@@ -2748,13 +2767,42 @@ K0Args<Cap> kp_args(const ExecPlan& p, int64_t* vec) {
 static_assert(kVecClass[0] == 0 && kVecClass[1] == 2 && kVecClass[2] == 3,
               "sub-vectors 0-2 are A's rows (I), k-bar (K) and batches (L)");
 
+// imd_pack_begin: the flags (2) with the gap after them, the gap after sig, the tail with the last gap.
+// The flag region and the tail start and end at multiples of 16 bytes.
+__global__ void __launch_bounds__(kThreads)
+    kp_begin(uint8_t* packed, uint64_t sig_end, uint64_t flag_lo, uint64_t flag_end, uint64_t res_lo,
+             uint64_t t_lo, uint64_t t_hi) {
+  const uint64_t gt = blockIdx.x * uint64_t{blockDim.x} + threadIdx.x;
+  const uint64_t gs = uint64_t{gridDim.x} * blockDim.x;
+  for (uint64_t i = sig_end + gt; i < flag_lo; i += gs) packed[i] = 0;
+  for (uint64_t i = flag_lo + kVec * gt; i < res_lo; i += kVec * gs) {
+    if (i + kVec <= flag_end) {
+      constexpr unsigned w = kFlagNeverPacked * 0x01010101u;
+      *reinterpret_cast<uint4*>(packed + i) = make_uint4(w, w, w, w);
+    } else {
+      for (uint64_t j = i; j < i + kVec; ++j) packed[j] = j < flag_end ? kFlagNeverPacked : 0;
+    }
+  }
+  for (uint64_t i = t_lo + kVec * gt; i < t_hi; i += kVec * gs)
+    *reinterpret_cast<uint4*>(packed + i) = make_uint4(0, 0, 0, 0);
+}
+
+uint64_t planes_end_of(const ExecPlan& p, const PackLayout& pl) {
+  return pl.offset[kPackRes] + static_cast<uint64_t>(p.N) * static_cast<uint64_t>(p.b * p.m * p.k_hat);
+}
+
+// layout = nullptr (a piece): only the vectors.
 template <int Cap>
-imd_status_t launch_kp_prep(const ExecPlan& p, const PackLayout& pl, uint8_t* packed,
+imd_status_t launch_kp_prep(const ExecPlan& p, const PackLayout* layout, uint8_t* packed,
                             int64_t* vec, cudaStream_t stream) {
+  if (layout == nullptr) {
+    kp_prep<Cap><<<blocks_for(p.vec_count), kThreads, 0, stream>>>(kp_args<Cap>(p, vec), packed, 0, 0, 0, 0, 0, 0);
+    return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
+  }
+  const PackLayout& pl = *layout;
   const uint64_t sig_end = pl.offset[kPackSig] + pl.bytes[kPackSig];
   const uint64_t flag_end = pl.offset[kPackFlag] + pl.bytes[kPackFlag];
-  const uint64_t planes_end = pl.offset[kPackRes] + static_cast<uint64_t>(p.N) *
-                                                        static_cast<uint64_t>(p.b * p.m * p.k_hat);
+  const uint64_t planes_end = planes_end_of(p, pl);
   const int64_t work = std::max<int64_t>(
       p.vec_count, static_cast<int64_t>((pl.total - planes_end) / kVec));
   kp_prep<Cap><<<blocks_for(work), kThreads, 0, stream>>>(
@@ -2777,8 +2825,8 @@ imd_status_t enqueue_pack(const ExecPlan& p, const PackLayout& pl, const double*
   auto* out = static_cast<uint8_t*>(packed);
   auto* vec = static_cast<int64_t*>(ws);
   const imd_status_t st = p.vec_desc.modes.size() <= static_cast<size_t>(kK0SmallModes)
-                              ? launch_kp_prep<kK0SmallModes>(p, pl, out, vec, stream)
-                              : launch_kp_prep<kK0MaxModes>(p, pl, out, vec, stream);
+                              ? launch_kp_prep<kK0SmallModes>(p, &pl, out, vec, stream)
+                              : launch_kp_prep<kK0MaxModes>(p, &pl, out, vec, stream);
   if (st != IMD_STATUS_SUCCESS) return st;
   IMD_PROF(stream, "pack prep");
   const Operand op{X, vec + p.m + p.k, vec, vec + p.m, p.m};  // v_bat, v_row, v_k, rows = r
@@ -2787,6 +2835,38 @@ imd_status_t enqueue_pack(const ExecPlan& p, const PackLayout& pl, const double*
                                         reinterpret_cast<int8_t*>(out + pl.offset[kPackRes]), stream);
       s2 != IMD_STATUS_SUCCESS)
     return s2;
+  IMD_PROF(stream, "pack KL");
+  return IMD_STATUS_SUCCESS;
+}
+
+imd_status_t enqueue_pack_begin(const ExecPlan& p, const PackLayout& pl, void* packed, cudaStream_t stream) {
+  if (pl.total == 0) return IMD_STATUS_SUCCESS;
+  const uint64_t flag_lo = pl.offset[kPackFlag], res_lo = pl.offset[kPackRes], t_lo = planes_end_of(p, pl);
+  const uint64_t work = std::max({(res_lo - flag_lo) / kVec, (pl.total - t_lo) / kVec, uint64_t{1}});
+  kp_begin<<<blocks_for(static_cast<int64_t>(work)), kThreads, 0, stream>>>(
+      static_cast<uint8_t*>(packed), pl.offset[kPackSig] + pl.bytes[kPackSig], flag_lo,
+      flag_lo + pl.bytes[kPackFlag], res_lo, t_lo, pl.total);
+  IMD_PROF(stream, "pack begin");
+  return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
+}
+
+imd_status_t enqueue_pack_piece(const ExecPlan& whole, const PackLayout& pl, const ExecPlan& p,
+                                int64_t first_row, const double* X, void* packed, void* ws,
+                                cudaStream_t stream) {
+  auto* out = static_cast<uint8_t*>(packed);
+  auto* vec = static_cast<int64_t*>(ws);
+  const imd_status_t st = p.vec_desc.modes.size() <= static_cast<size_t>(kK0SmallModes)
+                              ? launch_kp_prep<kK0SmallModes>(p, nullptr, out, vec, stream)
+                              : launch_kp_prep<kK0MaxModes>(p, nullptr, out, vec, stream);
+  if (st != IMD_STATUS_SUCCESS) return st;
+  IMD_PROF(stream, "pack prep");
+  const Operand op{X, vec + p.m + p.k, vec, vec + p.m, p.m};
+  const KlPiece piece = kl_piece(whole, p);
+  const imd_status_t s2 =
+      launch_kl(p, 0, op, reinterpret_cast<int16_t*>(out + pl.offset[kPackSig]) + first_row,
+                out + pl.offset[kPackFlag] + first_row,
+                reinterpret_cast<int8_t*>(out + pl.offset[kPackRes]) + first_row * p.k_hat, stream, &piece);
+  if (s2 != IMD_STATUS_SUCCESS) return s2;
   IMD_PROF(stream, "pack KL");
   return IMD_STATUS_SUCCESS;
 }
@@ -2904,6 +2984,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 14: return k5f_versions<true, true>(binary, ptx);    // issue 21 k5ro: the FP64-finish twins of 12 and 13 (same module)
     case 15: return k5f_versions<false, true>(binary, ptx);
     case 16: return versions_of(k5_nan, binary, ptx);   // issue 82: NaN for flagged outputs of a packed call
+    case 17: return versions_of(kp_begin, binary, ptx);  // issue 82: imd_pack_begin
     default: return cudaErrorInvalidValue;
   }
 }

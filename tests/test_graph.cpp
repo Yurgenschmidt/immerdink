@@ -116,10 +116,25 @@ void run(const char* name, std::vector<int64_t> eA, std::vector<int32_t> lA, std
 // `which`: bit 0 / 1 = pack the caller's A / B. `drop` (DESIGN §6b.12): the graph overwrites the
 // packed operands' FP64 memory right after the packs, and the contraction gets data = NULL for
 // them; the outputs that are not finite in the plain call are then NaN.
+// DESIGN §6b.12: begin, then X (a matrix, rows along mode `kept`) in three pieces, cut inside and read
+// from X itself, all with one workspace (stream order).
+imd_status_t pack_in_pieces(imd_pack_t pack, const std::vector<int64_t>& e, const std::vector<int64_t>& s, int kept,
+                            const double* X, void* packed, size_t pb, void* ws, size_t wb, cudaStream_t stream) {
+  imd_status_t st = imd_pack_begin(pack, packed, pb, stream);
+  const int64_t cut[4] = {0, e[kept] / 3, e[kept] - 7, e[kept]};
+  for (int i = 2; i >= 0 && st == IMD_STATUS_SUCCESS; --i) {
+    int64_t start[2] = {0, 0}, extent[2] = {e[0], e[1]};
+    start[kept] = cut[i], extent[kept] = cut[i + 1] - cut[i];
+    const imd_piece_t p = {sizeof p, 2, start, extent, s.data()};
+    st = imd_pack_piece(pack, &p, X + cut[i] * s[kept], packed, pb, ws, wb, stream);
+  }
+  return st;
+}
+
 void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> lA,
                 std::vector<int64_t> eB, std::vector<int32_t> lB, std::vector<int64_t> eC,
                 std::vector<int32_t> lC, int N, int g, int which, int vec, imd_handle_t h,
-                bool drop = false) {
+                bool drop = false, bool pieces = false) {
   const auto sA = dense(eA), sB = dense(eB), sC = dense(eC);
   const imd_tensor_t A{int32_t(eA.size()), eA.data(), sA.data(), lA.data()};
   const imd_tensor_t B{int32_t(eB.size()), eB.data(), sB.data(), lB.data()};
@@ -174,7 +189,9 @@ void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> 
   imd_status_t st[3] = {IMD_STATUS_SUCCESS, IMD_STATUS_SUCCESS, IMD_STATUS_SUCCESS};
   CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal) == cudaSuccess);
   for (int x = 0; x < 2; ++x)
-    if (hp[x]) st[x] = imd_pack(hp[x], x == 0 ? dA : dB, dP[x], pb[x], dPw[x], pw[x], s);
+    if (hp[x])
+      st[x] = pieces ? pack_in_pieces(hp[x], x == 0 ? eA : eB, x == 0 ? sA : sB, x, x == 0 ? dA : dB, dP[x], pb[x], dPw[x], pw[x], s)
+                     : imd_pack(hp[x], x == 0 ? dA : dB, dP[x], pb[x], dPw[x], pw[x], s);
   if (dropA) CHECK(cudaMemsetAsync(dA, 0x3F, nA * 8, s) == cudaSuccess);  // other finite numbers
   if (dropB) CHECK(cudaMemsetAsync(dB, 0x3F, nB * 8, s) == cudaSuccess);
   st[2] = imd_contract_packed(packed, 1.0, &opA, &opB, 0.5, dC, ws, wsp, s);
@@ -205,7 +222,7 @@ void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> 
       ++g_failures;
     }
   }
-  std::printf("  ok  %s, vec_mode %d: imd_pack + imd_contract_packed captured, replayed twice, "
+  std::printf("  ok  %s, vec_mode %d: the packs + imd_contract_packed captured, replayed twice, "
               "bit-identical to imd_contract%s\n", name, vec, drop ? " (flagged outputs: NaN)" : "");
   cudaGraphExecDestroy(exec);
   cudaGraphDestroy(graph);
@@ -266,6 +283,8 @@ int main() {
                {700, 200}, {3, 2}, {300, 200}, {1, 2}, 14, 5, 1, vec, h, true);
     run_packed("packed A and B without their FP64 data, matrix 300x200x700 N=8", {300, 700}, {1, 3},
                {700, 200}, {3, 2}, {300, 200}, {1, 2}, 8, 0, 3, vec, h, true);
+    run_packed("A and B packed in pieces, without their FP64 data, matrix 300x200x700 N=8", {300, 700}, {1, 3},
+               {700, 200}, {3, 2}, {300, 200}, {1, 2}, 8, 0, 3, vec, h, true, true);
   }
   imd_destroy(h);
   if (const char* r = std::getenv("IMD_TEST_REQUIRE_K5FIN"); r != nullptr && std::atoi(r) != 0) {

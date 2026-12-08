@@ -70,6 +70,8 @@ IMD_HOST_INTERNAL imd_status_t lower(const imd_tensor_t& A, const imd_tensor_t& 
 bool descriptor_ok(const imd_tensor_t& t);
 bool tensor_empty(const imd_tensor_t& t);
 bool span_fits(const imd_tensor_t& t);
+// §5 row 4 of a non-empty tensor (extents and strides only): no two elements share an address.
+bool sorted_stride_rule(const imd_tensor_t& t);
 
 // The LabelInfo of a label (nullptr if absent).
 IMD_HOST_INTERNAL const LabelInfo* find_label(const Lowered& lw, int32_t label);

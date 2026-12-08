@@ -1,4 +1,4 @@
-# immerdink — design (v1.20)
+# immerdink — design (v1.22)
 
 This is the single source of truth for *what* v1 computes and *how*.
 - TLA+ specs in `spec/` check the claims marked **[spec: X]** (see `spec/README.md`).
@@ -102,7 +102,7 @@ before) is now the optional key `warm.kl_drop` (§6c.9), so a hand-built `imd_pe
 zero `param`.
 The change lists are at the end.
 v1.20 (§6h, issue 18, docs/NOTES-18.md) adds the device class, the table-set selection rule and the plan status on host API 14: what the library knows about the GPU it runs on, which fitted constants it uses for it, and whether it can run there at all. No semantic, layout, launch, pack-format or TLA+ change; results are bit-identical on every card that runs. Changed text is marked **[v1.20]**.
-v1.23 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.23]**. Packing an operand in pieces is **designed and not implemented**: the specification and the oracle have it, the library does not; marked **[v1.23, not implemented]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model.)
+v1.23 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.23]**. Packing an operand in pieces is implemented too, except its time prediction. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model.)
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -1944,6 +1944,8 @@ there is no budget option (BENCHMARKS "Residue-group size g" gives the speed sid
   `warm.kl_drop` (§6c.9), but `param[IMD_PERF_PARAM_KL_DROP_SLOT]` (= 95, the last of the 96
   slots, unused before) is now meaningful: a caller that builds an `imd_perf_calib_t` by hand
   must zero `param` (memset the struct), or a stray value in that slot is read as the key.
+  **[v1.22]** The same holds for slots 90 to 94, the optional class `sm90` (§6c.11): a stray
+  value there makes the struct invalid or selects the H100 / H200 model.
 - `imd_lowering_t` is versioned by `struct_size`: an older caller's smaller struct gets the
   fields it knows; a newer caller's larger struct keeps its unknown trailing fields
   untouched. Callers check `imd_host_api_version() >= ` the version they need.
@@ -2574,9 +2576,7 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
 
 ### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.23]
 
-**State.** Implemented: "Contracting without the data" below, flag value 2 included. Not
-implemented yet: the new functions (`begin`, pieces and their host queries), so no library call
-writes a 2 today.
+**State.** Implemented, except the time prediction of a piece (`imd_perf_predict_pack_piece`).
 
 **What and why.** `imd_pack` needs the whole FP64 operand X in GPU memory, and a contraction
 keeps needing it, because outputs that meet an Inf or NaN are recomputed from it. In the large
@@ -2591,7 +2591,7 @@ contracted elements of one combination of kept indices; σ is its power-of-two s
 stored length, k rounded up to 16 or 64. **K5** is the kernel that turns residues back into FP64
 outputs. An operand is **in-line** when the contraction encodes it itself, else **packed**.
 
-**Functions.** The header gets them when they are implemented.
+**Functions.**
 ```c
 /* immerdink_host.h */
 typedef struct {
@@ -2714,6 +2714,21 @@ does not detect that.
 
 The two device calls only launch kernels, as `imd_pack` does: no GPU allocation, no
 synchronization, and they can be captured in a CUDA graph (`begin` must be part of the replay).
+
+**How a piece runs on the GPU.** `imd_pack` encodes with the kernel KL (§4, one launch for σ, flags
+and all planes). A piece uses KL too, and no kernel was added or changed for it. The variant
+"klwarp" of KL takes its row and tile counts from the host. There the arguments `b` and `rows_pad`
+only set two things: the distance between planes, b·rows_pad·k̂, and the place of row r of batch λ,
+λ·rows_pad + r. A legal piece has a single batch (λ = 0) or all rows of each of its batches. So the
+host passes (b·r, 1) in the first case and (b, r) in the second, with b and r of the **whole** pack,
+and pointers to the piece's first row. Both give the pack's distance b·r·k̂, and KL's zeroing of
+padding rows (rows_pad > rows) never runs (`KlPiece`, src/contract.cu). The other KL variants compute
+the row count from `b`, so a piece always takes klwarp, also on the RTX 4090, where `imd_pack` does
+not. The packed bytes are the same. The read order, tile shape and direct loads follow the piece's
+own strides; the instruction-sequence set is the handle's. `begin` is a small kernel of its own
+(`kp_begin`).
+**[tests: `packed_pieces`, `packed_pieces_seq*`: every byte after `begin` and after each piece
+against the oracle; `host_python`: the query; `graph_capture`]**
 
 ## 6d. Python front end (ROADMAP B1) [v1.9]
 
@@ -4673,6 +4688,81 @@ its REPEAT prediction.
   CTAs, g, N); the C and Python clock-bound tables agree.
 
 ---
+
+### 6c.11 The H100 / H200 time model, class `sm90` **[v1.22, host API 17, issue 23; first table, approximate]**
+
+**What it is for.** The model above describes the RTX 4090. H100 and H200 run other code for the two largest parts of a
+call: the encode (KL: turning each FP64 operand into N planes of small integers) and the GEMM (K4: the INT8 matrix
+products, there with the `wgmma` instructions). With the 4090 table a planner cannot see that an operand stored as one
+contiguous run is encoded up to three times faster than a split one. This section adds the terms that show it.
+
+**The calibration decides.** Five optional parameters form the class `sm90` (`IMD_PERF_CLASS_SM90` = 15). A calibration
+that has them is predicted with the H100 / H200 kernel rules and the formulas below. A calibration without them predicts
+exactly what it did before, bit for bit. The class is not counted in `IMD_PERF_CLASS_COUNT`; 12 to 14 are kept free for
+the hardware GEMM mode (issue 75).
+
+**Formulas** (S = the calibration's SM count, 132; a *wave* is one block of work on every SM, and a partly filled wave
+takes as long as a full one):
+
+| phase | time |
+|---|---|
+| encode of one operand (KL, `imd_pack`) | `slots · (slot + slot_mod · g + reread · r)` |
+| GEMM launch served by `wgmma` | `waves · (wave + wave_k · k_c)` |
+
+- **Slots.** KL works on blocks of 4096 values, th rows × tk of k (§4 KL). A row takes `nc = ceil(k_hat / tk)` blocks.
+  `slots = W · S · o · 4096 · nc`, with `W = ceil(tiles / (S · o))` waves, `tiles` from `kl_launch` and o = 2 blocks per
+  SM for nc ≤ 2, else 1 (the occupancy entries `kl8`, `kl4`).
+- **Re-read.** r = 0 if the kernel loads the operand directly: its contracted indices form one run of stride 1
+  (`k_affine_of`, the test `launch_kl` uses). Otherwise every value is gathered on its own and `r = max(nc − 2, 0) / nc`,
+  the share of the row that is read again. The kernel also needs a 16-byte aligned operand for direct loads; the model
+  assumes it.
+- **GEMM waves.** `ceil(T / S)` with `T = 2 ceil(ceil(m / 128) / 2) · ceil(n_c / 256) · z_c`: output tiles of 128 × 256,
+  rows rounded to pairs, over the launch's columns n_c and batches z_c. k_c is the length of its K chunk.
+- **Which GEMM kernel.** `k4_wgmma_pick` decides per launch, as in `gemm_k4.cu`. Launches it does not serve use the
+  `k4_*` classes. A call can therefore have two phases named "K4 gemm", one per class: add them up. A request that
+  forces a K4 configuration is predicted with that `mma.sync` kernel, so do not feed a prediction's `k4_config` back.
+  The classes' DRAM term applies only if `wgmma` serves no launch of the call.
+- **Which encode kernel.** `fused_large` with `IMD_TABLE_SM90`. Operands it leaves to K1 + K2 keep the class `pack`.
+
+There is no clock term. Calls run at the 560 W limit at 1200 to 1500 MHz. With the measured clock the median error fell
+only from 4.0 to 2.5 %, and a prediction would first have to solve for the clock.
+
+**File keys** (format 2, all or none): `sm90.wave`, `sm90.wave_k`, `sm90.slot`, `sm90.slot_mod`, `sm90.reread` (ns per
+unit; `wave_k` and `slot` must be > 0), `sm90.kernels` and `band.sm90`. `sm90.kernels` names the kernel set the table was
+measured with. The library's own is `IMD_PERF_SM90_KERNELS`; **raise it with every change to the H100 / H200 encode or
+GEMM kernels that changes their speed.** `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
+hold it.
+
+**API (host API 17).**
+- `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: the H200 table for compute
+  capability 9.0, else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
+  calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
+- `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
+  `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
+  differs) and `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
+  K0's few microseconds do not set it). Nothing is refused: a marked prediction is more useful to a planner than none.
+- **Encode time for a given layout:** `imd_perf_predict_pack` of the operand with the strides in question, phase "pack
+  KL"; inside a contraction, the phases "KL A" and "KL B" of `imd_perf_predict`.
+
+**The H200 table** (`src/host/calib/h200_sm90.calib`). Encode, GEMM, CRT (`k5.byte`, `k5.op`) and short rows (`kf.byte`)
+are fitted to one H200 job. The `mma.sync` rates are those of the sm_90 tile table, measured on an H100 (NOTES-20). The
+fixed launch costs of CRT and short rows are the 4090's. K0, K1 + K2, DIRECT and the
+beta kernel were not measured: their rates are the 4090's, with memory and FP64 terms scaled by the data-sheet peaks. The
+occupancy entries are the 4090's too; only `kl8` and `kl4` matter here, and those are fixed by the kernels' launch bounds.
+
+Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median error 3.3 %, 90th percentile 6.3 %, worst
+8.2 %. The target for a first table is 10 % and 25 %. Known limits:
+- Some of these calls have the same shapes as the fit cases, and the block and tile rules were added after looking at the
+  data, so this is not a blind test. H100 has not been measured; it gets the H200 table, marked `OTHER_CARD`.
+- Predictions tend to be too short: 2 % on these calls, 9 % on 40 calls measured with an older library. The call band
+  covers both sets. Encodes of some ring contractions are up to 25 % short.
+- Calls below 1 ms have no measured error; their bands are a placeholder of 0.5 to 2. A gathered operand with one or two
+  blocks per row was not measured.
+
+**Tests.** `host_perf` checks the encode and GEMM phases against a transcription of this section on random shapes (both
+layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
+`host_perf_sm90` walks through every launch of random plans as `gemm_k4.cu` does and compares all features, bytes and
+counts.
 
 ## 6e. Hot-path planner queries from Python [v1.11]
 
@@ -7010,10 +7100,20 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Tests: `host_devices`, `device_kernel_sites`, `device_status`, `device_status_eager`; `tools/device_status_check.sh`
   (three builds on the 4090: native, PTX-only, foreign architecture).
 
+## v1.22 (§6c.11 the H100 / H200 time model; host API 17, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
+
+- v1.21 and host API 15 and 16 are kept for the hardware GEMM mode (issue 75).
+- The optional calibration class `sm90`, `imd_perf_calib_t.sm90_kernels` (was `reserved`), `IMD_PERF_SM90_KERNELS`,
+  `imd_perf_calib_for_device`, `imd_perf_marks`, `IMD_PERF_MARK_*`. No struct grows. Python: `Calibration.for_device`,
+  `perf_marks`, `PERF_MARKS`.
+- The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
+  included, predict bit for bit as in host API 14.
+
 ## v1.23 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07)
 
 - Implemented 2026-12-08: `imd_contract_packed` with `data = NULL` for a packed operand of an EMULATE plan, and NaN for
-  rows with flag 2. Not implemented: `imd_pack_begin`, `imd_pack_piece` and their host queries.
+  rows with flag 2; `imd_pack_begin`, `imd_pack_piece` and `imd_pack_piece_layout`. Not implemented:
+  `imd_perf_predict_pack_piece`.
 
 - Specification: new module `PackPieces`; `PackedOperand` (missing data, dropping X after the pack), `IndexMap`
   (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already
@@ -7024,4 +7124,4 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   without packs: no change.
 - No change to the packed format, the key, §3 or any existing call that is accepted today. New: two device functions, two
   host functions, `data = NULL` for a packed operand, and the flag value 2.
-- Open: the host API number. `dev` has 14 and the native FP64 branch 16; it is settled before this merges into `dev`.
+- Host API 18 (17 is the H100 / H200 time model, 15 and 16 the native FP64 branch).

@@ -34,6 +34,14 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
 // planes. SUCCESS or CUDA_ERROR (launch errors only; no sync, no allocation).
 imd_status_t enqueue_pack(const ExecPlan& p, const PackLayout& pl, const double* X, void* packed,
                           void* ws, cudaStream_t stream);
+// imd_pack_begin: every flag 2 (never packed), the gaps and the tail 0. `p`, `pl`: the pack's.
+imd_status_t enqueue_pack_begin(const ExecPlan& p, const PackLayout& pl, void* packed, cudaStream_t stream);
+// imd_pack_piece: `whole` and `pl` are the pack's; `p` is pack_exec of the piece's view (host/pack.hpp
+// PieceLowered) with the pack's seq and the piece's kl_lg_rows; first_row: the pack's row of the
+// piece's first one. Writes the piece's vectors into `ws`, then sigma, flags and planes of its rows.
+imd_status_t enqueue_pack_piece(const ExecPlan& whole, const PackLayout& pl, const ExecPlan& p,
+                                int64_t first_row, const double* X, void* packed, void* ws,
+                                cudaStream_t stream);
 // The KL tile height of imd_pack (a launch choice): reading along rows, rows of fewer than
 // 512 k-bar get taller tiles (up to 64 rows: whole short rows side by side); -1 = KL's rule.
 int32_t pack_kl_lg_rows(const ExecPlan& p);
@@ -53,7 +61,7 @@ cudaError_t kernel_occupancy_w(int32_t kernel, int32_t w, int32_t* out);
 cudaError_t kernel_versions(int32_t kernel, int32_t w, int32_t* binary, int32_t* ptx);
 // The same for the launches without an IMD_PERF_KERNEL_* id (index 0 .. kExtraKernels - 1; cudaErrorInvalidValue
 // beyond). Their failing_kernel id in imd_device_info_t is IMD_PERF_KERNEL_COUNT + index.
-constexpr int32_t kExtraKernels = 17;
+constexpr int32_t kExtraKernels = 18;
 cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx);
 
 // K0 (contract.cu): write the p.vec_count scatter vectors to `vec` from p.vec_desc, on

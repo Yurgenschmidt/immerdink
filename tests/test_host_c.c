@@ -262,6 +262,39 @@ int main(void) {
     CHECK(imd_pack_layout(&d, &pl) == IMD_STATUS_SUCCESS);
     CHECK(pl.format == IMD_PACK_FORMAT_A64 && pl.k_hat == 1024 && pl.res.offset == 512 &&
           pl.res.bytes == 29696 && pl.pack_bytes == 30208);
+    { /* §6b.12: the size rules of the piece structs (host API 18) */
+      const int64_t start[1] = {0}, stride[1] = {-2};
+      struct {
+        imd_piece_t p;
+        uint64_t later;
+      } in;
+      struct {
+        imd_piece_layout_t l;
+        uint64_t later;
+      } out;
+      CHECK(IMD_HOST_API_VERSION >= 18 && sizeof(imd_piece_t) == 32 && sizeof(imd_piece_layout_t) == 40);
+      memset(&in, 0, sizeof in);
+      memset(&out, 0xA5, sizeof out);
+      in.p.struct_size = sizeof in, in.p.rank = 1;
+      in.p.start = start, in.p.extent = ex, in.p.stride = stride;
+      out.l.struct_size = sizeof out; /* a later caller: the fields this library knows, no more */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_SUCCESS);
+      CHECK(out.l.status == 0 && out.l.reason == IMD_PIECE_OK && out.l.mode == -1 && out.l.first_row == 0 &&
+            out.l.rows == 1 && out.l.ws_bytes == pl.pack_ws_bytes && out.later == 0xA5A5A5A5A5A5A5A5u);
+      in.later = 1; /* a field this library does not know is set */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_NOT_SUPPORTED &&
+            out.l.reason == IMD_PIECE_INVALID && out.l.rows == 0);
+      in.p.struct_size = sizeof in.p; /* not part of the struct */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_SUCCESS);
+      in.p.struct_size = sizeof in.p - 1;
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      in.p.struct_size = sizeof in.p;
+      CHECK(imd_pack_piece_layout(&d, NULL, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_pack_piece_layout(NULL, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_pack_piece_layout(&d, &in.p, NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      out.l.struct_size = sizeof out.l - 1, out.l.rows = 7;
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE && out.l.rows == 7);
+    }
   }
   /* The test hook forces A (16 or 64; 0 = AUTO; anything else: 1, nothing changed). */
   CHECK(imd_test_set_k_align(32) == 1 && imd_test_set_k_align(64) == 0);
@@ -784,6 +817,47 @@ int main(void) {
             imd_perf_calib_error_name(IMD_PERF_CALIB_ERR_COUNT) == NULL &&
             imd_perf_calib_error_name(-1) == NULL);
 #undef PARSE_EX
+    }
+    /* host API 17 (DESIGN §6c.11): the table of a card, its marks, the optional class sm90 */
+    {
+      static imd_perf_calib_t hc;
+      static char ht[16700];
+      imd_device_class_t card;
+      size_t hn = 0;
+      int32_t mk = -1;
+      imd_perf_calib_error_t e;
+      memset(&card, 0, sizeof card);
+      card.struct_size = sizeof card, card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
+      strcpy(card.name, "NVIDIA H200");
+      memset(&hc, 0x5a, sizeof hc);
+      hc.struct_size = sizeof hc;
+      CHECK(IMD_HOST_API_VERSION >= 17 && offsetof(imd_perf_calib_t, sm90_kernels) == 12);
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
+            mk == IMD_PERF_MARK_APPROXIMATE && hc.sm90_kernels == IMD_PERF_SM90_KERNELS &&
+            hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0 &&
+            hc.param[IMD_PERF_PARAM_KL_DROP_SLOT] == 0);
+      CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
+      CHECK(imd_perf_marks(NULL, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+      CHECK(imd_perf_marks(NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_perf_calib_for_device(NULL, &hc, &mk) == IMD_STATUS_INVALID_VALUE &&
+            imd_perf_calib_for_device(&card, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
+      /* a version-6 struct cannot hold the class: refused by the parser, not folded */
+      CHECK(imd_perf_calib_format(&hc, ht, sizeof ht, &hn) == IMD_STATUS_SUCCESS);
+      memset(&e, 0, sizeof e);
+      e.struct_size = sizeof e;
+      hc.struct_size = (uint32_t)offsetof(imd_perf_calib_t, kernel);
+      CHECK(imd_perf_calib_parse_ex(ht, hn, &hc, &e) == IMD_STATUS_INVALID_VALUE &&
+            e.reason == IMD_PERF_CALIB_ERR_ARGUMENT);
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_INVALID_VALUE);
+      /* a hand-built struct with part of the class is not a calibration */
+      hc.struct_size = sizeof hc;
+      CHECK(imd_perf_calib_parse_ex(ht, hn, &hc, &e) == IMD_STATUS_SUCCESS);
+      hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 2] = 0;
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
+      CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_SM90), "sm90") == 0 &&
+            strcmp(imd_perf_param_name(IMD_PERF_CLASS_SM90, 4), "reread") == 0 &&
+            imd_perf_param_name(IMD_PERF_CLASS_SM90, 5) == NULL);
     }
     CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_KL), "kl") == 0);
     CHECK(strcmp(imd_perf_param_name(IMD_PERF_CLASS_K4_64x64, 3), "mac3") == 0);

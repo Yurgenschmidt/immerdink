@@ -27,7 +27,7 @@ extern "C" {
 
 /* Version of the host query API (§6a "ABI stability"). It grows by one whenever a function
  * or a trailing struct field is added; nothing that exists changes meaning or layout. */
-#define IMD_HOST_API_VERSION 14 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 18 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -64,7 +64,15 @@ extern "C" {
                                   14: device classes and per-GPU table sets (issue 18, docs/NOTES-18.md):
                                       imd_device_class_t, imd_device_select, imd_device_select_rows,
                                       imd_kernel_code_kind, imd_plan_status_of, *_name functions,
-                                      IMD_TABLE_*, imd_lowering_t table_id (v7) */
+                                      IMD_TABLE_*, imd_lowering_t table_id (v7);
+                                  15, 16: reserved for the hardware GEMM mode (issue 75);
+                                  17: the H100 / H200 time model (§6c.11, issue 23):
+                                      IMD_PERF_CLASS_SM90 (optional calibration keys sm90.*,
+                                      band.sm90), imd_perf_calib_t sm90_kernels (was reserved),
+                                      imd_perf_calib_for_device, imd_perf_marks,
+                                      IMD_PERF_MARK_*;
+                                  18: packing in pieces (§6b.12, issue 82): imd_piece_t,
+                                      imd_pack_piece_layout, IMD_PIECE_* */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -272,8 +280,8 @@ IMD_API imd_status_t imd_lowering(const imd_tensor_t* A, const imd_tensor_t* B,
  * k_hat = ceil(k)_16; format 2, host API 9: k_hat = ceil(k)_64; a pack's format is that of
  * its k, 2 iff k > 96, §4b):
  *   sig   int16 sigma of row (lambda, rho) at index lambda r + rho
- *   flag  u8 flag, same index: 0 finite, 1 the row holds an Inf or NaN (2, never packed, is
- *         reserved for packing in pieces, DESIGN §6b.12; a contraction gives NaN for it)
+ *   flag  u8 flag, same index: 0 finite, 1 the row holds an Inf or NaN, 2 never packed (set by
+ *         imd_pack_begin until a piece fills the row; a contraction gives NaN for it)
  *   res   int8 residue of plane l, row (lambda, rho), k-bar at l b r k_hat + (lambda r + rho)
  *         k_hat + k-bar; zero K padding; a zeroed tail of (ceil(r)_16 - r) k_hat bytes
  * regions at 256-aligned offsets, every byte written (gaps 0). imd_pack (immerdink.h) writes
@@ -366,6 +374,46 @@ typedef struct {
  * promise (a caller sizing imd_pack's workspace once takes the maximum over its N). */
 IMD_API imd_status_t imd_pack_layout(const imd_pack_desc_t* desc, imd_pack_layout_t* out);
 
+/* ---- Packing in pieces (host API 18, DESIGN §6b.12) ---------------------------------------
+ * A pack can be filled piece by piece (imd_pack_begin, then imd_pack_piece per piece, in
+ * immerdink.h), so that X never has to be in GPU memory as a whole. A row is all contracted
+ * elements of one combination of X's other indices. A piece is a box of X that holds complete
+ * rows which are consecutive in the pack: every contracted mode complete; of the other labels,
+ * listed in the pack's order (rows, then batch, first fastest, without extent 1), complete ones,
+ * then at most one range, then single indices. Modes that share a label have the same range. */
+typedef struct {
+  uint32_t struct_size;  /* sizeof(imd_piece_t) as the caller compiled it                   */
+  int32_t rank;          /* the rank of the pack descriptor's tensor X                      */
+  const int64_t* start;  /* [rank] first index per mode of X                                */
+  const int64_t* extent; /* [rank] length per mode; a 0 makes the piece empty (legal)       */
+  const int64_t* stride; /* [rank] elements, any sign: the piece's own FP64 buffer          */
+} imd_piece_t;
+enum { IMD_PIECE_OK = 0,
+       IMD_PIECE_INVALID = 1,   /* an argument, a range, or an overflow of the piece's strides */
+       IMD_PIECE_CUTS_K = 2,    /* a contracted mode is not complete                           */
+       IMD_PIECE_NOT_A_RUN = 3, /* the piece's rows are not consecutive in the pack            */
+       IMD_PIECE_PACK = 4       /* the pack descriptor is refused: by imd_pack_layout, or because
+                                   X's strides break C's rule (§5 row 4: every element has its
+                                   own address; repeated labels merged)                        */ };
+typedef struct {
+  uint32_t struct_size; /* in: sizeof(imd_piece_layout_t) as the caller compiled it         */
+  int32_t status;       /* as returned                                                      */
+  int32_t reason;       /* IMD_PIECE_*                                                      */
+  int32_t mode;         /* CUTS_K, NOT_A_RUN: a mode of X that must be complete; else -1    */
+  int64_t first_row;    /* the rows lambda r + rho of the pack that the piece fills:        */
+  int64_t rows;         /*   [first_row, first_row + rows); 0, 0 for an empty piece         */
+  uint64_t ws_bytes;    /* the workspace imd_pack_piece needs; 0 for an empty piece         */
+} imd_piece_layout_t;
+/* Is the piece legal, which rows does it fill, and what workspace does it need? SUCCESS;
+ * INVALID_VALUE (PIECE_INVALID, PIECE_PACK); NOT_SUPPORTED (CUTS_K, NOT_A_RUN; PIECE_PACK for
+ * imd_pack_layout's NOT_SUPPORTED; non-zero bytes of `piece` beyond the size this version knows).
+ * legal_start, legal_extent: NULL, or arrays of rank entries; for CUTS_K and NOT_A_RUN they get the
+ * smallest legal piece that contains the request, otherwise they are not written. `out` (required)
+ * is written unless it is NULL or its struct_size is below this version's. */
+IMD_API imd_status_t imd_pack_piece_layout(const imd_pack_desc_t* desc, const imd_piece_t* piece,
+                                           imd_piece_layout_t* out, int64_t* legal_start,
+                                           int64_t* legal_extent);
+
 /* GIVEN descriptor of operand `operand` (0 = the caller's A, 1 = B) with exactly the classes
  * and canonical orders the unpacked plan of (A, B, C, options) uses: a pack made from it
  * reproduces that contraction bit for bit (flagged outputs included). out->struct_size must
@@ -455,7 +503,14 @@ enum {
   IMD_PERF_CLASS_DIRECT = 9,     /* (direct) native FP64: launch, byte, flop, chain         */
   IMD_PERF_CLASS_BETA = 10,      /* (beta) C <- beta C: launch, byte, chain                 */
   IMD_PERF_CLASS_CALL = 11,      /* (call) per-call correction: call, launch (may be < 0)   */
-  IMD_PERF_CLASS_COUNT = 12
+  IMD_PERF_CLASS_COUNT = 12,     /* the classes every calibration has                        */
+  /* Host API 17 (§6c.11), past the count, optional: (sm90) the H100 / H200 kernels. GEMM with the
+     wgmma instructions: wave (per wave of tiles and K chunk), wave_k (per wave and unit of k).
+     Encode of long rows (KL, imd_pack): slot (per value slot of whole waves of blocks), slot_mod
+     (per slot and modulus), reread (per slot of a gathered operand that is read again). A phase
+     uses the GEMM features or the encode features; the others are 0. A calibration with these
+     keys is predicted with the H100 / H200 kernel rules, one without them as before.            */
+  IMD_PERF_CLASS_SM90 = 15
 };
 /* Phases (imd_perf_phase_name: the tags of imd_bench's per-phase profile). */
 enum {
@@ -534,7 +589,8 @@ typedef struct {
   uint32_t struct_size;           /* sizeof(imd_perf_calib_t) as the caller compiled it     */
   int32_t format;                 /* IMD_PERF_CALIB_FORMAT                                  */
   int32_t sm_count;               /* SMs of the calibrated GPU (the K4 rule and round model) */
-  int32_t reserved;               /* 0                                                      */
+  int32_t sm90_kernels;           /* host API 17 (was reserved, 0): the IMD_PERF_SM90_KERNELS of the
+                                     library the sm90 class was measured with; unused without it */
   double peak_dram_bytes_per_s;   /* datasheet DRAM bandwidth                               */
   double peak_int8_ops_per_s;     /* datasheet dense int8 tensor-core ops                   */
   double peak_fp64_flops_per_s;   /* datasheet FP64 flops                                   */
@@ -609,6 +665,24 @@ typedef struct {
  * version-6-sized struct receives the degraded format-1 view (see above); pass NULL to the
  * imd_perf_* functions instead to use the full calibration (parsed once, no copy). */
 IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
+/* Host API 17 (DESIGN §6c.11). The version of the H100 / H200 encode and GEMM kernels as far as
+ * their speed goes: raised by every change that makes a measured table out of date. */
+#define IMD_PERF_SM90_KERNELS 1 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86) */
+/* What to know about a table or a prediction (bits). A marked prediction is still a prediction:
+ * nothing is refused. */
+enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
+       IMD_PERF_MARK_OTHER_CARD = 2,    /* the table was measured on another card               */
+       IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
+       IMD_PERF_MARK_NOT_MEASURED = 8   /* with the sm90 class: a phase of class pack, k4_*, direct
+                                           or beta, whose rates come from another card (K0's few
+                                           microseconds do not set it)                          */ };
+/* The shipped table for a card: the H200 table for compute capability 9.0 (H100, H200), else the
+ * default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
+ * functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or
+ * for an out whose struct_size is below host API 17's. */
+struct imd_device_class_s;
+IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* device,
+                                               imd_perf_calib_t* out, int32_t* marks);
 /* Parse calibration text (format 1 or 2: "key = value" lines, '#' comments; every key of the
  * format required, no unknown or repeated key; format 2 adds the chain parameters and the
  * kernel., power., warm. and band. keys, DESIGN §6c.2; format 1 is migrated: built-in
@@ -773,6 +847,12 @@ IMD_API imd_status_t imd_perf_predict_pack(const imd_pack_desc_t* desc,
                                            const imd_perf_request_t* request,
                                            const imd_perf_calib_t* calib, imd_perf_t* out);
 
+/* Host API 17 (DESIGN §6c.11): the marks of a prediction made with `calib` (NULL: the default one):
+ * APPROXIMATE, OTHER_KERNELS and NOT_MEASURED. prediction NULL: those of the calibration alone.
+ * OTHER_CARD comes from imd_perf_calib_for_device only. */
+IMD_API imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* prediction,
+                                    int32_t* marks);
+
 /* Ranking (§6c.3). Masks: */
 enum { IMD_PERF_VEC_GENERATE = 1, IMD_PERF_VEC_RESIDENT = 2 };
 enum { IMD_PERF_PACK_NONE = 1, IMD_PERF_PACK_A = 2, IMD_PERF_PACK_B = 4, IMD_PERF_PACK_AB = 8 };
@@ -805,7 +885,8 @@ typedef struct {
   int32_t packed;            /* bit 0 / bit 1: the caller's A / B packed (imd_pack_desc_for) */
   int32_t status;            /* plan-time status (imd_lowering / imd_lowering_packed)        */
   int32_t feasible;          /* 1: SUCCESS and total_bytes <= budget                         */
-  int32_t k4_config;         /* predicted K4 configuration                                   */
+  int32_t k4_config;         /* predicted K4 configuration (sm90 class: that of the mma.sync
+                                launches, if any; a request that forces it has no wgmma)     */
   int32_t dispatch;          /* IMD_DISPATCH_*                                               */
   double time_s;             /* the rank key: contract_s + pack_s / reuse                    */
   double contract_s;         /* imd_perf_predict                                             */
@@ -938,7 +1019,7 @@ IMD_API imd_status_t imd_err_min_moduli(const imd_tensor_t* A, const imd_tensor_
  * and a pure function of its arguments, so any card can be simulated. The device API
  * (immerdink.h imd_device_info, imd_plan_info) fills the class from the CUDA runtime and
  * applies these functions. */
-typedef struct {
+typedef struct imd_device_class_s {
   uint32_t struct_size;      /* in: sizeof(imd_device_class_t)                              */
   int32_t cc_major, cc_minor; /* compute capability                                         */
   int32_t sm_count;

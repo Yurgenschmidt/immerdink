@@ -50,8 +50,6 @@ bool tensor_empty(const imd_tensor_t& t) {
   return false;
 }
 
-namespace {
-
 // §5 row 4, for a non-empty tensor: over the modes with extent > 1 sorted by |stride|
 // (ties in mode order), |s_(t)| > sum_{u<t} |s_(u)| (e_(u) - 1). spec/IndexMap.tla
 // StrideRule. The prefix sum saturates at 2^64, where the rule has already failed.
@@ -72,8 +70,6 @@ bool sorted_stride_rule(const imd_tensor_t& t) {
   }
   return true;
 }
-
-}  // namespace
 
 // §5 row 5: the element span sum_d |s_d| (e_d - 1) of a non-empty tensor fits int64.
 bool span_fits(const imd_tensor_t& t) {
