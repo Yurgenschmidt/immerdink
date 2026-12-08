@@ -193,7 +193,8 @@ Hence all three stay off outside sm_90 until a class has its own data, and on sm
 * The Hopper dynamic split does not exist yet (that is what the timers are for); the section shares above are a 4090 illustration.
 * klload with nc = 2 re-reads chunk 1 from global memory twice more (L1 / L2); keeping it in registers would cost 16 registers and spill at the 64-register bound. Only the
   8192 duel can tell whether that matters; `nc <= 2` was kept in the rule so that the case is measured rather than excluded.
-* klload does not apply to an operand read along rows (k not unit stride) or to a `v_k` vector K class (several fused K modes): they take the gather as before.
+* klload does not apply to an operand read along rows (k not unit stride) or whose K modes do not form one run of stride 1: they take the gather as before. (Until issue 21's
+  "Direct loads per operand", docs/NOTES-21.md, the K class of BOTH operands together had to be one fused mode.)
   An operand whose base pointer is not 16-byte aligned takes the gather (host check); an operand with an odd row offset or pitch takes the per-element direct path
   for those rows (still no gather).
 * The performance model (`imd_prof_kernel_occupancy`, `kl_launch`) describes the baseline instances; the new instances are not modelled.

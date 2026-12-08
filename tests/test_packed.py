@@ -402,6 +402,10 @@ def suite_packed(lib, cuda, verbose):
         which=both, order="auto", N=9, nonfinite=True)
     run("long k, 520-row B (KL along rows)", T([3, 2100], [I, K]), T([2100, 520], [K, J]), T([3, 520], [I, J]),
         which=both, order="auto", N=9)
+    # rows of more than two KL chunks (k_hat > 8192, k contiguous): imd_pack's long-row kernel (E = 4; with sm_90's pack bits, set 57271, Kb 15)
+    for N_long in (8, 14):
+        run(f"k = 8300 (KL long rows), N={N_long}", T([3, 8300], [I, K]), T([2, 8300], [J, K]), T([3, 2], [I, J]),
+            which="AB", order="auto", N=N_long, nonfinite=True)
     # m = n = 1, b = 3300, g = N = 20: 66000 batches (the K4 batch split) over pack planes
     run("kl,kl->l (b=3300)", T([3, 3300], [K, L]), T([3, 3300], [K, L]), T([3300], [L]),
         which="AB", order="auto", N=20, kind="uniform")

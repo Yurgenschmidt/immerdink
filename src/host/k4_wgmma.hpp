@@ -69,7 +69,7 @@ struct K4WgmmaLaunch {
 
 struct K4WgmmaPick {
   int variant = -1;                // -1: not served (the mma.sync K4 runs this launch)
-  int32_t swizzle = 1;             // CUTLASS scheduler max_swizzle_size (power of two)
+  int32_t swizzle = 1;             // scheduler max_swizzle_size (power of two): the widest strip of clusters
   int32_t raster = kRasterHeuristic;
   const char* why = "";            // the reason a launch is not served (tests, benchmark records)
 };
@@ -96,7 +96,7 @@ constexpr const char* k4_wgmma_illegal(const K4WgmmaLaunch& L) {
   if (L.a % 16 != 0 || L.b % 16 != 0) return "operand base not 16-byte aligned";
   if (L.w % 16 != 0 || L.plane_w % 16 != 0 || L.plane_w < L.m * L.n_hat) return "W base or plane stride";
   const int64_t tm = (L.m + kK4WgmmaTileM - 1) / kK4WgmmaTileM, tn = (L.nc + kK4WgmmaTileN - 1) / kK4WgmmaTileN;
-  if (tm * tn * L.zc > INT32_MAX) return "tile count beyond int32";
+  if ((tm + tm % 2) * tn * L.zc > INT32_MAX) return "tile count beyond int32";  // whole 2 x 1 clusters
   return nullptr;
 }
 
@@ -159,7 +159,8 @@ constexpr K4WgmmaEstimate k4_wgmma_estimate(const K4WgmmaLaunch& L, const K4Wgmm
 
 // The tile / scheduler choice. Scheduler arguments are set explicitly (R2: at 8192^3 the default scheduler cost the 128x256 kernels 27 %
 // on H100): tiles per batch >= 1024 (8192^2 has 2048, 4096^2 has 512) -> swizzle 8, raster AlongN; below -> CUTLASS's default (swizzle 1,
-// heuristic), which R2 measured at 4096^3. 2x1 cluster, queried persistent grid.
+// heuristic), which R2 measured at 4096^3. 2x1 cluster, queried persistent grid. `swizzle` is the widest strip of the tile order
+// (host/k4_tile_order.hpp): the library's kernels do not round the tile grid up to it as CUTLASS's scheduler does.
 constexpr int64_t kK4WgmmaSwizzleTiles = 1024;
 constexpr K4WgmmaPick k4_wgmma_pick(const K4WgmmaLaunch& L, bool force, int32_t table_id = IMD_TABLE_SM90) {
   K4WgmmaPick p;

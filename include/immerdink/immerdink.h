@@ -74,7 +74,9 @@ IMD_API imd_status_t imd_contract(imd_plan_t plan, double alpha, const double* A
 typedef struct imd_pack_s* imd_pack_t; /* immutable host object: the key and the layout */
 
 /* imd_pack_layout's statuses (immerdink_host.h); ALLOC_FAILED (the host object). Copies the
- * descriptor (O(rank)); no device work. The handle is immutable: any number of threads may
+ * descriptor (O(rank)); no device work. The device current at this call selects the kernels
+ * imd_pack runs (speed only: the packed bytes are the same on every device), so create the
+ * handle on the device that will pack. The handle is immutable: any number of threads may
  * pass it to imd_pack, imd_plan_create_packed and imd_contract_packed concurrently; it may
  * be destroyed once every call that was passed it has returned (no GPU work reads it). */
 IMD_API imd_status_t imd_pack_create(imd_handle_t handle, const imd_pack_desc_t* desc,

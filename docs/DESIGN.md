@@ -717,7 +717,7 @@ K5 crt      (unchanged)
 KL_x        per row tile (th rows × all of k̂; th·tk = 4096 FP64, tk = pow2 ≤ 4096; a row
             spans nc = ⌈k̂/tk⌉ chunks of tk): ONE CTA owns whole rows
   pass 1    chunks c = 0..nc−1 gathered through the scatter vectors (ws.vec or the plan's
-            copy; h·stride when the K class is one fused mode) into shared memory, coalesced
+            copy; h·stride when the operand's K modes form one run) into shared memory, coalesced
             as in K2/K3; per thread E consecutive k̄ of one row (E = 8 with 512 threads, 2
             CTAs per SM, for nc ≤ 2; E = 4 with 1024 threads, 1 CTA per SM, for nc > 2):
             flag, γ; chunk 0 kept in registers, chunk nc−1 stays in shared memory
