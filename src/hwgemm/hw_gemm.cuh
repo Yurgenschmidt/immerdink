@@ -172,9 +172,10 @@ imd_status_t hw_dispatch_layouts(const HwNorm& c, cudaStream_t stream) {
   // (j * ld + h) = ColumnMajor k x n; COL (j + h * ld) = RowMajor k x n. KXY: X = A's
   // CUTLASS layout, Y = B's (R = RowMajor, C = ColumnMajor).
   constexpr int64_t kMaxGrid = 65535;
-  // Column chunks of 65535 * 64 (a multiple of every tile's N, and <= 65535 tiles of each):
-  // the same count for every tile, so the planner reports the launches without the tile.
-  static_assert(KRR::kTileN % 64 == 0, "tile N must divide the column chunk");
+  // Column chunks of 65535 * 64 (<= 65535 tiles of every width; each launch gets its own n, so
+  // a chunk need not be a multiple of the tile): the same count for every tile, so the planner
+  // reports the launches without the tile.
+  static_assert(KRR::kTileN >= 64, "a column chunk must fit 65535 tiles");
   constexpr int64_t col_chunk = kMaxGrid * 64;
   for (int64_t z0 = 0; z0 < c.b; z0 += kMaxGrid) {
     const int64_t nb = c.b - z0 < kMaxGrid ? c.b - z0 : kMaxGrid;

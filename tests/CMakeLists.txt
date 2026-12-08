@@ -273,6 +273,13 @@ target_link_libraries(test_graph PRIVATE immerdink CUDA::cudart imd_warnings)
 add_test(NAME graph_capture COMMAND test_graph)
 set_tests_properties(graph_capture PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
+# DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers. A case that does not fit the
+# card's free memory is skipped and counted (all of them fit 80 GB; two shapes fit 24 GB); skipped as a test only when no large case fits.
+add_executable(test_hwgemm_sizes test_hwgemm_sizes.cu)
+target_link_libraries(test_hwgemm_sizes PRIVATE immerdink CUDA::cudart)
+add_test(NAME hwgemm_sizes COMMAND test_hwgemm_sizes)
+set_tests_properties(hwgemm_sizes PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900 SKIP_RETURN_CODE 77)
+
 # LD_PRELOAD counter of CUDA runtime allocations: imd_contract must allocate nothing (M3).
 add_library(imd_alloc_shim SHARED alloc_shim.c)
 target_include_directories(imd_alloc_shim PRIVATE ${CUDAToolkit_INCLUDE_DIRS})

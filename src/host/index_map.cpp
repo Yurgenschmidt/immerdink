@@ -383,7 +383,7 @@ HwView hw_view(const Lowered& lw) {
 }
 
 bool hw_dims_ok(const Lowered& lw, int64_t slab) {
-  return lw.m <= kInt32Max && lw.n <= kInt32Max && (slab > 0 ? slab : lw.k) <= kInt32Max;
+  return lw.m <= kHwMaxMN && lw.n <= kHwMaxMN && (slab > 0 ? slab : lw.k) <= kHwMaxK;
 }
 
 }  // namespace imd::detail

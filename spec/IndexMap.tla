@@ -273,8 +273,8 @@ CONSTANTS
     MustCover,       \* names of coverage descriptors (defined in MC) that
                      \*   this model must enumerate AND accept (ASSUME in MC)
     Execs,           \* set of execute-time argument records (see XDef)
-    GemmMax,         \* CUTLASS GemmCoord limit on m and nh; HWGEMM: m, n
-                     \*   and k (real 2^31 - 1)
+    GemmMax,         \* CUTLASS GemmCoord limit on m and nh (real 2^31 - 1);
+                     \*   HWGEMM: m, n (real 2^31 - 128) and k (real 2^31 - 16)
     AlignWS,         \* workspace region alignment (real 256 bytes)
     Packing,         \* D1: the caller's operands packed: "none" | "A" | "B" | "AB"
     PackEnum         \* D1: the packs enumerated: "plan" (the plan's classes,

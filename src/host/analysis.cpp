@@ -153,11 +153,9 @@ imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B, const imd_ten
   if (hw_runs(out->options, lw)) {
     const int64_t slab = hw_slab_len(out->options.k_slab, lw.k);  // §6i.3: one GEMM's K extent
     if (!hw_dims_ok(lw, slab)) return IMD_STATUS_INVALID_VALUE;
+    // (with both operands packed the K extent is ceil(slab)_16: within the same limit)
+    static_assert(kHwMaxK % kHwQ == 0);
     out->hw = hw_view(lw);
-    // §6i.6: with both operands packed the GEMM's K extent is k_hat = ceil(slab)_16
-    if (!out->hw.acc[0].affine && !out->hw.acc[1].affine &&
-        (slab + kHwQ - 1) / kHwQ * kHwQ > INT32_MAX)
-      return IMD_STATUS_INVALID_VALUE;
   }
   const auto layout = mode_layout(*out, 0);
   if (!layout) return IMD_STATUS_INVALID_VALUE;

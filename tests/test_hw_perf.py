@@ -197,6 +197,15 @@ def test_rank(lib):
                                   k_slab=L + 16, lib=lib)
         check(L % 16 == 0 and fits[0].total_bytes <= budget and fits[0].feasible and
               nxt + fits[0].plan_device_bytes > budget, f"fit slab {L}")
+    # FIT_SLAB above the one-GEMM limit (k > 2^31 - 16: only slabs run), A packed and fully
+    # affine: the planner still offers a slab, and one within the limit
+    big = dict(i=2, j=3, k=(1 << 31) + 40)
+    for what, st in (("packed", ([3, 7], None, None)), ("affine", None)):
+        fit = host.rank("ik,jk->ij", big, strides=st, N=[8], g=[8], lib=lib, modes=("HWGEMM",),
+                        budget=1 << 40, fit_slab=True)
+        ok = [c for c in fit if c.status == "SUCCESS"]
+        check(ok and all(c.hw_slab == (1 << 31) - 16 and c.hw_slabs == 2 and c.feasible for c in ok),
+              f"fit slab, k > 2^31, {what}: {[(c.status, c.k_slab, c.hw_slab) for c in fit]}")
     # base mode HWGEMM, modes not given: HWGEMM alone
     only = host.rank("ik,jk->ij", ext, mode="HWGEMM", **kw)
     check({c.mode for c in only} == {"HWGEMM"}, "base mode HWGEMM")
