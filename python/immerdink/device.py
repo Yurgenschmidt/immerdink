@@ -442,7 +442,8 @@ class Pack:
             raise ValueError(f"{self!r} is closed")
         s, dev, fn = stream_handle(stream), self.handle.device, self.lib.lib.imd_pack_begin
         if isinstance(out, PackedBuffer):
-            rec, rows = self.record, self.layout.b * self.layout.r
+            rec, lay = self.record, self.layout
+            rows = lay.b * lay.r if lay.pack_bytes else 0   # k = 0: an empty pack, no piece has rows
             po, no = out._resolve("packed buffer", True, s, dev)
             with out._lock:
                 st = fn(self._h, po, no, s)

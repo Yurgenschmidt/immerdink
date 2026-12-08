@@ -53,7 +53,7 @@ This note is the contract between immerdink and its main caller, the planner ehr
 - Same rows sent twice: allowed if the second is ordered after the first; the last one counts. Overlapping pieces running at the same time are a caller error.
 - The FP64 buffer and the workspace of a piece may be reused once that piece's work on its stream has finished: later work on the same stream, or an event recorded after the call.
 - The caller must order `begin` before the pieces of its fill, `begin` and all pieces before any contraction that reads the pack, and every earlier call on the packed buffer before the next `begin`. The last rule includes the pieces of a fill that was given up. **The library does not detect a violation, and the result can be a wrong finite number.**
-- The C library keeps no record of which pieces arrived. In Python, a `PackedBuffer` does: it refuses to contract an incomplete pack, and it refuses a refill without `begin`. Raw pointers are not checked.
+- The C library keeps no record of which pieces arrived. In Python, a `PackedBuffer` does: it refuses to contract an incomplete pack. It also refuses a refill without `begin`, but only once a contraction was given the complete pack (or after `imd_pack`). Before that, a new piece looks like a repeated one, so call `begin` yourself after giving up a fill. Raw pointers are not checked.
 
 **6. Inf and NaN without the FP64 data.** Passing `data = NULL` is the opt-in. Outputs whose A row or B column is flagged become NaN; all others keep exactly the bits of the call with data. No status reports this, because the call returns before the GPU runs. To find out, check the result or a norm. To find the cause, read the pack's flag bytes, one per row at a public offset: 0 good, 1 held Inf or NaN, 2 never packed. An in-line operand that is flagged in the same output also leads to NaN. `data = NULL` is refused where the FP64 is always needed: in-line operands, and plans that run in native FP64.
 
@@ -80,7 +80,7 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 ## Finding a broken order
 
 - On one stream, the GPU runs the calls in program order, so a contraction issued before the last piece gives NaN. Wrong finite numbers come from work that overlaps (several streams, or a copy on another stream that refills a piece buffer too early), or from a forgotten `begin` together with a forgotten piece.
-- To check, run once with a synchronization after every copy, piece and contraction, and compare with the normal run. Correct runs are bit-identical, so any difference is an ordering error. An error that does not show up in that run stays hidden. The comparison does not find a forgotten `begin`: both runs then give the same wrong result. The record of a Python `PackedBuffer` does.
+- To check, run once with a synchronization after every copy, piece and contraction, and compare with the normal run. Correct runs are bit-identical, so any difference is an ordering error. An error that does not show up in that run stays hidden. The comparison does not find a forgotten `begin`: both runs then give the same wrong result. The record of a Python `PackedBuffer` finds it if the old pack was contracted before the refill (point 5).
 - Version 1 has no checking mode in the library: it does not see the caller's copies or events.
 
 ## Storage layout
@@ -95,16 +95,20 @@ Layout is a speed choice, never a requirement. ehrenfest2 should be able to opti
 ## Advice for callers
 
 - Keep the contracted indices contiguous in the piece buffer where possible.
-- Choose the rows per piece so that every piece fills the GPU, ideally several times. The encode kernel handles blocks of 4096 values, and the GPU runs a fixed number of blocks at once (a **wave**). Every piece is a kernel launch of its own, so a last wave that is only partly full costs almost as much as a full one. Rows per wave, for a row of k contracted values and a GPU with S cores (SMs; 128 on an RTX 4090, 132 on H100 and H200):
+- Choose the rows per piece so that every piece fills the GPU, ideally several times. The encode kernel handles blocks of 4096 values, and the GPU runs a fixed number of blocks at once (a **wave**). Every piece is a kernel launch of its own, so a last wave that is only partly full can cost almost as much as a full one. Rows per wave, for a row of k contracted values and a GPU with S cores (SMs; 128 on an RTX 4090, 132 on H100 and H200):
 
-  | contracted values | rows in one wave |
-  |---|---|
-  | contiguous, k > 8192 | S |
-  | contiguous, 2048 < k ≤ 8192 | 2 S |
-  | contiguous, 1024 < k ≤ 2048 | 4 S (doubles each time k halves) |
-  | the rows are contiguous instead, k > 1024 | 8 S |
+  | fastest index in the piece buffer (smallest stride) | k | rows in one wave |
+  |---|---|---|
+  | a contracted one | above 8192 | S |
+  | a contracted one | 2049 to 8192 | 2 S |
+  | a contracted one | 1025 to 2048 | 4 S; doubles each time k halves, up to 128 S |
+  | a kept one | above 1024 | 8 S, see below |
 
-  Measured on an RTX 4090, against one piece with the whole tensor: 4 pieces with full waves cost 0.99 to 1.04 times as much; 8 pieces with 2.25 waves each, 1.31 to 1.35; pieces of 48 or 64 rows, 2.3 to 9.7. In addition each piece costs about 5 to 13 us. H100 and H200 are not measured yet. `imd_perf_predict_pack_piece` includes both effects, so a planner can compare piece sizes with it.
+  The first three lines also hold for a split tensor such as V(a c b d), if the pack lists its fastest contracted index first (here d). In the last line the kernel takes 8 neighbours along the fastest kept index into one block. A piece with only 2 indices there gets 2 S rows per wave. So give it a multiple of 8 of them, for example when the tensor is cut along that index.
+
+  Measured on an RTX 4090, against one piece with the whole tensor: 4 pieces with full waves cost 0.99 to 1.04 times as much; 8 pieces with 2.25 waves each, 1.31 to 1.35; pieces of 48 or 64 rows, 2.3 to 9.7. In addition each piece costs about 5 to 13 us. H100 and H200 are not measured yet.
+
+  A planner can compare piece sizes with `imd_perf_predict_pack_piece`. The H200 table counts every started wave in full. The RTX 4090 table does so only in part and can underestimate the cost of a bad cut: for the 2.25 waves above it gives 1.20 to 1.24.
 - On H100 and H200, a pack used as the GEMM's B operand should have a multiple of 16 rows. Otherwise the fast GEMM is refused.
 - Create the pack handle while the GPU that will pack is current; this selects the kernels. This needs PR #81. Without it every pack uses the untuned kernels, and the layout advice above has no effect.
 

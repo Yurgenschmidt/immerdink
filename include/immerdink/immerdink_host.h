@@ -852,7 +852,7 @@ IMD_API imd_status_t imd_perf_predict_pack(const imd_pack_desc_t* desc,
  * imd_pack_begin. Status: that of imd_pack_piece_layout (begin: of imd_pack_layout, and
  * INVALID_VALUE for a tensor whose elements share addresses). pack_bytes: the whole pack's;
  * pack_ws_bytes: the piece's workspace. An empty piece: no phases, time 0. Each piece is a launch of
- * its own, so the sum over the pieces is the time of a fill that runs on one stream. */
+ * its own: a fill on one stream takes the time of begin plus the sum over the pieces. */
 IMD_API imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t* desc, const imd_piece_t* piece,
                                                  const imd_perf_request_t* request,
                                                  const imd_perf_calib_t* calib, imd_perf_t* out);

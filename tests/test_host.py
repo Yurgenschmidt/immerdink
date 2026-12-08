@@ -2648,6 +2648,14 @@ def check_piece_predictions(cal):
             if [q.name for q in b.phases] != ["pack prep", "call"] or b.kernel_launches != 1 or \
                     b.pack_ws_bytes != 0 or b.pack_bytes != pack.pack_bytes or not 0 < b.time_s < whole.time_s:
                 raise Fail(f"{what}: begin {b}")
+    # The piece's own strides count, not the tensor's: a split tensor from a contiguous buffer, and back
+    e, split, dense = (300, 64, 200), (64, 1, 64 * 300), (12800, 1, 64)
+    t = {}
+    for tensor, buffer in itertools.product((split, dense), repeat=2):
+        p = host.PackSpec(host.Desc(e, tensor, (1, 3, 4)), 8, contracted=(3, 4))
+        t[tensor, buffer] = host.predict_pack_piece(p, (0, 0, 0), e, buffer, calib=h200).phase("pack KL").time_s
+    if not (t[split, dense] == t[dense, dense] and t[split, split] == t[dense, split] > 1.2 * t[dense, dense]):
+        raise Fail(f"piece prediction: strides {t}")
     # H200, 132 SMs, rows of 3 x 4096 values: one block per SM and row, so 132 rows fill a wave
     ps = host.PackSpec(host.Desc((1320, 12288), (12288, 1), (1, 3)), 8, contracted=(3,))
     kl = {r: sum(host.predict_pack_piece(ps, (i, 0), (min(r, 1320 - i), 12288), calib=h200).phase("pack KL").time_s

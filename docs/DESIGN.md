@@ -2732,8 +2732,9 @@ against the oracle; `host_python`: the query; `graph_capture`]**
 
 **Predicted time.** `imd_perf_predict_pack_piece` uses the terms of `imd_pack` (§6c, phases
 `pack prep`, `pack KL`, `call`) with the piece's rows, strides and workspace. The prep phase writes only
-the piece's scatter vectors, because `begin` has zeroed the rest. Every piece is a launch of its own, so
-its partly filled last wave counts in full. `begin` is one `pack prep` phase (the flags, the gaps and
+the piece's scatter vectors, because `begin` has zeroed the rest. Every piece is a launch of its own. The
+H100 / H200 model (§6c.11) counts its partly filled last wave in full; the RTX 4090 model does so only in
+its wave and chain terms, so it can underestimate the cost of small pieces. `begin` is one `pack prep` phase (the flags, the gaps and
 the tail) and the call term; its kernel has no calibration row and uses that of `kp_prep`. No rate was
 fitted for pieces. **[test: `host_perf`]**
 

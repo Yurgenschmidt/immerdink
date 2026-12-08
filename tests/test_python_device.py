@@ -1180,6 +1180,19 @@ def test_piece_record_cpu():
         pk.pack_piece(Cai(0x100000, (3, 7), typestr="<f4"), pk_raw, (0, 0), workspace=PW)
     with pytest.raises(ValueError, match="B is None"):
         plan.contract(None, None, Cc, workspace=W, packed=(buf, None))
+    # a batch label: the rows of every batch count
+    bl = (imd.Layout((3, 5, 7)), imd.Layout((3, 7, 4)), imd.Layout((3, 5, 4)))
+    bps = imd.pack_spec("lik,lkj->lij", *bl, operand=0, N=8, lib=lib)
+    with imd.Pack(bps, lib=lib) as bk:
+        bk.begin(buf)
+        assert buf.missing_rows == [(0, 15)]
+        bk.pack_piece(Cai(0x100000, (1, 5, 7)), buf, (1, 0, 0), workspace=PW)
+        assert buf.missing_rows == [(0, 5), (10, 15)]
+    # k = 0: nothing to pack, so nothing is missing
+    el = (imd.Layout((10, 0)), imd.Layout((0, 4)), imd.Layout((10, 4)))
+    with imd.Pack(imd.pack_spec(spec, *el, operand=0, N=8, lib=lib), lib=lib) as ek:
+        ek.begin(buf)
+        assert buf.missing_rows == []
     with imd.Plan(spec, *lay, N=8, lib=lib) as inline, pytest.raises(ValueError, match="A is None"):
         inline.contract(None, B, Cc, workspace=W)
     plan.close()
