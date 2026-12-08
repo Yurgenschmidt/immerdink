@@ -4,6 +4,7 @@
 //   K1 scale  A rows, B cols: non-finite flags and shifts sigma / tau (int16)
 //   per residue group G:  K2 / K3 pack A, B -> int8 residues;  K4 GEMMs (gemm_k4.cu)
 //   K5 crt    per (lambda, i, j): flagged ? native fma dot : exact CRT, one rounding; alpha/beta
+//   k5_nan    only with a packed operand: NaN where K5 lacked the FP64 data (DESIGN §6b.12)
 // Fused variants (chosen at plan time, analysis.hpp): KF (v1.4, k_hat <= 1024) = K0 + K1 +
 // group 1's packs in one launch; KL (v1.6, per operand, k_hat > 1024) = K1 + group 1's pack
 // of that operand in one launch (one DRAM read of the operand instead of two).
@@ -1071,6 +1072,39 @@ __global__ void __launch_bounds__(kThreads) k_direct(OutArgs a) {
   }
 }
 
+// §6b.12: NaN for the outputs of every A row and B column whose flag has a bit of `mask`; runs
+// after K5, in calls with a packed operand. A row's flag byte: 0 finite, 1 holds Inf or NaN, 2
+// begun but never packed. mask = 2: the native path has served the rows with flag 1; mask = 3: it
+// could not, an operand's FP64 data is missing (K5 was given k = 0, so it read none and wrote a
+// placeholder). A NaN product makes C NaN whatever alpha (not 0 here) and beta are, so C is not
+// read. This is a kernel of its own because K5's speed is sensitive to any change of its code (the
+// compiler orders its plane loads differently: up to 36 % slower on the RTX 4090).
+// A block takes 256 rows at a time, b m rows of A and then b n of B, and writes a hit row with all
+// its threads. An output with both rows hit is written twice, with the same value.
+constexpr unsigned kFlagNonFinite = 1, kFlagNeverPacked = 2;
+__global__ void __launch_bounds__(kThreads) k5_nan(OutArgs a, unsigned mask) {
+  __shared__ bool s_hit[kThreads];
+  const int64_t rows_a = a.b * a.m, rows = rows_a + a.b * a.n;
+  const double nan = __longlong_as_double(0x7FF8000000000000LL);
+  for (int64_t t0 = blockIdx.x * int64_t{kThreads}; t0 < rows; t0 += int64_t{gridDim.x} * kThreads) {
+    const int64_t t = t0 + threadIdx.x;
+    const unsigned f = t >= rows ? 0u : t < rows_a ? a.fA[t] : a.fB[t - rows_a];
+    const bool hit = (f & mask) != 0;
+    s_hit[threadIdx.x] = hit;
+    if (__syncthreads_or(hit) == 0) continue;  // the usual case
+    for (int r = 0; r < kThreads; ++r) {
+      if (!s_hit[r]) continue;
+      const bool is_a = t0 + r < rows_a;
+      const int64_t q = is_a ? t0 + r : t0 + r - rows_a, len = is_a ? a.m : a.n;
+      const int64_t lam = q / len, x = q % len, other = is_a ? a.n : a.m;
+      const int64_t base = a.c_bat[lam] + (is_a ? a.c_row[x] : a.c_col[x]);
+      const int64_t* v = is_a ? a.c_col : a.c_row;
+      for (int64_t y = threadIdx.x; y < other; y += kThreads) a.C[base + v[y]] = nan;
+    }
+    __syncthreads();  // s_hit is rewritten by the next iteration
+  }
+}
+
 // §3.7 alpha = 0 or k = 0: C <- beta == 0 ? +0 : RN(beta C); A, B not read.
 __global__ void __launch_bounds__(kThreads) k5_beta_only(OutArgs a) {
   const int64_t total = a.b * a.m * a.n;
@@ -1694,10 +1728,10 @@ imd_status_t launch_kf(const ExecPlan& p, const double* A, const double* B, void
 //           2 .. nc-1 re-read;
 //   sigma and the flag are stored by the row's first thread.
 // Offsets: v_bat / v_row from the vec region (written by K0, which has retired: KL is its own
-// launch, spec Pipeline neg_large_with_k0), and v_k likewise, or h * stride when the K class
-// is a single fused mode. One CTA computes, uses and stores a row's sigma: no block reads what
-// another block of this launch writes (neg_large_row_split). KL_B then zeroes RB rows
-// n..n_hat-1 of group 1, grid-strided (as k23_zero_rows).
+// launch, spec Pipeline neg_large_with_k0), and v_k likewise, or h * stride when the operand's
+// K modes form one run (host/analysis.hpp k_affine_of). One CTA computes, uses and stores a
+// row's sigma: no block reads what another block of this launch writes (neg_large_row_split).
+// KL_B then zeroes RB rows n..n_hat-1 of group 1, grid-strided (as k23_zero_rows).
 
 struct LargeArgs {
   Operand op;                      // vectors: the vec region or the plan's resident copy
@@ -2239,11 +2273,10 @@ imd_status_t launch_kl(const ExecPlan& p, int x, const Operand& op, int16_t* sig
   a.sigma = sigma, a.flag = flag, a.R = R;
   for (int w = 0; w < 4; ++w) a.rhs[w] = p.rhs[w];
   a.rhs_bits = p.rhs_bits, a.lhs_shift = p.lhs_shift;
-  // K class of one fused mode: v_k[h] = h * stride (no vector load per element).
-  const VecDesc& vd = p.vec_desc;
-  if (vd.count[2] == 1) {
+  // This operand's K indices form one run: v_k[h] = h * stride (no vector load per element), whatever the other operand's storage order.
+  if (const KAffine ka = k_affine_of(p.vec_desc, x); ka.affine) {
     a.k_affine = 1;
-    a.k_stride = vd.modes[static_cast<size_t>(vd.first[2])].stride[x];
+    a.k_stride = ka.stride;
   }
   // Tile: along rows 8 rows side by side (64-byte segments); along k-bar tk = pow2 >= k_hat,
   // at most the whole tile (th = 1). The test hook forces 64-row tiles (many chunks per row).
@@ -2258,7 +2291,7 @@ imd_status_t launch_kl(const ExecPlan& p, int x, const Operand& op, int16_t* sig
   const unsigned grid = static_cast<unsigned>(L.grid);
   const bool w2 = pack_words(p.N) == 2;  // v1.14 §3.4.1 (imd_pack: the pack's N)
   // Issue 23 (docs/NOTES-23.md): the fixed-part cuts of the plan's set. klwarp: the kernel takes the launch-invariant 64-bit scalars from here.
-  // klload: unit-stride k (one fused K mode of stride 1, read along k-bar), the rows held on chip (nc <= 2; kllong: longer rows) and a 16-byte aligned operand base;
+  // klload: unit-stride k (this operand's K modes form one run of stride 1, read along k-bar), the rows held on chip (nc <= 2; kllong: longer rows) and a 16-byte aligned operand base;
   // the kernel still checks every thread's address (an odd row offset falls back to per-element loads). klshape: 16 values per thread (256 threads)
   // for the rows held on chip. A bit that does not apply to this operand is simply not taken (the gather / 8 values per thread run).
   int kb = 0;
@@ -2658,7 +2691,13 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
 
   // K5
   out.sA = sA, out.sB = sB, out.fA = fA, out.fB = fB, out.W = W;
+  // §6b.12: without the FP64 data of a packed operand the native path must not read: no k-bar.
+  const bool has_data = A != nullptr && B != nullptr;
+  if (!has_data) out.k = 0;
   if (!launch_k5_for(p, out, stream)) return IMD_STATUS_CUDA_ERROR;  // unreachable: N in 2..20
+  if (p.packed != 0)
+    k5_nan<<<blocks_for(p.b * (p.m + p.n)), kThreads, 0, stream>>>(
+        out, has_data ? kFlagNeverPacked : kFlagNeverPacked | kFlagNonFinite);
   IMD_PROF(stream, "K5 crt");
   return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
 }
@@ -2828,12 +2867,15 @@ cudaError_t versions_of(Kernel kernel, int32_t* binary, int32_t* ptx) {
 }
 }  // namespace
 
-// Issue 23: the k5fin kernels exist only in a build with the sequence twins; without them the shipped K5 stands in (same module, same code version).
-template <bool Bfast>
+// Issue 23: the k5fin kernels, and (Ro, issue 21 k5ro) their FP64-finish twins, exist only in a build with the sequence
+// twins; without them the shipped K5 stands in (same module, same code version).
+template <bool Bfast, bool Ro = false>
 cudaError_t k5f_versions(int32_t* binary, int32_t* ptx) {
   constexpr int N = imd::constants::kNMin;
 #ifndef IMD_NO_SEQ_TWINS
-  if constexpr (Bfast) return versions_of(k5f_crt_bfast<N>, binary, ptx);
+  if constexpr (Bfast && Ro) return versions_of(k5r_crt_bfast<N>, binary, ptx);
+  else if constexpr (Ro) return versions_of(k5r_crt_n<N, 4>, binary, ptx);
+  else if constexpr (Bfast) return versions_of(k5f_crt_bfast<N>, binary, ptx);
   else return versions_of(k5f_crt_n<N, 4>, binary, ptx);
 #else
   if constexpr (Bfast) return versions_of(k5_crt_bfast<N>, binary, ptx);
@@ -2859,6 +2901,9 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 11: return versions_of(k23_pack_cap<2, 1>, binary, ptx);  // issue 21: the E1 K2/K3 instance held to 4 CTAs per SM
     case 12: return k5f_versions<true>(binary, ptx);   // issue 23: the k5fin K5 kernels (one n and one batch-fastest instance; same module as the shipped K5)
     case 13: return k5f_versions<false>(binary, ptx);
+    case 14: return k5f_versions<true, true>(binary, ptx);    // issue 21 k5ro: the FP64-finish twins of 12 and 13 (same module)
+    case 15: return k5f_versions<false, true>(binary, ptx);
+    case 16: return versions_of(k5_nan, binary, ptx);   // issue 82: NaN for flagged outputs of a packed call
     default: return cudaErrorInvalidValue;
   }
 }

@@ -19,6 +19,8 @@ Suites:
           permuted, the role swap, diagonals, X-only labels, extent-1 modes, DIRECT mode,
           alpha = 0, k = 0, empty outputs, the K4 batch split, native-path K order)
   reuse   one packed buffer read by several plans: other partners, C layouts, roles
+  nodata  DESIGN §6b.12: packed operands passed with data = NULL, and rows marked "never
+          packed" (flag 2) with and without the data: every K5 kernel, both roles, all N
   api     every PACK_MISMATCH reason; imd_contract on a packed plan; the operand and handle
           rules of imd_contract_packed; null / ALIASING / MISALIGNED / short-buffer statuses
           of imd_pack and imd_contract_packed
@@ -48,7 +50,7 @@ I, J, K, L, X, Y, Z = tc.I, tc.J, tc.K, tc.L, tc.X, tc.Y, tc.Z
 NS = tc.NS
 GUARD = tc.GUARD
 STATS = {"cases": 0, "runs": 0, "pack_bytes": 0, "roles": set(), "orders_differ": 0,
-         "flagged": 0, "kinds": {}, "kl": 0, "kf": 0}
+         "flagged": 0, "kinds": {}, "kl": 0, "kf": 0, "outcomes": set()}
 
 
 def pack_descs(A, B, Cd, mode, N, rounding, which, order):
@@ -135,11 +137,37 @@ def check_packed_bytes(cuda, dP, pb, data_want, name):
         raise Fail(f"{name}: the packed buffer changed (contracts only read it)")
 
 
+def never_packed(od, data, rows, rng):
+    """The packed bytes `data` with the given rows marked "never packed" (DESIGN §6b.12): flag
+    2, and other sigma and residue bytes, as an older pack in the same buffer leaves them."""
+    v, out = o.pack_lower(od), bytearray(data)
+    so, fo, ro = (v.regs[nm][0] for nm in ("sig", "flag", "res"))
+    for row in rows:
+        out[fo + row] = o.FLAG_NEVER_PACKED
+        out[so + 2 * row:so + 2 * row + 2] = rng.randint(-1000, 1000).to_bytes(2, "little", signed=True)
+        for l in range(v.N):
+            at = ro + (l * v.b * v.r + row) * v.k_hat
+            out[at:at + v.k] = bytes(rng.randrange(256) for _ in range(v.k))
+    return out
+
+
+def note_outcomes(trace, info, drop, seen):
+    """Which rows of DESIGN §6b.12's outcome table a case reached: (flag of the A row, flag of
+    the B row, post-swap packed roles, data dropped)."""
+    packed = "".join(sorted(info["packed_roles"]))
+    for bt in trace["batches"]:
+        seen |= {(fa, fb, packed, bool(drop)) for fa in {int(f) for f in bt["fA"]}
+                 for fb in {int(f) for f in bt["fB"]}}
+
+
 def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, rounding="RN",
                     mode=o.EMULATE, which="A", order="desc_for", rng=None, verbose=False,
-                    full=True):
+                    full=True, drop="", never=None):
     """One packed contraction on the GPU vs the oracle (see the module doc). `full`: every
-    vec mode, fused-path variant and K4 configuration (else the production rule only)."""
+    vec mode, fused-path variant and K4 configuration (else the production rule only).
+    DESIGN §6b.12: `drop` ("", "A", "B", "AB"): these packed operands are passed with data =
+    NULL. `never`: {operand 0 / 1: rows}: after the packs were checked, these rows look as
+    imd_pack_begin leaves them in a reused buffer (flag 2, other bytes in sigma and residues)."""
     rng = rng or random.Random(0)
     lens = [tc.buffer_for(d)[0] for d in (A, B, Cd)]
     for n_el in lens:
@@ -152,13 +180,17 @@ def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, 
          o.Tensor(bufC.tolist(), baseC, Cd))
     ods = pack_descs(A, B, Cd, mode, N, rounding, which, order)
     datas = [o.pack(T[x], ods[x]) if ods[x] is not None else None for x in (0, 1)]
+    made = list(datas)          # what imd_pack writes
+    for x, rows in (never or {}).items():
+        datas[x] = never_packed(ods[x], datas[x], rows, rng)
+    T = tuple(o.Tensor(None, t.base, t.desc) if c in drop else t for c, t in zip("ABC", T))
     trace = {}
     t0 = time.time()
     want = np.array(o.contract_tensor(*T, alpha, beta, N, rounding, g, mode, trace=trace,
                                       packs=tuple(o.PackedOperand(ods[x], datas[x])
                                                   if ods[x] is not None else None for x in (0, 1))),
                     dtype=np.float64)
-    if order == "desc_for":    # imd_pack_desc_for packs reproduce the plain contraction
+    if order == "desc_for" and not drop and not never:    # imd_pack_desc_for packs reproduce the plain contraction
         plain = np.array(o.contract_tensor(*T, alpha, beta, N, rounding, g, mode), np.float64)
         if len(tc.bit_mismatches(want, plain)):
             raise Fail(f"{name}: oracle packed != plain with imd_pack_desc_for packs")
@@ -183,8 +215,11 @@ def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, 
     try:
         for x in (0, 1):
             if ods[x] is not None:
-                handles[x], dPs[x], pbs[x] = device_pack(lib, cuda, ods[x], datas[x], (pA, pB)[x],
+                handles[x], dPs[x], pbs[x] = device_pack(lib, cuda, ods[x], made[x], (pA, pB)[x],
                                                          f"{name} [pack {'AB'[x]}]")
+                if datas[x] is not made[x]:
+                    cuda.upload_raw(dPs[x].value + GUARD, np.frombuffer(bytes(datas[x]), np.uint8))
+        pA, pB = None if "A" in drop else pA, None if "B" in drop else pB
         emulated = kind == "GEMM"
         fmodes = (-1, 0, 1, 2, 3) if (full and lib.has_test_hooks and emulated) else (-1,)
         if tc.QUICK:
@@ -292,6 +327,8 @@ def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, 
                            f"gpu {got[i]!r} oracle {want[i]!r}")
             results[(pvec, fmode, k4)] = got
             STATS["runs"] += 1
+        if (drop or never) and kind == "GEMM" and alpha != 0.0:
+            note_outcomes(trace, info, drop, STATS["outcomes"])
         for x in (0, 1):
             if ods[x] is not None:
                 check_packed_bytes(cuda, dPs[x], pbs[x], datas[x], f"{name} [pack {'AB'[x]}]")
@@ -402,6 +439,10 @@ def suite_packed(lib, cuda, verbose):
         which=both, order="auto", N=9, nonfinite=True)
     run("long k, 520-row B (KL along rows)", T([3, 2100], [I, K]), T([2100, 520], [K, J]), T([3, 520], [I, J]),
         which=both, order="auto", N=9)
+    # rows of more than two KL chunks (k_hat > 8192, k contiguous): imd_pack's long-row kernel (E = 4; with sm_90's pack bits, set 57271, Kb 15)
+    for N_long in (8, 14):
+        run(f"k = 8300 (KL long rows), N={N_long}", T([3, 8300], [I, K]), T([2, 8300], [J, K]), T([3, 2], [I, J]),
+            which="AB", order="auto", N=N_long, nonfinite=True)
     # m = n = 1, b = 3300, g = N = 20: 66000 batches (the K4 batch split) over pack planes
     run("kl,kl->l (b=3300)", T([3, 3300], [K, L]), T([3, 3300], [K, L]), T([3300], [L]),
         which="AB", order="auto", N=20, kind="uniform")
@@ -662,6 +703,119 @@ def suite_reuse(lib, cuda, verbose):
               f"both roles, g and vec_mode), bit-exact; the buffer unchanged")
 
 
+def suite_nodata(lib, cuda, verbose):
+    """DESIGN §6b.12: packed operands without their FP64 data, and rows that were never packed.
+    Outputs without a flag keep the bits of the call with data; the others are NaN."""
+    rng = random.Random(1704)
+    STATS["outcomes"].clear()
+    seq = int(os.environ.get("IMD_TEST_SEQ", "-1"))
+    counter = None
+    if lib.has_test_hooks:     # launches per K5 variant: 1, 2, 4 outputs per thread; batch fastest
+        counter = {8325: lib.k5_ro_counts, 133: lib.k5_fin_counts}.get(
+            seq, lambda reset=False: {v: c for (_, v), c in lib.k5_launch_counts(reset).items()})
+        counter(reset=True)
+
+    def flags_for(Ad, Bd, Cd, N, rounding, which, order):
+        ods = pack_descs(Ad, Bd, Cd, o.EMULATE, N, rounding, which, order)
+        out = {}
+        for x in (0, 1):
+            if ods[x] is not None:
+                v = o.pack_lower(ods[x])
+                out[x] = rng.sample(range(v.b * v.r), min(v.b * v.r, 1 + (v.b * v.r) // 8))
+        return out
+
+    # Matrices: what is dropped, Inf / NaN in either operand, flag 2 with and without data.
+    for t in range(36):
+        which = ("A", "B", "AB")[t % 3]
+        drop = {"A": ("A", ""), "B": ("B", ""), "AB": ("A", "B", "AB", "")}[which]
+        drop = drop[(t // 3) % len(drop)]
+        N, rounding = NS[t % len(NS)], ("RN", "TRUNC")[(t // 2) % 2]
+        order = ("desc_for", "auto")[(t // 3) % 2]
+        m, n = rng.randint(2, 24), 4 * rng.randint(1, 6) if t % 2 else rng.randint(2, 24)
+        k = rng.choice((2, 7, 17, 64, 257, 1100))
+        A, B, Cd = tc.matrix(rng, m, n, k, c_jfast=rng.random() < 0.6, neg=0.2, pad=0.2)
+        TA, TB = tc.gen(rng, (m, k), "phi"), tc.gen(rng, (k, n), "phi")
+        for T_, on in ((TA, t % 4 in (0, 2)), (TB, t % 4 in (1, 2))):
+            if on:     # one or two flagged rows, so that clean outputs remain
+                T_.reshape(-1)[rng.randrange(T_.size)] = rng.choice((math.inf, -math.inf, math.nan))
+        never = flags_for(A, B, Cd, N, rounding, which, order) if not drop or t % 5 == 0 else None
+        alpha, beta = ((1.0, 0.0), (-2.5, 0.7), (0.3, 1.0))[t % 3]
+        run_packed_case(lib, cuda, f"nodata[{t}] {which} drop={drop or '-'} never={bool(never)}", A,
+                        B, Cd, TA, TB, tc.gen(rng, (m, n), "uniform"), alpha, beta, N,
+                        rng.choice((0, 1, N)), rounding, o.EMULATE, which, order, rng, verbose,
+                        full=t % 3 != 1, drop=drop, never=never)
+
+    # Batches (both K5 store orders), the role swap, every modulus count.
+    def T(ext, lab, order=None):
+        return o.Desc(ext, tc.layout(rng, ext, order=order), lab)
+
+    m, n, k, b = 5, 8, 19, 6
+    shapes = [("batch slowest", T([m, k, b], [I, K, L]), T([k, n, b], [K, J, L]), T([m, n, b], [I, J, L], order=[2, 0, 1])),
+              ("batch fastest", T([m, k, b], [I, K, L]), T([k, n, b], [K, J, L]), T([m, n, b], [I, J, L], order=[0, 1, 2])),
+              ("batch fastest 2", T([m, k, b], [I, K, L]), T([k, n, b], [K, J, L]), T([m, n, b], [I, J, L], order=[1, 2, 0])),
+              ("swap", T([k, 3, m], [K, X, I]), T([2, k, n], [Y, K, J]), T([n, 2, 3, m], [J, Y, X, I]))]
+    swapped = 0
+    for s, (what, A, B, Cd) in enumerate(shapes):
+        view = o.lower(A, B, Cd, o.EMULATE, build_vec=False)
+        swapped += view.swapped
+        for t, (which, drop) in enumerate((("A", "A"), ("B", "B"), ("AB", "AB"), ("AB", "A"), ("A", ""))):
+            TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
+            TA.reshape(-1)[rng.randrange(TA.size)] = math.nan
+            TB.reshape(-1)[rng.randrange(TB.size)] = math.inf
+            N = (8, 14, 6, 20, 16)[(s + t) % 5]
+            never = flags_for(A, B, Cd, N, "RN", which, "auto") if not drop or t == 3 else None
+            run_packed_case(lib, cuda, f"nodata {what} {which} drop={drop or '-'}", A, B, Cd, TA,
+                            TB, tc.gen(rng, Cd.extent, "uniform"), 1.0, 0.5 * (t % 2), N, 0, "RN",
+                            o.EMULATE, which, "auto", rng, verbose, drop=drop, never=never)
+    if not swapped:
+        raise Fail("nodata: no swapped case")
+    for N in range(2, 21):       # one K5 instance per N: without the data, and flag 2 with it
+        A, B, Cd = tc.matrix(rng, 6, 12, 33, c_jfast=True)
+        TA, TB = tc.gen(rng, (6, 33), "phi"), tc.gen(rng, (33, 12), "phi")
+        TA[2, 5] = math.inf
+        run_packed_case(lib, cuda, f"nodata N={N}", A, B, Cd, TA, TB, np.zeros((6, 12)), 1.0, 0.0, N,
+                        0, "RN", o.EMULATE, "AB", "desc_for", rng, verbose, full=False, drop="AB")
+        TB[7, 5] = math.nan
+        run_packed_case(lib, cuda, f"nodata N={N} flag 2 with data", A, B, Cd, TA, TB,
+                        np.zeros((6, 12)), 1.0, 0.0, N, 0, "RN", o.EMULATE, "AB", "desc_for", rng,
+                        verbose, full=False, never={0: [1], 1: [3, 8]})
+    # k5_nan takes 256 rows per block and writes a row in steps of 256: hits in later blocks and steps
+    for m, n, hits in ((300, 20, {0: [0, 299], 1: [0, 18]}), (20, 600, {0: [0, 18], 1: [235, 236, 599]})):
+        A, B, Cd = tc.matrix(rng, m, n, 3, c_jfast=True)
+        TA, TB = tc.gen(rng, (m, 3), "phi"), tc.gen(rng, (3, n), "phi")
+        TA[m - 2, 1], TB[2, n - 3] = math.inf, math.nan
+        for drop, never in (("AB", None), ("A", hits), ("", hits)):
+            run_packed_case(lib, cuda, f"nodata {m} x {n} drop={drop or '-'}", A, B, Cd, TA, TB,
+                            np.zeros((m, n)), 1.0, 0.0, 8, 0, "RN", o.EMULATE, "AB", "desc_for", rng,
+                            verbose, full=False, drop=drop, never=never)
+    A, B, Cd = T([5, 3, 60], [I, K, L]), T([3, 8, 60], [K, J, L]), T([5, 8, 60], [I, J, L])
+    TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
+    TA[4, 1, 59], TB[2, 7, 58] = math.inf, math.nan       # 300 rows of A, then 480 of B
+    run_packed_case(lib, cuda, "nodata 60 batches", A, B, Cd, TA, TB, np.zeros((5, 8, 60)), 1.0, 0.0,
+                    8, 0, "RN", o.EMULATE, "AB", "auto", rng, verbose, full=False, drop="AB",
+                    never={0: [0, 298], 1: [0, 479]})
+    # alpha = 0 and k = 0 read neither operand, so NULL changes nothing
+    A, B, Cd = (o.Desc(e, hz.dense(e), l) for e, l in (([5, 0], [I, K]), ([0, 7], [K, J]), ([5, 7], [I, J])))
+    run_packed_case(lib, cuda, "nodata k = 0", A, B, Cd, np.zeros((5, 0)), np.zeros((0, 7)),
+                    tc.gen(rng, (5, 7), "uniform"), 1.0, -2.0, 8, 0, "RN", o.EMULATE, "AB", "auto",
+                    rng, verbose, drop="AB")
+    A, B, Cd = tc.matrix(rng, 5, 7, 9, c_jfast=True)
+    run_packed_case(lib, cuda, "nodata alpha = 0", A, B, Cd, tc.gen(rng, (5, 9), "phi"),
+                    tc.gen(rng, (9, 7), "phi"), tc.gen(rng, (5, 7), "uniform"), 0.0, -2.0, 8, 0, "RN",
+                    o.EMULATE, "AB", "auto", rng, verbose, drop="AB")
+    # Both operands packed: every pair of flags, with and without the data. One packed: a flag on
+    # either side without the data; flag 2 next to an in-line row of either kind with it.
+    want = {(fa, fb, "AB", d) for fa in range(3) for fb in range(3) for d in (False, True)}
+    want |= {(fa, fb, p, True) for p in "AB" for fa, fb in ((0, 0), (0, 1), (1, 0))}
+    want |= {(2, 0, "A", False), (2, 1, "A", False), (0, 2, "B", False), (1, 2, "B", False)}
+    if not want <= STATS["outcomes"]:
+        raise Fail(f"nodata coverage: missing {sorted(want - STATS['outcomes'])}")
+    if counter:
+        seen = counter()
+        if not all(seen.get(v) for v in range(4)):
+            raise Fail(f"nodata: launches per K5 variant (set {seq}): {seen}")
+
+
 def suite_api(lib, cuda, verbose):
     rng = random.Random(1703)
     n = 0
@@ -788,6 +942,15 @@ def suite_api(lib, cuda, verbose):
                 ("another key", (OP(pX, pP, pb_, hB), plainB), {}, "PACK_MISMATCH"),
                 ("packed NULL, read", (OP(pX, None, 0, hX), plainB), {}, "INVALID_VALUE"),
                 ("packed NULL, alpha = 0", (OP(pX, None, 0, hX), plainB), {"alpha": 0.0}, "SUCCESS"),
+                # DESIGN §6b.12: a packed operand without its FP64 data
+                ("data NULL, packed", (OP(None, pP, pb_, hX), plainB), {}, "SUCCESS"),
+                ("data NULL, packed, packed NULL", (OP(None, None, 0, hX), plainB), {}, "INVALID_VALUE"),
+                ("data NULL, in-line", (good, OP(None, None, 0, None)), {}, "INVALID_VALUE"),
+                ("data NULL, both", (OP(None, pP, pb_, hX), OP(None, None, 0, None)), {}, "INVALID_VALUE"),
+                ("data NULL, both, alpha = 0", (OP(None, pP, pb_, hX), OP(None, None, 0, None)),
+                 {"alpha": 0.0}, "SUCCESS"),
+                ("data NULL, another key", (OP(None, pP, pb_, hB), plainB), {}, "PACK_MISMATCH"),
+                ("C overlaps A", (good, plainB), {"Cp": pX}, "ALIASING"),
                 ("C NULL", (good, plainB), {"Cp": None}, "INVALID_VALUE"),
                 ("C overlaps packed", (good, plainB), {"Cp": pP + 64}, "ALIASING"),
                 ("ws overlaps packed", (good, plainB), {"ws": pP}, "ALIASING"),
@@ -802,6 +965,59 @@ def suite_api(lib, cuda, verbose):
                     raise Fail(f"imd_contract_packed {what}: {st}, expected {want}")
                 cuda.sync()
                 n += 1
+            # §6b.12: the mode and the slot decide, not the extents; mode DIRECT reads the data
+            E_, Bn = o.Desc([0, 7, 3], [21, 3, 1], [I, K, L]), OP(pB, None, 0, None)
+            Ce = o.Desc([0, 4, 3], [12, 3, 1], [I, J, L])
+            hN = handle(o.PackDesc(E_, 9, "RN", o.ORDER_AUTO, [K], [L]))
+            hand.append(hN)
+            for what, (Ad, Cdd, h_, p_, nb), mode, want in (
+                    ("DIRECT", (Xd, Cd, hX, pP, pb_), hz.DIRECT, "INVALID_VALUE"),
+                    ("DIRECT, empty output", (E_, Ce, hN, None, 0), hz.DIRECT, "INVALID_VALUE"),
+                    ("EMULATE, empty output", (E_, Ce, hN, None, 0), hz.EMULATE, "SUCCESS")):
+                ts = [hz.make_tensor(d.extent, d.stride, d.label) for d in (Ad, Bd, Cdd)]
+                st, pl2 = lib.plan_create_packed(*ts, 9, h_, None, 0, hz.RN, mode)
+                if st != "SUCCESS":
+                    raise Fail(f"data NULL, {what}: plan {st}")
+                try:
+                    for data, al, expect in ((None, 1.0, want), (pX, 1.0, "SUCCESS"), (None, 0.0, "SUCCESS")):
+                        st = lib.contract_packed(pl2, al, OP(data, p_, nb, h_), Bn, 0.0, pC, pW, 1 << 19)
+                        if st != expect:
+                            raise Fail(f"data {'NULL' if data is None else 'given'}, alpha = {al}, "
+                                       f"{what}: {st}, expected {expect}")
+                        cuda.sync()
+                        n += 1
+                finally:
+                    lib.plan_destroy(pl2)
+            # the same null rule with the caller's B packed and A in-line
+            st, pl2 = lib.plan_create_packed(*(hz.make_tensor(d.extent, d.stride, d.label) for d in
+                                               (Bd, Xd, Cd)), 9, None, hX)
+            if st != "SUCCESS":
+                raise Fail(f"data NULL, B packed: plan {st}")
+            try:
+                for what, a_, b2, want in (
+                        ("B packed", plainB, OP(None, pP, pb_, hX), "SUCCESS"),
+                        ("B packed, A in-line NULL", OP(None, None, 0, None), good, "INVALID_VALUE"),
+                        ("B packed, both NULL", OP(None, None, 0, None), OP(None, pP, pb_, hX), "INVALID_VALUE")):
+                    st = lib.contract_packed(pl2, 1.0, a_, b2, 0.0, pC, pW, 1 << 19)
+                    if st != want:
+                        raise Fail(f"data NULL, {what}: {st}, expected {want}")
+                    cuda.sync()
+                    n += 1
+            finally:
+                lib.plan_destroy(pl2)
+            # §6b.12: without the data pointer C may lie where X was: same bits as elsewhere
+            cuda.upload_raw(pB, tc.gen(rng, (84,), "uniform"))
+            got = []
+            for Cp in (pC, pX):
+                if call(OP(None, pP, pb_, hX), plainB, Cp=Cp) != "SUCCESS":
+                    raise Fail("data NULL, C in X's memory")
+                cuda.sync()
+                got.append(np.empty(60))
+                cuda.download_raw(got[-1], Cp)
+            if not np.array_equal(*got) or not np.isfinite(got[0]).all() or not got[0].any():
+                raise Fail("data NULL: C in X's memory differs")
+            n += 1
+            cuda.upload_raw(pX, tc.gen(rng, (105,), "uniform"))
             # imd_contract on a plan with a packed slot
             if lib.contract(plan, 1.0, pX, pB, 0.0, pC, pW, ws_bytes) != "PACK_MISMATCH":
                 raise Fail("imd_contract on a packed plan")
@@ -844,7 +1060,7 @@ def suite_api(lib, cuda, verbose):
               f"imd_contract_packed and imd_pack check orders)")
 
 
-SUITES = {"packed": suite_packed, "reuse": suite_reuse, "api": suite_api,
+SUITES = {"packed": suite_packed, "reuse": suite_reuse, "nodata": suite_nodata, "api": suite_api,
           "k_align": suite_k_align}
 
 

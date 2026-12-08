@@ -6,8 +6,8 @@
 Every combination of the three bits over the emitter sets {0 (baseline), 1 (E1), 5 (E1 + F1), 7 (E1 + Q1 + F1)} is forced (imd_test_set_seq) on a list of
 contractions whose operands are read by KL (imd_test_set_fused(2) forces it for both operands; 3 = 64-row tiles, many chunks per row): odd shapes and tails, K not
 a multiple of the vector width or of 16, rows of one chunk, two chunks and more than two chunks (the 4-values-per-thread kernel), g > 1 groups, batched, strided
-rows (odd row pitch: row bases that are not 16-byte aligned), a transposed operand (the gather path of klload), a base pointer offset by one double (misaligned: klload
-must not be taken, or fall back), zero rows, Inf, NaN and subnormals. The output hash must be one value per case over ALL sets, and the launch counter
+rows (odd row pitch: row bases that are not 16-byte aligned), a transposed operand (the gather path of klload), K indices stored apart in one operand only, a base pointer offset by one double (misaligned: klload
+must not be taken, or fall back), zero rows, Inf, NaN and subnormals. The output hash must be one value per case over ALL sets, equal to a run without KL, and the launch counter
 (imd_test_kl_launch_counts) must show that each operand ran the kernel the set asks for: E = 4 / 8 / 16 values per thread and Kb (bit 0 klwarp, bit 1 klload,
 which the launch takes only for a unit-stride k read along k-bar and a 16-byte aligned base: by bit 32 klload for at most two chunks, by bit 512 kllong for more). A bit that silently ran the baseline kernel
 would pass every bit-identity test; the counter is the guard. The committed hashes, the oracle suites and the sequence-set readback are the other tests of these bits
@@ -54,6 +54,17 @@ def cases(quick):
     # a transposed operand: k is not the unit stride (the gather path)
     cs.append(("transposed_B", tens([31, 3000], [1, 3]), tens([3000, 27], [3, 2]), tens([31, 27], [1, 2]), 14, 0, "u", 2))
     cs.append(("transposed_AB", tens([3000, 31], [3, 1]), tens([3000, 27], [3, 2]), tens([31, 27], [1, 2]), 14, 0, "pow2", 2))
+    # Two K indices (labels 3, 5) stored apart in one operand, together in the other: the K class has two fused modes, and the contiguous operand
+    # must still take the direct loads (host/analysis.hpp k_affine_of). The larger operand sets the order of the K indices.
+    cs.append(("splitB_two_chunks", tens([9, 3, 1500], [1, 3, 5]), tens([3, 20, 1500], [3, 2, 5]), tens([9, 20], [1, 2]), 14, 0, "u", 2))
+    cs.append(("splitB_long", tens([5, 4, 4100], [1, 3, 5]), tens([4, 8, 4100], [3, 2, 5]), tens([5, 8], [1, 2]), 14, 0, "pow2", 2))
+    cs.append(("splitA_long_n8", tens([4, 11, 4101], [3, 1, 5]), tens([6, 4, 4101], [2, 3, 5]), tens([11, 6], [1, 2]), 8, 0, "u", 2))
+    cs.append(("splitB_offset_ptr_A", tens([9, 3, 1500], [1, 3, 5], off=1), tens([3, 20, 1500], [3, 2, 5]), tens([9, 20], [1, 2]), 14, 0, "u", 2))
+    # contiguous K indices with stride 2 (a run, but no direct loads), and a hole of one element between the runs of A (no run)
+    cs.append(("splitB_stride2_A", tens([9, 3, 1500], [1, 3, 5], [9000, 3000, 2]), tens([3, 20, 1500], [3, 2, 5]), tens([9, 20], [1, 2]), 14, 0, "u", 2))
+    cs.append(("hole_A", tens([9, 3, 1500], [1, 3, 5], [4503, 1501, 1]), tens([20, 3, 1500], [2, 3, 5]), tens([9, 20], [1, 2]), 14, 0, "u", 2))
+    # both contiguous, but in opposite K orders: only the larger operand (B) is one run in the plan's order
+    cs.append(("opposite_orders", tens([9, 60, 70], [1, 3, 5]), tens([20, 70, 60], [2, 5, 3]), tens([9, 20], [1, 2]), 14, 0, "u", 2))
     # many chunks per row with 64-row tiles (fused mode 3), a one-chunk and a two-chunk row there too
     cs.append(("tiles64_k900", tens([30, 900], [1, 3]), tens([26, 900], [2, 3]), tens([30, 26], [1, 2]), 14, 0, "pow2", 3))
     cs.append(("tiles64_k100", tens([30, 100], [1, 3]), tens([26, 100], [2, 3]), tens([30, 26], [1, 2]), 14, 0, "u", 3))
@@ -63,7 +74,7 @@ def cases(quick):
     cs.append(("specials_long", tens([12, 12300], [1, 3]), tens([11, 12300], [2, 3]), tens([12, 11], [1, 2]), 14, 0, "pow2", 2, "specials"))
     if quick:
         cs = [c for c in cs if c[0] in ("k4096_chunk1", "k1000_tail", "k8192_two_chunks", "odd_pitch_A", "offset_ptr_A", "transposed_B", "specials", "g4_n14",
-                                        "k8300_three_chunks", "specials_long")]
+                                        "k8300_three_chunks", "specials_long", "splitB_two_chunks", "splitB_long", "hole_A", "opposite_orders")]
     return cs
 
 
@@ -126,12 +137,19 @@ def run(lib, cuda, case, bits, fmode, counts_wanted=True):
 def expect(case, bits, fmode, k_hat):
     """The KL launches {(E, Kb): count} a set must produce: one per operand."""
     out = {}
-    for X in (case[1], case[2]):
-        unit = X["stride"][-1] == 1 and X["label"][-1] == 3   # k is the last mode, read along k-bar
+    both = (case[1], case[2])
+    size = [int(np.prod(X["extent"])) for X in both]
+    big = both[1] if size[1] > size[0] else both[0]           # its strides order the K indices (labels 3, 5), smallest first
+    order = sorted((s, l) for s, l in zip(big["stride"], big["label"]) if l in (3, 5))
+    for X in both:
+        dim = {l: (e, s) for e, s, l in zip(X["extent"], X["stride"], X["label"])}
+        ks = [dim[l] for _, l in order]
+        unit = ks[0][1] < min(s for l, (e, s) in dim.items() if l not in (3, 5))   # read along k-bar: no row or batch index is closer in memory
+        run = ks[0][1] == 1 and all(b[1] == a[0] * a[1] for a, b in zip(ks, ks[1:]))
         # chunks per row: tk = 4096 along k-bar (the whole tile), 512 when the rows are read side by side (k not unit-stride), 64 with the 64-row tiles of mode 3
         nc = -(-k_hat // 64) if fmode == 3 else max(1, -(-k_hat // (4096 if unit else 512)))
         aligned = (X["off"] % 2 == 0)
-        direct = unit and aligned
+        direct = unit and run and aligned
         if nc > 2:   # kllong (512) takes the direct loads here, klload (32) only for the rows held on chip
             e, kb = 4, (1 if bits & 16 else 0) | (2 if (bits & 512) and direct else 0) | (4 if bits & 256 else 0)
             if kb == 7 and case[4] <= 16:   # klcs (4096): only on Kb 7 with E = 4, W = 2 (N <= 16)
@@ -162,7 +180,12 @@ def main():
     try:
         for case in cases(args.quick):
             fmode = case[7]
-            ref = None
+            # The reference runs no KL (fused mode 0: K1, then the pack K2 / K3). Those kernels always read the K offsets from the vector, so a wrong
+            # decision about contiguous K indices (k_affine_of), which every KL variant would share, shows up as a different hash.
+            ref, seen, _ = run(lib, cuda, case, emit_sets[0], 0)
+            n += 1
+            if seen:
+                bad.append(f"{case[0]}: the reference ran KL {seen}")
             # klcs (issue 21 task 20) on the sets that take it (klwarp + klload + klf64 + kllong) and on one that does not (klwarp + kllong)
             extra = [(base, 27 | 32) for base in emit_sets] + [(emit_sets[-1], 17 | 32)]
             for base, kl in list(itertools.product(emit_sets, range(32))) + extra:
@@ -172,9 +195,8 @@ def main():
                     (4096 if kl & 32 else 0)
                 h, seen, k_hat = run(lib, cuda, case, bits, fmode)
                 n += 1
-                ref = ref or h
                 if h != ref:
-                    bad.append(f"{case[0]} seq {bits}: hash {h}, reference {ref} (seq {emit_sets[0]})")
+                    bad.append(f"{case[0]} seq {bits}: hash {h}, reference {ref} (K1 + K2 / K3, seq {emit_sets[0]})")
                 want = expect(case, bits, fmode, k_hat)
                 if seen != want:
                     bad.append(f"{case[0]} seq {bits}: KL launches {seen}, expected {want}")

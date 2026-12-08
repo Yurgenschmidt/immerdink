@@ -368,7 +368,8 @@ int main(void) {
     CHECK(reg[IMD_REGION_SA].bytes == 0 && reg[IMD_REGION_FA].bytes == 0 &&
           reg[IMD_REGION_RA].bytes == 0 && reg[IMD_REGION_SB].offset == 0 &&
           reg[IMD_REGION_W].offset == 6144);
-    /* the packed plan: no pack launches for A in the 4 later groups (KF packs B only) */
+    /* the packed plan: no pack launches for A in the 4 later groups (KF packs B only), and one
+     * launch after K5 (k5_nan, DESIGN §6b.12) */
     imd_lowering_t lp, lu;
     memset(&lp, 0, sizeof lp);
     memset(&lu, 0, sizeof lu);
@@ -376,10 +377,10 @@ int main(void) {
     CHECK(imd_lowering(&A, &B, &C, &opt, &lu) == IMD_STATUS_SUCCESS && lu.packed == 0);
     CHECK(imd_lowering_packed(&A, &B, &C, &opt, &pkA, &lp) == IMD_STATUS_SUCCESS);
     CHECK(lp.packed == 1 && lp.pack_mismatch == 0 && lp.workspace_bytes == 28416 && lp.fused == 1);
-    CHECK(lp.kernel_launches == lu.kernel_launches - 4 && lp.plan_host_bytes > lu.plan_host_bytes);
+    CHECK(lp.kernel_launches == lu.kernel_launches - 4 + 1 && lp.plan_host_bytes > lu.plan_host_bytes);
     CHECK(imd_lowering_packed(&A, &B, &C, &opt, &pkAB, &lp) == IMD_STATUS_SUCCESS);
     CHECK(lp.packed == 3 && lp.fused == 0 && lp.fused_large == 0 &&
-          lp.kernel_launches == 1 + lp.gemm_launches + 1); /* K0, K4, K5 */
+          lp.kernel_launches == 1 + lp.gemm_launches + 2); /* K0, K4, K5, k5_nan */
     /* PACK_MISMATCH reasons: N, rounding (the summary stays valid, lowered = 1) */
     {
       imd_pack_desc_t bad = pa;

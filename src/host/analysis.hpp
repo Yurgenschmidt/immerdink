@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "checked.hpp"
 #include "export.hpp"
 #include "immerdink/immerdink_host.h"
 #include "index_map.hpp"
@@ -163,6 +164,29 @@ inline int kl_tile_lg_k(bool along_rows, int64_t k_hat) {
   int lg_tk = 6;
   while (lg_tk < 12 && (int64_t{1} << lg_tk) < k_hat) ++lg_tk;
   return lg_tk;
+}
+
+// Issue 21 (docs/NOTES-21.md "Direct loads per operand"): is operand x affine in k-bar, v_k[h] = h * stride? The K class is fused
+// for both operands together (DESIGN §5 step 9), so an operand whose K indices are contiguous still has several K modes when the
+// other operand stores them apart. Asked per operand: every mode must start where the one before it ends. launch_kl decides its
+// vector-free offsets and, for stride 1, the direct loads with this rule.
+struct KAffine {
+  bool affine = false;
+  int64_t stride = 0;
+};
+inline KAffine k_affine_of(const VecDesc& vd, int x) {
+  constexpr int cls = static_cast<int>(LabelClass::K);
+  KAffine r;
+  int64_t next = 0;
+  for (int32_t t = 0; t < vd.count[cls]; ++t) {
+    const VecMode& m = vd.modes[static_cast<size_t>(vd.first[cls] + t)];
+    if (t == 0) r.stride = m.stride[x];
+    else if (m.stride[x] != next) return KAffine{};
+    // the end of this run; only a later mode needs it, and a run beyond int64 continues nowhere
+    if (t + 1 < vd.count[cls] && !mul_i64(m.stride[x], m.extent, &next)) return KAffine{};
+  }
+  r.affine = vd.count[cls] > 0;
+  return r;
 }
 
 // ---- Issue 21 (docs/NOTES-21.md): K1's L2 budgets are fractions of the card's L2 ----
@@ -354,7 +378,8 @@ inline K5Launch k5_launch(bool batch_fast, int64_t b, int64_t m, int64_t n, int 
 // scale launch per operand (K1 of it, or v1.6 KL), then per residue group two packs (+ one
 // launch zeroing the B rows n..n_hat-1 if n_hat > n), except group 1's packs of KF (both
 // operands) or of the KL operands (KL_B zeroes those rows itself), the K4 launches, and K5.
-// v1.7: a packed operand (e.packed) has no scale and no pack launch.
+// v1.7: a packed operand (e.packed) has no scale and no pack launch; v1.23 (§6b.12): a call with
+// one has one more launch after K5 (k5_nan).
 // `fused`, `fused_large` and `resident` are the plan's choices (fused_path, fused_large,
 // vec_mode = IMD_VEC_RESIDENT); `k4_launches` is plan_k4_counts.
 IMD_HOST_INTERNAL int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large,

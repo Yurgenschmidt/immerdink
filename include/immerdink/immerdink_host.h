@@ -272,7 +272,8 @@ IMD_API imd_status_t imd_lowering(const imd_tensor_t* A, const imd_tensor_t* B,
  * k_hat = ceil(k)_16; format 2, host API 9: k_hat = ceil(k)_64; a pack's format is that of
  * its k, 2 iff k > 96, §4b):
  *   sig   int16 sigma of row (lambda, rho) at index lambda r + rho
- *   flag  u8 flag, same index
+ *   flag  u8 flag, same index: 0 finite, 1 the row holds an Inf or NaN (2, never packed, is
+ *         reserved for packing in pieces, DESIGN §6b.12; a contraction gives NaN for it)
  *   res   int8 residue of plane l, row (lambda, rho), k-bar at l b r k_hat + (lambda r + rho)
  *         k_hat + k-bar; zero K padding; a zeroed tail of (ceil(r)_16 - r) k_hat bytes
  * regions at 256-aligned offsets, every byte written (gaps 0). imd_pack (immerdink.h) writes
@@ -405,7 +406,8 @@ IMD_API imd_status_t imd_workspace_layout_packed(const imd_tensor_t* A, const im
 /* imd_lowering of the packed plan (imd_plan_create_packed): the same statuses as
  * imd_workspace_size_packed, then the §3.2 RN acceptance (kappa >= T -> NOT_SUPPORTED, last).
  * workspace_bytes, fused, fused_large, kernel_launches and the plan bytes describe the packed
- * plan (no K1 or pack launch for a packed operand; KF / KL work on the in-line operand only);
+ * plan (no K1 or pack launch for a packed operand; KF / KL work on the in-line operand only;
+ * one more launch after K5, see data = NULL in immerdink.h);
  * version 5 adds packed (caller's operands) and pack_mismatch (the reason of PACK_MISMATCH,
  * with lowered = 1 and the summary fields valid as for NOT_SUPPORTED). */
 IMD_API imd_status_t imd_lowering_packed(const imd_tensor_t* A, const imd_tensor_t* B,

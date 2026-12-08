@@ -90,6 +90,7 @@ ByteInterval bytes_at(const void* p, uint64_t n) {
 // For src/test_hooks.cpp (same library, not exported): the plan's execution data.
 namespace imd::detail {
 const ExecPlan* exec_of(imd_plan_t plan) { return plan == nullptr ? nullptr : &plan->exec; }
+const ExecPlan* exec_of_pack(imd_pack_t pack) { return pack == nullptr ? nullptr : &pack->exec; }
 PackSource pack_source_of(imd_pack_t pack) {
   return {static_cast<int32_t>(pack->tensor.label.size()), pack->tensor.label.data(), &pack->pl};
 }
@@ -144,6 +145,20 @@ imd_status_t imd_plan_info(imd_plan_t plan, imd_device_info_t* info) {
 }  // extern "C"
 
 namespace {
+
+// The instruction-sequence set of the current device's class for imd_pack: what plan_create gives a plan
+// on that device. Two attribute queries, not device_state: imd_pack_create does no device work and does not
+// judge the device (immerdink.h). If a query fails, the baseline set (0); every set writes the same bytes.
+uint16_t current_device_seq() {
+  int device = 0, major = 0, minor = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    cudaGetLastError();
+    return 0;
+  }
+  return static_cast<uint16_t>(imd::detail::seq_default_for(major, minor));
+}
 
 // imd_plan_create and imd_plan_create_packed (src: the packs of the caller's A and B, or null).
 imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_tensor_t* B,
@@ -294,6 +309,7 @@ imd_status_t imd_pack_create(imd_handle_t handle, const imd_pack_desc_t* desc, i
     p->pl = std::move(pl);
     imd::detail::pack_exec(p->pl, &p->exec);  // libimmerdink_host: the launch data of imd_pack
     p->exec.kl_lg_rows = imd::detail::pack_kl_lg_rows(p->exec);
+    if (p->pl.layout.total > 0) p->exec.seq = current_device_seq();
     *pack = p.release();
     return IMD_STATUS_SUCCESS;
   } catch (const std::bad_alloc&) {
@@ -410,13 +426,17 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
       return IMD_STATUS_PACK_MISMATCH;  // host-only compare of O(rank) words
     }
   }
-  // §6 null rule with `data`; a packed slot's buffer whenever it is read.
+  // §6 null rule with `data`; a packed slot's buffer whenever it is read. §6b.12: a packed
+  // operand of an EMULATE plan may come without its FP64 data (flagged outputs are then NaN).
+  // Only the mode and the slot decide that. No such plan takes the native kernel: a pack has k != 1.
   const bool reads_ab = alpha != 0.0 && e.k != 0;
   const bool reads_pack = reads_ab && imd::detail::emulates(e);
   const uint64_t need = e.layout.total;
-  if (C == nullptr || (reads_ab && (A->data == nullptr || B->data == nullptr)) ||
-      (need > 0 && ws == nullptr))
-    return IMD_STATUS_INVALID_VALUE;
+  if (C == nullptr || (need > 0 && ws == nullptr)) return IMD_STATUS_INVALID_VALUE;
+  for (int x = 0; x < 2; ++x)
+    if (reads_ab && op[x]->data == nullptr &&
+        (plan->slot_key[x].empty() || plan->options.mode != IMD_EMULATE))
+      return IMD_STATUS_INVALID_VALUE;
   for (int x = 0; x < 2; ++x)
     if (!plan->slot_key[x].empty() && reads_pack && e.pack_bytes[role[x]] > 0 &&
         op[x]->packed == nullptr)

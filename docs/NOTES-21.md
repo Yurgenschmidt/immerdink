@@ -315,3 +315,32 @@ carry KL features, which shifts the `kl.chain` refit data.
 **Hooks.** `imd_test_set_fused(6)` applies the sm_90 rules at the device's SM count on any device. The bench hooks
 `fused=a|b|ref` (4 / 5 / 7) start from the v1.6 rule (KL for every in-line operand), so duels stay meaningful where the device
 rule already dropped an operand.
+
+## Direct loads per operand
+
+**What.** KL, the kernel that scales and encodes long rows, has two ways to read an operand. *Direct loads* take consecutive values
+straight from memory into registers. They need the contracted indices to be contiguous: one run of stride 1. Every other operand is
+*gathered* element by element. On an H200 the gather takes 1.8 times as long at k = 16384, and 2.4-2.7 times at k of 240,000 or more
+(`imd_pack` alone, 6 or 8 moduli, at least 132 rows). Direct loads are on by default on H100 and H200 only.
+
+**The defect.** Before a call runs, neighbouring contracted indices are merged into one *fused mode* if they are contiguous in both operands
+(DESIGN §5 step 9). The host allowed direct loads only if a single fused mode was left. So one operand that stores its contracted indices
+apart also sent the other, contiguous one to the gather.
+
+Example: t2(i j c d) · V(a c b d), summed over c and d, last index contiguous. V has b between c and d. t2 is contiguous in (c d), but was
+gathered too. Encoding t2 took 48 ms on an H200 (benzene dimer, cc-pVQZ, 8 moduli), and 16 ms in the same contraction with V stored as
+(a b c d). Both were measured before this change.
+
+**The rule now.** `k_affine_of` (host/analysis.hpp) asks each operand by itself: in the plan's order of the contracted indices, every mode must
+start where the one before it ends. The kernels are unchanged, and both read paths give the same bits. The other conditions for direct loads
+stay as they were (docs/NOTES-23.md, `klload`). On cards without direct loads the change only saves the gather an offset lookup.
+
+**Limits.**
+- A plan has one order of the contracted indices: that of the operand with more rows, or of a packed operand. If both operands are contiguous
+  but in opposite orders, only one of them is a run.
+- `imd_pack` was not affected: a pack fuses its own indices only.
+- KF, the kernel for short rows, still uses the joint test. The effect there was not measured.
+- An operand with separate contracted indices is still gathered, although its last index alone may be a long contiguous run.
+
+**Test.** `kl_bits` has cases with the contracted indices apart in one operand, with a hole between runs, with stride 2, and with opposite
+orders. It compares the output bits with a run that does not use KL, and checks with the launch counter which kernel each operand ran.

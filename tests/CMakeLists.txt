@@ -524,13 +524,37 @@ if(Python3_FOUND)
   endif()
   # DESIGN v1.7 §6b packed operands: imd_pack (every byte) and imd_contract_packed vs
   # spec/oracle.py, bit for bit, with the allocation shim; reuse; statuses.
-  foreach(suite packed reuse api k_align)
+  foreach(suite packed reuse nodata api k_align)
     add_test(NAME packed_${suite}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
     set_tests_properties(packed_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim}")
   endforeach()
+  # imd_pack runs the device class's instruction sequences, as plans do: every packed byte again under the baseline (0), E1 (1, the sm_89
+  # default) and the pack bits of the sm_90 default (57271), whatever GPU runs the tests.
+  foreach(seq 0 1 57271)
+    if(seq EQUAL 57271 AND NOT IMMERDINK_SEQ_TWINS)
+      continue()
+    endif()
+    add_test(NAME packed_packed_seq${seq}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite packed -v)
+    set_tests_properties(packed_packed_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                         ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
+  endforeach()
+
+  # §6b.12 (NaN for flagged outputs without the FP64 data, and for rows never packed) in the K5 kernels of H100 / H200: the k5fin kernels (set 133 with the limb CRT, as
+  # contract_*_k5fin) and their FP64-finish twins k5ro (133 + 8192).
+  if(IMMERDINK_SEQ_TWINS)
+    foreach(seq 133 8325)
+      add_test(NAME packed_nodata_k5set${seq}
+               COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                       --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite nodata -v)
+      set_tests_properties(packed_nodata_k5set${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                           ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq};IMD_TEST_K5_CRT=1")
+    endforeach()
+  endif()
 
   # DESIGN v1.19 §6g (NOTES-C1 §4.1, stage 0): precision phases on the GPU vs spec/oracle.py,
   # one fresh process per suite (graph_phases captures phases whose N never ran in its
