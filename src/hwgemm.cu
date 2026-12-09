@@ -32,10 +32,14 @@ bool dev_info(DevInfo* out) {
 
 int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
+// Whether this device runs the Sm90 family: compute capability 9.x and kernels built for it.
+// The launches and the occupancy query must agree (on sm_120 the Sm90 tiles do not fit).
+bool sm90_here(const DevInfo& di) { return hw_sm90_class(di.major) && hw_sm90_usable(); }
+
 }  // namespace
 
 int32_t hwgemm_tile(int64_t m, int64_t n, int64_t b, int cc_major, int sms) {
-  return hw_tile_rule(m, n, b, cc_major >= 9, sms);
+  return hw_tile_rule(m, n, b, hw_sm90_class(cc_major), sms);
 }
 
 int& hw_tile_override() {
@@ -149,10 +153,12 @@ cudaError_t hw_kernel_occupancy(int32_t index, int32_t* out, int32_t* binary, in
     case 0: return plain_occupancy(hw_pack_kernel, 256, out, binary, ptx);
     case 1: return plain_occupancy(hw_pack_rows_kernel, kPackT * kPackRowsY, out, binary, ptx);
     case 2 + kHw128x128: case 2 + kHw64x128: case 2 + kHw64x64: {
-      // Without usable Sm90 kernels only the Sm80 64x64 tile runs (hwgemm_tile): every tile
-      // reports its row (the Sm90 128-row tiles need more shared memory than sm_8x has).
+      // Without the Sm90 family (sm90_here) only the Sm80 64x64 tile runs (hwgemm_tile): every
+      // tile reports its row (the Sm90 128-row tiles need more shared memory than sm_8x / sm_12x have).
       const int32_t tile = index - 2;
-      if (!hw_sm90_usable()) return hw_own_sm80_occupancy(out, binary, ptx);
+      DevInfo di;
+      if (!dev_info(&di)) return cudaErrorInvalidDevice;
+      if (!sm90_here(di)) return hw_own_sm80_occupancy(out, binary, ptx);
       return hw_own_sm90_occupancy(tile, out, binary, ptx);
     }
     default: return cudaErrorInvalidValue;
@@ -173,7 +179,7 @@ imd_status_t hwgemm_enqueue(const HwGemmCall& call, cudaStream_t stream) {
   if (call.b == 0 || call.m == 0 || call.n == 0) return IMD_STATUS_SUCCESS;
   DevInfo di;
   if (!dev_info(&di)) return IMD_STATUS_CUDA_ERROR;
-  const bool sm90 = di.major >= 9 && hw_sm90_usable();
+  const bool sm90 = sm90_here(di);
   if (!sm90 && di.major < 8) return IMD_STATUS_NOT_SUPPORTED;
   HwNorm c{call.m, call.n, call.k, call.b, call.A, call.B, call.C, call.ldc, call.c_bstride,
            call.alpha, call.beta, call.tile};
@@ -214,7 +220,7 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   if (call.b == 0 || call.m == 0 || call.n == 0) return IMD_STATUS_SUCCESS;
   DevInfo di;
   if (!dev_info(&di)) return IMD_STATUS_CUDA_ERROR;
-  const bool sm90 = di.major >= 9 && hw_sm90_usable();
+  const bool sm90 = sm90_here(di);
   if (!sm90 && di.major < 8) return IMD_STATUS_NOT_SUPPORTED;
   HwOwnCall c = call;
   if (c.tile < 0) c.tile = hwgemm_tile(c.m, c.n, c.b, sm90 ? 9 : 8, di.sms);

@@ -45,8 +45,8 @@ struct HwGemmCall {
 
 // The provisional tile rule (NOTES-HWGEMM §4.3 gate, 6 shapes on H100; the per-shape rule is
 // a deliverable of the tuning step): 64x64 when a 64-row tile already covers m or n, else
-// 64x128 when 128x128 tiles would fill fewer than half the SMs, else 128x128. sm_80 / sm_89:
-// always 64x64.
+// 64x128 when 128x128 tiles would fill fewer than half the SMs, else 128x128. Outside compute
+// capability 9.x (hw_sm90_class): always 64x64.
 int32_t hwgemm_tile(int64_t m, int64_t n, int64_t b, int cc_major, int sms);
 
 // Test / benchmark hook (imd_test_set_hw_tile, imd_prof_set_hw_tile): the tile of HWGEMM plans created afterwards,

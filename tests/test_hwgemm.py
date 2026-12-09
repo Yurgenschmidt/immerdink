@@ -343,7 +343,7 @@ def suite_stage2(lib, cuda, rng, ab, quick, verbose, cc_major):
     zero signs exact), scattered C, multi-mode batches, their combinations, every tile, with
     k on and off the K tile."""
     I1, J1, K1, K2, L = 1, 2, 3, 4, 6
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
     shapes = [(6, 3, 9, 1), (70, 33, 17, 1), (130, 200, 64, 2)]
     if not quick:
@@ -408,7 +408,7 @@ def suite_orders(lib, cuda, rng, ab, quick, verbose, cc_major):
     stride. The workspace must be the vectors alone (no pack). Then INT8 packs given to a HWGEMM
     plan: checked and ignored, whatever order they prescribe."""
     I1, I2, I3, J1, J2, J3, K1, L = 1, 2, 3, 4, 5, 6, 7, 8
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
 
     def vec_only(name, A, B, Cd):
@@ -609,7 +609,7 @@ def suite_slabs(lib, cuda, rng, ab, quick, verbose, cc_major):
     PA / PB, then the own GEMM), against the DIRECT slab chain; k_slab rounded up to 16 and
     a last slab shorter than L."""
     I1, J1, K1, L = 1, 2, 3, 6
-    tiles = (0, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 2) if cc_major == 9 else (2,)
     n = 0
     for (i_, j_, k_, b_) in [(70, 33, 100, 1), (130, 65, 257, 2)][: 1 if quick else 2]:
         def mk(labels, ex, st):
@@ -639,7 +639,7 @@ def suite_own(lib, cuda, rng, ab, quick, verbose, cc_major):
     """The own kernel (hw_own.cuh) on fully affine calls equals stage 1's CUTLASS
     GemmUniversal bit for bit (zero signs included) on every tile and layout pair: the probe
     of the epilogue's accumulator coordinates."""
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
     for (i_, j_, k_, b_) in ((64, 64, 16, 1), (129, 65, 33, 1), (200, 136, 333, 3)):
         for la in "rc":
@@ -664,7 +664,7 @@ def suite_resident(lib, cuda, rng, ab, quick, verbose, cc_major):
     reason to need them (packed A, scattered C: workspace 0, several batch modes) and a fully
     affine call, which has none."""
     I1, J1, K1, L = 1, 2, 3, 6
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     kw = dict(vec=hz.VEC_RESIDENT, tiles=tiles, verbose=verbose)
     A0, B0, C0 = (Desc([I1, K1], [70, 33], [33, 1]), Desc([K1, J1], [33, 41], [41, 1]),
                   Desc([I1, J1], [70, 41], [41, 1]))
@@ -686,7 +686,7 @@ def suite_order(lib, cuda, rng, ab, quick, verbose, cc_major):
     tile computed twice, or never, is wrong. C column-major runs as C^T: the row tiles are in strips."""
     I1, J1, K1 = 1, 2, 3
     n = 0
-    for w, tiles in (((64, (2,)), (128, (0, 1))) if cc_major >= 9 else ((64, (2,)),)):
+    for w, tiles in (((64, (2,)), (128, (0, 1))) if cc_major == 9 else ((64, (2,)),)):
         for t in range(1, 18):
             i_, j_, k_ = 2 * w + 5, t * w - (t % 3), 3
             kw = dict(tiles=tiles, verbose=verbose)
@@ -706,7 +706,7 @@ def suite_chunks(lib, cuda, rng, ab, quick, verbose, cc_major):
     latter also through the own kernel on every tile: 65535 * 64 is not a multiple of 128, so a
     128-wide tile straddles the chunk border and must store only its own chunk's columns (with
     beta != 0 a column stored twice is wrong)."""
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
     A, B, Cd = gemm_case(2, 3, 5, 70000, "r", "r", "r", batch=True)
     n += run_case(lib, cuda, "70000 batches", A, B, Cd, [(1.0, 0.0), (3.0, -2.0)], rng,
@@ -726,9 +726,21 @@ def suite_chunks(lib, cuda, rng, ab, quick, verbose, cc_major):
 
 
 def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
-    """Every tile the device has (sm_90+: three; sm_80 / sm_89: 64x64) is bit-identical."""
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    """Every tile the device has (compute capability 9.x: three; any other: 64x64) is bit-identical."""
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
+    # The plan's own tile (src/api.cpp, hwgemm_tile): 2048^2 is 256 tiles of 128x128, enough for
+    # 128x128 on any SM count up to 512, but only compute capability 9.x has that tile (on sm_120
+    # the Sm90 kernels failed to launch). Then the call runs with it.
+    A, B, Cd = gemm_case(2048, 2048, 16, 1, "r", "r", "r")
+    st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+    if st != "SUCCESS":
+        raise Fail(f"plan tile: HWGEMM plan {st}")
+    got, want = plan_tile(lib, ph), 0 if cc_major == 9 else 2
+    lib.plan_destroy(ph)
+    if got != want:
+        raise Fail(f"plan tile on compute capability {cc_major}: {got}, want {want}")
+    n += run_case(lib, cuda, "the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
     for shape in ((130, 260, 77, 2), (300, 129, 1000, 1)):
         A, B, Cd = gemm_case(*shape, "c", "r", "r", batch=shape[3] > 1)
         n += run_case(lib, cuda, f"tiles {shape}", A, B, Cd, ab, rng, tiles=tiles, verbose=verbose)
