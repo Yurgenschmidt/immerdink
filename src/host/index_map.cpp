@@ -596,8 +596,10 @@ int64_t hw_offset(const Lowered& lw, int g, int X, int64_t idx) {
 // as the move choice: the decision sets the workspace, which must not depend on the card.
 // A group (copy v2, analysis/20261209-steps345-job review): u batches fill a 128-byte line of C
 // (u = 16, or the first batch extent if smaller), so G is a multiple of u; G m n <= 2^22 (PC <= 32
-// MiB) where u m n fits, else G = u and the rows are split into blocks of R, a multiple of 128 (the
-// tile height) with u R n <= 2^22, at least 128. G <= b and <= 65520 (one batch chunk).
+// MiB) where u m n fits; else G = u with all rows while u m n <= 2^24 (128 MiB; immerdink-eval
+// analysis/20261209-copyv2-job: splitting rows cost the GEMM 5 %); else G = u and the rows are split
+// into blocks of R, a multiple of 128 (the tile height) with u R n <= 2^22, at least 128. G <= b and
+// <= 65520 (one batch chunk).
 int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab, int64_t* rows) {
   const std::vector<FusedMode>& Lf = lw.fused[kL];
   *rows = 0;
@@ -627,10 +629,14 @@ int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab, int64_t
   if (i128{kk} * U > 80 * ((i128{3} * lines * d - 32) * U - (i128{1} << 26))) return 0;
   const int64_t u = std::min<int64_t>(16, Lf.front().extent);
   constexpr i128 kPc = i128{1} << 22;  // elements of PC: 32 MiB
+  constexpr i128 kPcLine = i128{1} << 24;  // ... up to 128 MiB for one line's batches with all rows (copy-v2 job:
+                                           // a row split costs the GEMM 5 % on batchfast, more than the copy saves)
   const i128 mn = i128{lw.m} * lw.n;
   int64_t g, r = lw.m;
   if (u * mn <= kPc) {
     g = static_cast<int64_t>(std::min<i128>(kPc / mn / u * u, 65520));
+  } else if (u * mn <= kPcLine) {
+    g = u;
   } else {
     g = u;
     r = static_cast<int64_t>(std::max<i128>(128, kPc / (i128{u} * lw.n) / 128 * 128));

@@ -290,8 +290,8 @@ def test_narrow(lib):
 def rule_stage(m, n, k, b, sms=132):
     """DESIGN §6i.2 staged C, for C = i j l with l fastest, b >= 16 and m, n >= 8 (every element
     of one warp store on its own 128-byte line: lines = 32): (batches, rows) per group, (0, 0) = direct.
-    Groups: multiples of 16 batches (C's 128-byte line) with G m n <= 2^22, else 16 batches x R rows,
-    R a multiple of 128 with 16 R n <= 2^22 (at least 128)."""
+    Groups: multiples of 16 batches (C's 128-byte line) with G m n <= 2^22, else 16 batches with all rows
+    while 16 m n <= 2^24, else 16 batches x R rows, R a multiple of 128 with 16 R n <= 2^22 (at least 128)."""
     t = rule_tile(m, n, b, sms)
     tm, tn = ((128, 128), (64, 128), (64, 64))[t]
     d = 2 if 3 * (-(-m // tm)) * (-(-n // tn)) >= 132 else 1
@@ -300,13 +300,15 @@ def rule_stage(m, n, k, b, sms=132):
         return 0, 0
     if 16 * m * n <= 2 ** 22:
         return min(2 ** 22 // (m * n) // 16 * 16, 65520, b), m
+    if 16 * m * n <= 2 ** 24:
+        return min(16, b), m
     return min(16, b), min(max(128, 2 ** 22 // (16 * n) // 128 * 128), m)
 
 
 def test_stage(lib):
     """§6i.2 staged C: C's fastest index a batch. The workspace's PC region (8 G R n), the
     launches (K0, then per group the GEMM and the copy) and the predicted copy phase, for
-    random shapes against the rule written out above; then batchfast (16 x 1024^3: 16 batches x 256 rows)."""
+    random shapes against the rule written out above; then batchfast (16 x 1024^3: 16 batches, all rows, PC 128 MiB)."""
     rng = random.Random(77)
     staged = 0
     for _ in range(200):

@@ -6046,12 +6046,15 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
     132 SMs, as for the move choice, because the decision sets the workspace, which must not depend on the card.
   - *Groups* (copy v2): a group is G batches x R rows of C. u = min(16, the first batch extent) batches fill one
     128-byte line of C, so G is a multiple of u: the largest with G·m·n ≤ 2²² (PC ≤ 32 MiB), at most b and 65520
-    (one batch chunk), and R = m; if even u·m·n is larger, G = u and R = the largest multiple of 128 (the tile
-    height) with u·R·n ≤ 2²², at least 128 (so PC exceeds 32 MiB only when u·128·n does: n > 2048 for u = 16). PC = 8·G·R·n bytes. Per slab:
-    the packs (all batches), then per group the GEMM on its batches and rows (with its narrow launch if any) and
-    the copy. Batchfast (16 × 1024³): 16 batches × 256 rows, 4 groups, PC = 32 MiB. The first version (groups of 4
-    batches, all rows) wrote one 32-byte sector of each line of C per group and gave bigstore (16 × 11600², k = 32)
-    a 4.3 GB PC; each group now writes whole lines, and every group reads all of B again (B is packed once).
+    (one batch chunk), and R = m; if u·m·n is larger but at most 2²⁴ (128 MiB), G = u and R = m; above that, G = u
+    and R = the largest multiple of 128 (the tile height) with u·R·n ≤ 2²², at least 128 (so PC exceeds 32 MiB there
+    only when u·128·n does: n > 2048 for u = 16). PC = 8·G·R·n bytes. Per slab: the packs (all batches), then per
+    group the GEMM on its batches and rows (with its narrow launch if any) and the copy. Batchfast (16 × 1024³): 16
+    batches with all rows, one group, PC = 128 MiB. The copy-v2 job (immerdink-eval analysis/20261209-copyv2-job) measured
+    16 batches × 256-row groups there: copy 0.097 ms but the GEMM 5 % slower (B reused by 2 row tiles instead of 8);
+    with all rows: copy 0.076 ms and the GEMM as before. The first version (groups of 4 batches, all rows) wrote one
+    32-byte sector of each line of C per group (copy 0.15 ms) and gave bigstore (16 × 11600², k = 32) a 4.3 GB PC;
+    groups now write whole lines, and with row blocks every group reads all of B again (B is packed once).
   - *Switch:* `imd_options_t.hw_store` (was `reserved0`): 0 = the rule, 1 = never stage (no PC). Other values, or
     1 outside `IMD_HWGEMM`, are INVALID_VALUE. Host API 21.
   - *Copy kernel* `hw_copy_c_kernel` (`src/hwgemm.cu`, copy v2): a warp takes 16 batches × 4 columns, so each
