@@ -88,20 +88,25 @@ CASES = [
     # (b, i, a), C as (i, b, a): A is contiguous in its own order, so it is read in place.
     ("order_rows", "kaib,jk->abij", dict(k=7, a=2, i=3, b=5, j=4), None, (False, False), True,
      "GENERATE"),
+    # ... while n <= 8 k = 56; beyond, the rows of C move apart for too small a pack
+    ("order_rows_56", "kaib,jk->abij", dict(k=7, a=2, i=3, b=5, j=56), None, (False, False), True,
+     "GENERATE"),
+    ("order_rows_57", "kaib,jk->abij", dict(k=7, a=2, i=3, b=5, j=57), None, (True, False), True,
+     "GENERATE"),
     # both operands' free indices permuted in C: rows and columns reordered, nothing packed
     ("order_both", "kaib,kcjd->abicdj", dict(k=70, a=2, i=3, b=5, c=2, j=3, d=2), None,
      (False, False), True, "GENERATE"),
     # Columns. C's fastest index is a, so the GEMM's B is the caller's A (rows b fastest, then a): in
-    # that order C's neighbours are p = 2 columns apart. Read in place while 3 m p <= 32 k, that is
-    # 6 c <= 224; packed beyond.
-    ("order_cols_37", "abk,ck->cba", dict(a=3, b=2, k=7, c=37), None, (False, False), True,
+    # that order C's neighbours are p = 2 columns apart. Read in place while 5 m p <= 16 k, that is
+    # 10 c <= 112; packed beyond.
+    ("order_cols_11", "abk,ck->cba", dict(a=3, b=2, k=7, c=11), None, (False, False), True,
      "GENERATE"),
-    ("order_cols_38", "abk,ck->cba", dict(a=3, b=2, k=7, c=38), None, (True, False), True,
+    ("order_cols_12", "abk,ck->cba", dict(a=3, b=2, k=7, c=12), None, (True, False), True,
      "GENERATE"),
-    # p counts up to 64: b = 100, k = 7 gives 192 c <= 224, so c = 1 only
-    ("order_cols_p100", "abk,ck->cba", dict(a=3, b=100, k=7, c=1), None, (False, False), True,
+    # p counts up to 8: b = 100, k = 7 gives 40 c <= 112, so c <= 2
+    ("order_cols_p100", "abk,ck->cba", dict(a=3, b=100, k=7, c=2), None, (False, False), True,
      "GENERATE"),
-    ("order_cols_p100_2", "abk,ck->cba", dict(a=3, b=100, k=7, c=2), None, (True, False), True,
+    ("order_cols_p100_3", "abk,ck->cba", dict(a=3, b=100, k=7, c=3), None, (True, False), True,
      "GENERATE"),
     # d is the fastest index of both A and C (p = 1): in place for any m
     ("order_cols_p1", "abdk,ck->cbad", dict(a=3, b=2, d=4, k=7, c=500), None, (False, False), True,

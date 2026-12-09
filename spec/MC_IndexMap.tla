@@ -870,18 +870,24 @@ ASSUME "hwmix" \in MustCover /\ PadQ = 2 /\ AlignWS = 16 =>
 \* Row orders (DESIGN §6i.2), the J rule's boundary: C[1,2,4] = sum_3 A[1,2,3]
 \* B[3,4], A dense with label 1 fastest, C with label 2 fastest (swapped:
 \* post-swap B = the caller's A, J = {1, 2}, I = {4}, m = e, k = 2). In the
-\* operand's order C's neighbours are p = 2 columns apart: 3 m p <= 32 k up to
-\* m = 10 (in place, C scattered), not at 11 (packed, C affine).
+\* operand's order C's neighbours are p = 2 columns apart: 5 m p <= 16 k up to
+\* m = 3 (in place, C scattered), not at 4 (packed, C affine).
 WOrdJ(e) == D(T(0, <<1, 2, 3>>, <<2, 2, 2>>, <<1, 2, 4>>), T(0, <<3, 4>>, <<2, e>>, <<1, 2>>),
               T(100, <<1, 2, 4>>, <<2, 2, e>>, <<2, 1, 4>>))
+\* The I rule's boundary: the same A, now with C's fastest label in B (J = {4},
+\* n = e, k = 2), C's rows in the order (2, 1), A's (1, 2): n <= 8 k up to 16.
+WOrdI(e) == D(T(0, <<1, 2, 3>>, <<2, 2, 2>>, <<1, 2, 4>>), T(0, <<3, 4>>, <<2, e>>, <<1, 2>>),
+              T(100, <<1, 2, 4>>, <<2, 2, e>>, <<2 * e, e, 1>>))
 \* Three J labels, C in the order (1, 3, 2), the operand (1, 2, 3): label 1 stays
 \* first, p = 1, so the operand's order is taken for any m, and columns pair.
 WOrdP == D(T(0, <<1, 2, 3, 4>>, <<2, 2, 2, 2>>, <<1, 2, 4, 8>>), T(0, <<4, 5>>, <<2, 24>>, <<1, 2>>),
            T(100, <<1, 2, 3, 5>>, <<2, 2, 2, 24>>, <<1, 4, 2, 8>>))
 ASSUME Drop = "none" =>
          LET h(e) == LowerTop(WOrdJ(e), "HWGEMM").hw
+             r(e) == LowerTop(WOrdI(e), "HWGEMM").hw
              L == LowerTop(WOrdP, "HWGEMM")
-         IN  /\ h(10).B.aff /\ ~h(10).C.aff /\ ~h(11).B.aff /\ h(11).C.aff
+         IN  /\ h(3).B.aff /\ ~h(3).C.aff /\ ~h(4).B.aff /\ h(4).C.aff
+             /\ r(16).A.aff /\ ~r(16).C.aff /\ ~r(17).A.aff /\ r(17).C.aff
              /\ L.hw.B.aff /\ ~L.hw.C.aff /\ L.hwPair
 
 -----------------------------------------------------------------------------

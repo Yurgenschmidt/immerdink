@@ -289,7 +289,7 @@ imd_status_t hwgemm_pack(const HwPackCall& c, cudaStream_t stream) {
     a.lg_tq = tile.lg_q, a.lg_th = tile.lg_h;
     a.q_tiles = ceil_div(a.Q, int64_t{1} << a.lg_tq);
     a.h_tiles = ceil_div(c.k_hat, int64_t{1} << a.lg_th);
-    a.per_block = 8;
+    a.per_block = 4;  // of 1, 4, 8 and 32 the best on H100 and H200; more leave the SMs uneven
     a.groups = ceil_div(a.h_tiles, a.per_block);
     a.dq = c.radix * c.k_hat;
     const int64_t units = c.radix * a.q_tiles * a.groups;
