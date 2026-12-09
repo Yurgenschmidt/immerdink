@@ -70,6 +70,8 @@ template <int N> IMD_K8_DV void wait_group() {
 #endif
 }
 IMD_K8_DV void sync() { __syncthreads(); }
+IMD_K8_DV void sts64(int o, int64_t v) { *reinterpret_cast<int64_t*>(hw_k8_smem + o) = v; }
+IMD_K8_DV int64_t lds64(int o) { return *reinterpret_cast<const int64_t*>(hw_k8_smem + o); }
 // Special registers read again where they are needed: nothing derived from them holds a
 // register through the loop (the prototype's REREAD; 241 registers at 128x128).
 #define IMD_K8_SREG(f, sreg) \
@@ -105,7 +107,8 @@ struct HwK8 {
   static constexpr int kThreads = TM / WM * (TN / WN) * 32;           // 256 (128x128), 128 (64x128)
   static constexpr int KH = IK / 4, GR = 16 / IK;   // h per thread and mma row; groups per step
   static constexpr int STAGE = (TM + TN) * 16;      // one ring buffer, in doubles
-  static constexpr int kSmemBytes = ST * STAGE * 8;
+  static constexpr int kOff = ST * STAGE;           // A's and B's offsets for this lambda (2 x int64)
+  static constexpr int kSmemBytes = (kOff + 2) * 8;
   static_assert(TM == 64 || TM == 128, "the 64x128 and 128x128 tiles");
 
   struct Params {
@@ -243,15 +246,20 @@ struct HwK8 {
 
   IMD_K8_DV static void run(const Params& p) {
     if ((k8::cy_() << p.lg_strip) + (k8::cx_() & ((1 << p.lg_strip) - 1)) >= p.tiles_n) return;
+    // The operands' offsets for this lambda, found once (a table load, a 64-bit modulo: a call) and kept in shared
+    // memory, read by every step's copies: neither the call nor 4 more registers in the loop (k8 job 16885250:
+    // the call in the loop cost 14 % per clock).
+    if (k8::tid_() == 0) {
+      const int64_t lam = p.z0 + k8::cz_();
+      k8::sts64(kOff, p.a_bat ? p.a_bat[lam] : (p.a_shared ? lam % p.a_shared : lam) * p.a_bs);
+      k8::sts64(kOff + 1, p.b_bat ? p.b_bat[lam] : (p.b_shared ? lam % p.b_shared : lam) * p.b_bs);
+    }
+    k8::sync();
     int wr = 0, sf = 0;  // ring offset written next; step fetched next
-    const auto fetch_step = [&] {  // the operands' bases are found again each time (registers)
+    const auto fetch_step = [&] {
       if (sf < p.steps) {
-        const int64_t lam = p.z0 + k8::cz_();
-        fetch<AK, TM>(wr, p.A + (p.a_bat ? p.a_bat[lam] : (p.a_shared ? lam % p.a_shared : lam) * p.a_bs),
-                      p.lda, p.va, m0(p), p.m, p.k, sf);
-        fetch<BK, TN>(wr + 16 * TM,
-                      p.B + (p.b_bat ? p.b_bat[lam] : (p.b_shared ? lam % p.b_shared : lam) * p.b_bs),
-                      p.ldb, p.vb, n0(p), p.n, p.k, sf);
+        fetch<AK, TM>(wr, p.A + k8::lds64(kOff), p.lda, p.va, m0(p), p.m, p.k, sf);
+        fetch<BK, TN>(wr + 16 * TM, p.B + k8::lds64(kOff + 1), p.ldb, p.vb, n0(p), p.n, p.k, sf);
       }
       k8::commit(), ++sf;  // an empty group keeps wait_group's count right
       wr = wr == (ST - 1) * STAGE ? 0 : wr + STAGE;
