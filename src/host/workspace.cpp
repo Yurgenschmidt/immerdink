@@ -55,9 +55,9 @@ std::optional<WorkspaceLayout> hw_workspace_layout(const HwWorkspaceShape& s) {
     if (!v) return std::nullopt;
     if (!s.vec_resident) bytes[static_cast<int>(Region::vec)] = v;
   }
-  if (s.pack_a && !(bytes[static_cast<int>(Region::PA)] = product(8, s.b, s.m, k_hat)))
+  if (s.pack_a && !(bytes[static_cast<int>(Region::PA)] = product(8, s.batches_a, s.m, k_hat)))
     return std::nullopt;
-  if (s.pack_b && !(bytes[static_cast<int>(Region::PB)] = product(8, s.b, s.n, k_hat)))
+  if (s.pack_b && !(bytes[static_cast<int>(Region::PB)] = product(8, s.batches_b, s.n, k_hat)))
     return std::nullopt;
   return place(bytes);
 }

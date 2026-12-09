@@ -8,8 +8,9 @@ the workspace holds only what that GEMM path needs (spec/IndexMap.tla HwCells):
   vec  the scatter vectors, 8 (2m + 2n + 2k + 3b) bytes, iff some operand is packed, C is
        stored through its vectors or the batch has several modes, and the vectors are not
        plan-resident (IMD_VEC_RESIDENT);
-  PA   the FP64 pack of the GEMM's A, 8 b m k_hat bytes, iff A is not affine;
-  PB   the FP64 pack of the GEMM's B, 8 b n k_hat bytes, iff B is not affine;
+  PA   the FP64 pack of the GEMM's A, 8 b_A m k_hat bytes, iff A is not affine;
+  PB   the FP64 pack of the GEMM's B, 8 b_B n k_hat bytes, iff B is not affine;
+(b_A, b_B: the batches in which the operand differs; b unless it is shared by several)
 with k_hat = k rounded up to 16 (HWGEMM's own K tile, not EMULATE's k_align), regions placed
 in that order at 256-byte aligned offsets, and every EMULATE region absent. "Affine" is the
 §6i.2 rule: each of the operand's two index groups is one fused mode (or empty), the strides
@@ -36,14 +37,14 @@ def up(x, q):
     return (x + q - 1) // q * q
 
 
-def expect(m, n, k, b, vec, pa, pb, slab=None):
+def expect(m, n, k, b, vec, pa, pb, slab=None, ba=None, bb=None):
     """{region: (offset, bytes)} and total for the HWGEMM layout of a lowered m, n, k, b.
     slab: the K-slab length L (§6i.3): the packs hold one slab, ceil(L)_16 columns; the
     vectors still describe all of k."""
     kp = k if slab is None else min(slab, k)
     sizes = [("vec", 8 * (2 * m + 2 * n + 2 * k + 3 * b) if vec else 0),
-             ("PA", 8 * b * m * up(kp, HWQ) if pa else 0),
-             ("PB", 8 * b * n * up(kp, HWQ) if pb else 0)]
+             ("PA", 8 * (ba or b) * m * up(kp, HWQ) if pa else 0),
+             ("PB", 8 * (bb or b) * n * up(kp, HWQ) if pb else 0)]
     regs, off = {}, 0
     for name, nb in sizes:
         if nb:
@@ -121,6 +122,36 @@ CASES = [
      True, "RESIDENT"),
     ("scatter_resident", "ik,jk->ij", dict(i=5, j=6, k=7), (None, None, [14, 2]), (False, False),
      True, "RESIDENT"),
+]
+
+# Free indices as batches (host API 20, DESIGN §6i.2): (name, spec, extents, (b, m, n, k) of the
+# GEMMs that run, vectors needed, b_A if the GEMM's A is packed, b_B if its B is). Default strides:
+# the last index is the fastest.
+BATCH_CASES = [
+    # the operand ijk is a plain j x k matrix for each i: i becomes a batch, nothing is copied
+    ("free_batch", "ijk,jr->irk", dict(i=3, j=45, k=64, r=64), (3, 64, 64, 45), False, 0, 0),
+    # 5 columns of a 64-wide tile: the copy is cheaper
+    ("free_small", "ijk,jr->irk", dict(i=3, j=45, k=5, r=7), (1, 7, 15, 45), True, 0, 1),
+    # the batch would be C's fastest index: every store would write a single element
+    ("free_c_fastest", "rj,ijk->kri", dict(r=64, i=3, j=45, k=64), (1, 64, 192, 45), True, 0, 1),
+    # xay stays packed (K on both sides of a); one copy serves the three batches of j
+    ("free_shared_pack", "xay,jxyi->aji", dict(x=8, y=8, a=64, i=64, j=3), (3, 64, 64, 64), True,
+     1, 0),
+    # ... and with an old batch index w one copy per w, not per (w, j)
+    ("free_old_batch", "wxay,wjxyi->waji", dict(w=2, x=8, y=8, a=64, i=64, j=3), (6, 64, 64, 64),
+     True, 2, 0),
+    # both operands give up an index; two batch modes that do not fuse: vectors
+    ("free_both", "aki,bkj->abij", dict(a=3, b=2, i=64, j=64, k=33), (6, 64, 64, 33), True, 0, 0),
+    # bak would be in place in its own order, with C's neighbours 256 columns apart; as a batch, a
+    # leaves both in order
+    ("free_columns", "ik,bak->iab", dict(i=256, a=64, b=256, k=1536), (64, 256, 256, 1536), False, 0,
+     0),
+    # n = 2^32 is over the limit of one GEMM: a moves although 16-wide GEMMs are slow
+    ("free_limit", "aqb,pq->apb", dict(a=1 << 28, b=16, q=2, p=16), (1 << 28, 16, 16, 2), False, 0,
+     0),
+    # ... also from an operand that is in place
+    ("free_limit_affine", "abq,pq->pab", dict(a=1 << 20, b=1 << 12, q=2, p=3),
+     (1 << 20, 3, 1 << 12, 2), False, 0, 0),
 ]
 
 # K slabs (host API 16, DESIGN §6i.3): (name, spec, extents, strides, packs, vec, k_slab, L) with
@@ -217,6 +248,27 @@ def main():
         except (AssertionError, host.ImmerdinkError) as e:
             fails += 1
             print(f"FAIL  {name:<18} {e}")
+    for name, spec, ext, dims, vec, ba, bb in BATCH_CASES:
+        try:
+            for k_slab in (0, 16, 32):  # the choice must not depend on the slab length
+                kw = dict(N=8, mode="HWGEMM", k_slab=k_slab, lib=lib)
+                lw = host.lowering(spec, ext, **kw)
+                if lw.status != "SUCCESS" or (lw.b, lw.m, lw.n, lw.k) != dims:
+                    raise AssertionError(f"{lw.status} b m n k {(lw.b, lw.m, lw.n, lw.k)}, want {dims}")
+                b, m, n, k = dims
+                regs, total = expect(m, n, k, b, vec, ba > 0, bb > 0, slab=k_slab or None, ba=ba, bb=bb)
+                lay, ws = host.workspace_layout(spec, ext, **kw), host.workspace_size(spec, ext, **kw)
+                if lay.regions != regs or lay.total != total or ws != total:
+                    raise AssertionError(f"k_slab {k_slab}: {lay.regions} total {lay.total} size {ws}; "
+                                         f"want {regs} total {total}")
+            # the other modes are not affected
+            em = host.lowering(spec, ext, N=8, mode="DIRECT", lib=lib)
+            if em.b * em.m * em.n != dims[0] * dims[1] * dims[2] or em.b != ext.get("w", 1):
+                raise AssertionError(f"DIRECT b m n {(em.b, em.m, em.n)}")
+            print(f"ok    {name:<18} b m n k {dims}")
+        except (AssertionError, host.ImmerdinkError) as e:
+            fails += 1
+            print(f"FAIL  {name:<18} {e}")
     # k_slab outside HWGEMM, or negative: INVALID_VALUE
     for mode, k_slab in (("EMULATE", 16), ("DIRECT", 16), ("HWGEMM", -16)):
         try:
@@ -242,7 +294,7 @@ def main():
             print(f"FAIL  limit {what}: {got}, want {'accepted' if ok else 'INVALID_VALUE'}")
         else:
             print(f"ok    limit {what}: {'accepted' if ok else 'refused'}")
-    n = len(CASES) + len(SLAB_CASES) + 3 + len(LIMITS)
+    n = len(CASES) + len(SLAB_CASES) + len(BATCH_CASES) + 3 + len(LIMITS)
     print(f"{n - fails}/{n} cases ok")
     return 1 if fails else 0
 

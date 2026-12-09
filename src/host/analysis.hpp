@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "checked.hpp"
 #include "export.hpp"
@@ -34,6 +35,9 @@ struct Analysis {
   // workspace layout, the slot keys' format, plan_data (ExecPlan::k_align).
   int32_t k_align = 0;
   Lowered lowered;
+  // HWGEMM: the lowering before free labels became batch labels (hw_batches), if any did. A pack's
+  // key has the classes of the descriptors (match_packs).
+  std::optional<Lowered> unmoved;
   WorkspaceLayout layout;
   PackedSlots packed;       // v1.7: none unless analyze_packed found packs
   HwView hw;                // v1.21 §6i.2: HWGEMM's access view (set when the GEMM runs)

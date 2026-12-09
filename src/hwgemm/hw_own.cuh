@@ -64,6 +64,7 @@ struct HwOwn {
     const double *A, *B;
     int64_t a_bs, b_bs;                // batch strides (used when a_bat / b_bat is null)
     const int64_t *a_bat, *b_bat;      // per-lambda element offsets, or null
+    int64_t a_shared, b_shared;        // > 0: a pack of this many batches, read at lambda mod it
     double* C;
     int64_t c_si, c_sj, c_bs;          // affine C (when c_row / c_col / c_bat is null)
     const int64_t *c_row, *c_col, *c_bat;
@@ -92,8 +93,8 @@ struct HwOwn {
     const int m0 = tile.m() * TB::kM;
     const int n0 = p.j0 + tile.n() * TB::kN;
 
-    const double* A = p.A + (p.a_bat ? p.a_bat[lam] : lam * p.a_bs);
-    const double* B = p.B + (p.b_bat ? p.b_bat[lam] : lam * p.b_bs);
+    const double* A = p.A + (p.a_bat ? p.a_bat[lam] : (p.a_shared ? lam % p.a_shared : lam) * p.a_bs);
+    const double* B = p.B + (p.b_bat ? p.b_bat[lam] : (p.b_shared ? lam % p.b_shared : lam) * p.b_bs);
     typename Mma::IteratorA ia(p.pa, const_cast<double*>(A), {p.m, p.k}, tid, {m0, 0});
     typename Mma::IteratorB ib(p.pb, const_cast<double*>(B), {p.k, p.n}, tid, {0, n0});
     Mma mma(smem, tid, warp_idx, lane);
@@ -201,6 +202,7 @@ imd_status_t HwOwn<Arch, TB, Warp, Inst, S, LA, LB>::launch(const imd::detail::H
   p.pb = typename Mma::IteratorB::Params(LB(c.B.ld));
   p.A = c.A.base, p.B = c.B.base;
   p.a_bs = c.A.bstride, p.b_bs = c.B.bstride, p.a_bat = c.A.bat, p.b_bat = c.B.bat;
+  p.a_shared = c.A.shared, p.b_shared = c.B.shared;
   p.C = c.C, p.c_si = c.c_si, p.c_sj = c.c_sj, p.c_bs = c.c_bstride;
   p.c_row = c.c_row, p.c_col = c.c_col, p.c_bat = c.c_bat;
   p.m = static_cast<int>(c.m), p.k = static_cast<int>(c.k);  // p.n: per chunk, below

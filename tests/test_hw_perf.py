@@ -123,6 +123,21 @@ def test_packed_slabs(lib, cal):
     print("ok    packed + slabs")
 
 
+def test_shared(lib):
+    """Free indices as batches (§6i.2): xay is packed once for the b = 3 batches of j and read from
+    memory once; jxyi, in place, has its three batches."""
+    ext = dict(x=8, y=8, a=64, i=64, j=3)
+    b, m, n, k = 3, 64, 64, 64
+    pr = host.predict("xay,jxyi->aji", ext, N=8, mode="HWGEMM", regime="BURST", lib=lib)
+    names = [q.name for q in pr.phases]
+    check(names == ["K0 vec", "HWGEMM pack A", "HWGEMM gemm"], f"shared phases {names}")
+    check(pr.flops_eq == 2 * b * m * n * k, "shared flops_eq")
+    check(pr.phase("HWGEMM pack A").x[2] == 8 * m * k, "one copy of the shared operand")
+    want = 8 * m * k + 8 * b * n * k + 8 * b * m * n
+    check(close(pr.phase("HWGEMM gemm").bytes, want), f"gemm {pr.phase('HWGEMM gemm').bytes}, want {want}")
+    print("ok    shared operand")
+
+
 def calibrated(lib):
     """The shipped calibration plus HW keys (hw_family 90)."""
     text = host.Calibration.default(lib).format()
@@ -261,6 +276,7 @@ def main():
     lib = host.load(a.host_lib)
     cal = host.Calibration.default(lib)
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
+              lambda: test_shared(lib),
               lambda: test_calibrated(lib), lambda: test_tiles(lib), lambda: test_rank(lib)):
         try:
             t()

@@ -40,7 +40,7 @@ __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "work
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
            "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
 
-API_VERSION = 19  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
+API_VERSION = 20  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
                   # 16 changed imd_options_t's layout, DESIGN §6i.5)
 # Pack formats (DESIGN v1.13 §4b, host API 9): the format of a pack is that of its k (2 iff
 # k > 96); PACK_FORMAT is the newest format the library writes.

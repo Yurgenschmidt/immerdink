@@ -39,6 +39,7 @@ std::optional<WorkspaceLayout> mode_layout(const Analysis& an, int32_t packed) {
     const HwView& v = an.hw;  // acc[0] / acc[1]: the post-swap A / B
     HwWorkspaceShape h;
     h.m = lw.m, h.n = lw.n, h.k = lw.k, h.b = lw.b;
+    h.batches_a = v.batches[0], h.batches_b = v.batches[1];
     h.need_vec = v.need_vec, h.vec_resident = an.options.vec_mode == IMD_VEC_RESIDENT;
     h.pack_a = !v.acc[0].affine, h.pack_b = !v.acc[1].affine;
     h.slab = hw_slab_len(an.options.k_slab, lw.k);
@@ -151,6 +152,7 @@ imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B, const imd_ten
   // v1.21 §6i.6 row 5 for HWGEMM, then its access view (§6i.2): fully affine calls run on
   // CUTLASS's GemmUniversal (stage 1), the others on the own kernel with packs (stage 2).
   if (hw_runs(out->options, lw)) {
+    hw_batches(&out->lowered, &out->unmoved);  // may bring m and n within the limit
     const int64_t slab = hw_slab_len(out->options.k_slab, lw.k);  // §6i.3: one GEMM's K extent
     if (!hw_dims_ok(lw, slab)) return IMD_STATUS_INVALID_VALUE;
     // (with both operands packed the K extent is ceil(slab)_16: within the same limit)
@@ -188,7 +190,7 @@ imd_status_t match_packs(const imd_tensor_t* A, const imd_tensor_t* B,
   // (scatter vectors in another order than an in-place operand's would give a wrong C).
   Lowered keys_only;
   const bool hw = hw_runs(out->options, out->lowered);
-  if (hw) keys_only = out->lowered;
+  if (hw) keys_only = out->unmoved ? *out->unmoved : out->lowered;
   Lowered& lw = hw ? keys_only : out->lowered;
   PackedSlots& ps = out->packed;
   const imd_tensor_t* X[2] = {A, B};

@@ -267,6 +267,10 @@ int main(int argc, char** argv) {
       {"cols_packed", "ik", "jk", "ij", {{'i', 65}, {'j', 4194340}, {'k', 576}}, {2, 131}, 0, 3, -2, false, true},
       // two batch chunks, the second from element 2.28e9 of A
       {"batch", "bik", "bjk", "bij", {{'b', 70000}, {'i', 64}, {'j', 16}, {'k', 544}}, {}, 0, 1, 0, true, true},
+      // a free index as a batch (DESIGN §6i.2): B over 2^31 elements; then a free group over 2^31,
+      // which one GEMM could not take
+      {"free_batch", "aqb", "pq", "apb", {{'a', 16384}, {'q', 128}, {'b', 1200}, {'p', 16}}, {}, 0, 3, -2, true, true},
+      {"free_limit", "aqb", "pq", "apb", {{'a', 33554432}, {'b', 65}, {'q', 2}, {'p', 1}}, {}, 0, 1, 0, false, true},
       // the largest K of one GEMM, and slabs beyond it
       {"k_max", "k", "k", "", {{'k', G - 16}}, {}, 0, 1, 0, false, true},
       {"k_slabs", "k", "k", "", {{'k', G + 40}}, {}, int64_t{1} << 30, 1, 0, false, true},

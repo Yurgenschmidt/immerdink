@@ -54,6 +54,7 @@ constexpr int64_t hw_slab_count(int64_t k_slab, int64_t k) {
 // region order; every EMULATE region absent. nullopt on uint64 overflow.
 struct HwWorkspaceShape {
   int64_t m = 0, n = 0, k = 0, b = 0;  // lowered GEMM view (post-swap)
+  int64_t batches_a = 0, batches_b = 0;  // the operands' distinct batches (HwView::batches)
   int64_t slab = 0;                    // hw_slab_len (0: k)
   bool need_vec = false, vec_resident = false, pack_a = false, pack_b = false;
 };

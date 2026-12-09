@@ -70,6 +70,7 @@ struct HwOwnOperand {
   bool k_contig = true;
   int64_t bstride = 0;
   const int64_t* bat = nullptr;  // non-null: element offset of batch lambda = bat[lambda]
+  int64_t shared = 0;  // > 0: the buffer holds this many batches; lambda reads lambda % shared
 };
 struct HwOwnCall {
   int64_t m = 0, n = 0, k = 0, b = 0;  // k: the GEMM's K extent (k, or k_hat when both packed)

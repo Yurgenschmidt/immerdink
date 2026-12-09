@@ -487,6 +487,63 @@ def suite_orders(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_batches(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Free indices as batches (§6i.2): the operand is read in place, a pack of the other one is
+    shared by the new batches. The workspace, written out by hand, proves that the index moved.
+    Then slabs, resident tables, both kernels on a fully affine call, and an INT8 pack whose row
+    index is a batch in the plan: its key is that of the descriptors, so it is accepted."""
+    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    up = lambda x: (x + 255) // 256 * 256  # noqa: E731
+    vec = lambda b, m, n, k: up(8 * (2 * (m + n + k) + 3 * b))  # noqa: E731
+
+    def dense(spec, ext, gap=0):
+        """Three descriptors, the last index fastest; gap: unused elements between A's rows."""
+        a, rest = spec.split(",")
+        b, c = rest.split("->")
+        out = []
+        for x, labels in enumerate((a, b, c)):
+            e = [ext[q] for q in labels]
+            st = strides(e, list(range(len(e)))[::-1], gap={len(e) - 2: gap} if gap and x == 0 else None)
+            out.append(Desc([ord(q) for q in labels], e, st))
+        return out
+
+    n = 0
+    s = dict(x=8, y=8, a=64, i=64, j=3)
+    for name, spec, ext, gap, ws in (
+            ("one batch", "ijk,jr->irk", dict(i=3, j=45, k=64, r=64), 0, 0),
+            ("one batch, partial tiles", "ijk,jr->irk", dict(i=5, j=45, k=113, r=61), 7, 0),
+            ("shared pack", "xay,jxyi->aji", s, 0, vec(3, 64, 64, 64) + up(8 * 64 * 64)),
+            ("shared pack, old batch", "wxay,wjxyi->waji", dict(s, w=2), 0,
+             vec(6, 64, 64, 64) + up(8 * 2 * 64 * 64)),
+            # n = 192 > m = 64 sorts K by B; after the move m = n = 64 would sort it by A
+            ("K keeps its order", "waxy,wjyxi->wjai", dict(s, w=2), 0,
+             vec(6, 64, 64, 64) + up(8 * 2 * 64 * 64)),
+            ("both operands", "aki,bkj->abij", dict(a=3, b=2, i=64, j=64, k=33), 0, vec(6, 64, 64, 33))):
+        A, B, Cd = dense(spec, ext, gap)
+        st, got = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+        if st != "SUCCESS" or got != ws:
+            raise Fail(f"batches, {name}: workspace {st} {got}, want {ws}")
+        kw = dict(tiles=tiles, specials=True, verbose=verbose, affine=ws == 0)
+        n += run_case(lib, cuda, f"batches, {name}", A, B, Cd, ab, rng, **kw)
+        n += run_case(lib, cuda, f"batches, {name}, resident", A, B, Cd, ab[:2], rng,
+                      vec=hz.VEC_RESIDENT, **kw)
+        if ws == 0:
+            n += run_case(lib, cuda, f"batches, {name}, own kernel", A, B, Cd, ab[:2], rng, own=True, **kw)
+    # slabs: A = rk at stride 2 stays packed and shared, B = ikj gives up i
+    A = Desc([ord("r"), ord("k")], [64, 100], [2, 131])
+    B, Cd = dense("ikj,r->irj", dict(i=3, k=100, j=64, r=64))[0::2]
+    for k_slab, L in ((0, 100), (16, 16), (40, 48)):
+        st, got = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM, k_slab=k_slab)
+        want = vec(3, 64, 64, 100) + up(8 * 64 * ((L + 15) // 16 * 16))
+        if st != "SUCCESS" or got != want:
+            raise Fail(f"batches, slabs {k_slab}: workspace {st} {got}, want {want}")
+        n += run_slab_case(lib, cuda, "batches, shared pack in slabs", A, B, Cd, (1, 1), k_slab, L, ab,
+                           rng, tiles=tiles, verbose=verbose)
+    A, B, Cd = dense("ijk,jr->irk", dict(i=3, j=45, k=64, r=64))
+    n += run_ignored_pack(lib, cuda, A, B, Cd, [ord("j")], [ord("i"), ord("k")], rng)
+    return n
+
+
 def run_ignored_pack(lib, cuda, A, B, Cd, contracted, rows, rng):
     """imd_plan_create_packed in HWGEMM mode with a pack of A in a GIVEN row order: the workspace
     and C are those of the plan without packs (the pack's bytes are garbage: never read)."""
@@ -774,6 +831,7 @@ def main():
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),
+              ("batches", lambda *a: suite_batches(*a, cc_major=cc)),
               ("resident", lambda *a: suite_resident(*a, cc_major=cc)),
               ("slabs", lambda *a: suite_slabs(*a, cc_major=cc))]
     for name, fn in suites:

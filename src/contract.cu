@@ -2554,19 +2554,20 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
         pc.src = src, pc.bat = bat;
         pc.row = at(x == 0 ? vo.a_row : vo.b_col);
         pc.kk = at(x == 0 ? vo.a_k : vo.b_k) + h0;  // the slab's K offsets
-        pc.rows = rows, pc.k = len, pc.k_hat = k_hat, pc.b = p.b;
+        pc.rows = rows, pc.k = len, pc.k_hat = k_hat;
+        pc.b = v.batches[x];  // the first batches[x] entries of bat are all of its offsets
         pc.pad = x == 0 ? -0.0 : 0.0;
         pc.along_rows = p.pack_along_rows[x], pc.radix = p.pack_radix[x];
         pc.dst = region<double>(ws, p, x == 0 ? Region::PA : Region::PB);
         if (const imd_status_t st = hwgemm_pack(pc, stream); st != IMD_STATUS_SUCCESS) return st;
         IMD_PROF(stream, x == 0 ? "HWGEMM pack A" : "HWGEMM pack B");
-        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr};
+        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr, pc.b < p.b ? pc.b : 0};
       } else {
         // in place, from the slab's first K position; a multi-mode batch reads its per-lambda
         // offsets from the vectors
         const int64_t k_step = v.acc[x].row ? 1 : v.acc[x].ld;
         op[x] = {src + h0 * k_step, v.acc[x].ld, v.acc[x].row, v.bstride[x],
-                 v.batch_affine ? nullptr : bat};
+                 v.batch_affine ? nullptr : bat, 0};
       }
     }
     HwOwnCall oc;
