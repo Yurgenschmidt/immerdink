@@ -345,6 +345,10 @@ bool& hw_own_vec2() {
   static bool v = true;
   return v;
 }
+bool& hw_k8() {
+  static bool v = true;
+  return v;
+}
 
 imd_status_t hwgemm_pack(const HwPackCall& c, cudaStream_t stream) {
   const int64_t total = c.b * c.rows * c.k_hat;

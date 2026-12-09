@@ -64,6 +64,8 @@ def setup_hooks(lib):
     L.imd_test_plan_hw_stage.restype = C.c_int
     L.imd_test_set_hw_stage_rows.argtypes = [C.c_int64]
     L.imd_test_set_hw_stage_rows.restype = None
+    L.imd_test_set_hw_k8.argtypes = [C.c_int32]
+    L.imd_test_set_hw_k8.restype = None
 
 
 NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
@@ -765,6 +767,33 @@ def suite_own(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Step 5 (§6i.8): the m16n8k8 loop (hw_k8.cuh: the own kernel's sm_90 128x128 and 64x128
+    tiles) equals stage 1's CUTLASS kernel bit for bit, zero signs included, at every edge: rows
+    and columns past the tile, k mod 16 and k < 16, odd leading dimensions (8-byte copies), every
+    layout pair, batches; and with the loop switched off (hook) the m16n8k4 own kernel. sm_8x: none."""
+    if cc_major < 9:
+        return 0
+    n = 0
+    shapes = [(128, 128, 16, 1, 0), (129, 127, 17, 1, 1), (65, 300, 7, 2, 0), (300, 65, 250, 3, 1),
+              (1, 1, 3, 1, 0), (250, 130, 1000, 1, 2)]  # HWGEMM needs k >= 2
+    for (i_, j_, k_, b_, gap) in shapes:
+        for la in "rc":
+            for lb in "rc":
+                lc = "c" if (la, lb) == ("c", "c") else "r"
+                A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
+                n += run_case(lib, cuda, f"k8 {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb} C{lc}", A, B,
+                              Cd, ab, rng, tiles=(0, 1), own=True, verbose=verbose)
+    lib.lib.imd_test_set_hw_k8(0)
+    try:
+        A, B, Cd = gemm_case(129, 127, 17, 2, "r", "c", "r", batch=True)
+        n += run_case(lib, cuda, "k8 off: own m16n8k4 129x127x17 b2", A, B, Cd, ab, rng,
+                      tiles=(0, 1), own=True, verbose=verbose)
+    finally:
+        lib.lib.imd_test_set_hw_k8(1)
+    return n
+
+
 def suite_resident(lib, cuda, rng, ab, quick, verbose, cc_major):
     """IMD_VEC_RESIDENT: the offset tables live in the plan, not in the workspace. One call per
     reason to need them (packed A, scattered C: workspace 0, several batch modes) and a fully
@@ -1003,6 +1032,7 @@ def main():
               ("narrow", lambda *a: suite_narrow(*a, cc_major=cc)),
               ("staged", lambda *a: suite_staged(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
+              ("k8", lambda *a: suite_k8(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),
               ("batches", lambda *a: suite_batches(*a, cc_major=cc)),

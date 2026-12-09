@@ -135,6 +135,10 @@ int& hw_own_override();
 // thread's two C columns as one 16-byte store when they are neighbours in memory (HwView::c_pair,
 // hw_own.cuh); 0: element-wise stores (the A/B timing; the values are the same).
 bool& hw_own_vec2();
+// Step 5 (§6i.7, imd_test_set_hw_k8): true (default) runs the own kernel's sm_90 128x128 and
+// 64x128 tiles with the m16n8k8 loop (src/hwgemm/hw_k8.cuh); false: the CUTLASS m16n8k4
+// mainloop (hw_own.cuh). The same bits either way.
+bool& hw_k8();
 
 // Device-status coverage (issue 18 D4, src/device_state.cpp): the code versions of one kernel
 // per HWGEMM module: 0 hw_beta_kernel (hwgemm.cu), 1 the Sm80 GEMM (hw_sm80.cu), 2 the Sm90
