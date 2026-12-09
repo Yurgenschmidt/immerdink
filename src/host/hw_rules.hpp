@@ -58,6 +58,60 @@ static_assert(hw_tile_rule(1024, 1024, 16, true, 132) == kHw128x128);
 static_assert(hw_tile_rule(1, 1, INT64_MAX, true, 132) == kHw64x64);  // no overflow
 static_assert(hw_tile_rule(4096, 4096, 1, false, 132) == kHw64x64);
 
+// The narrow last columns (DESIGN §6i.7, issue 75 step 4). With a 128-wide tile and n = 128 q + r,
+// 0 < r <= 64, the last column of tiles is at most half full, yet each of its tiles takes a whole
+// tile's time and power. Running those r columns as a second launch of 64x64 tiles (the same K
+// order, hence the same bits) halves that waste. The rule uses the tile rule's time model per
+// launch, T^2 ~ X max(2 c X, p (Y + U)) (X: whole rounds, Y: whole tiles, U: useful elements, all
+// times the tile's area, in 1024ths of the call's useful elements), and splits iff
+// T(main) + T(narrow) < 63/64 T(one launch), a margin for the extra launch's gap, which the model
+// does not have: sqrt(a) + sqrt(b) < sqrt(c') with c' = (63/64)^2 c, in integers as c' - a - b > 0
+// and 4 a b < (c' - a - b)^2 (a main tile holds >= 128 useful elements, so x < 2^19: no overflow).
+// A call of one round or less keeps one launch. Returns r (the columns of the second launch), else 0. m, n: the
+// GEMM's own (after stage 1's C^T swap, as hw_tile_rule).
+// The columns a narrow launch could take: r = n mod 128 if the tile is 128 wide, n >= 128 and
+// 0 < r <= 64; else 0. (The benchmark hook hw_narrow_override = 1 takes them whatever the model says.)
+constexpr int64_t hw_narrow_cols(int64_t n, int32_t tile) {
+  if (tile < 0 || tile >= kHwTileCount || kHwTiles[tile].n != 128 || n < 128) return 0;
+  const int64_t r = n % 128;
+  return r <= 64 ? r : 0;
+}
+// What a launch accepts (the test hook's mode 2 also splits a 64-wide tile, on any card).
+constexpr bool hw_narrow_ok(int64_t n, int64_t r) {
+  return r == 0 || (n >= 128 && r == n % 128 && r <= 64);
+}
+constexpr int64_t hw_narrow_rule(int64_t m, int64_t n, int64_t b, int32_t tile, int sms) {
+  const int64_t r = hw_narrow_cols(n, tile);
+  if (r == 0 || m <= 0 || b <= 0 || sms <= 0) return 0;
+  const HwTileShape& t = kHwTiles[tile];
+  const i128 U = i128{m} * n * b;
+  const auto cost = [&](const HwTileShape& s, int64_t cols) {
+    const i128 tiles = i128{(m - 1) / s.m + 1} * ((cols - 1) / s.n + 1) * b, area = s.m * s.n;
+    const i128 x = (tiles + sms - 1) / sms * sms * area * 1024 / U, y = tiles * area * 1024 / U;
+    const i128 u = i128{m} * cols * b * 1024 / U;
+    const i128 clock = 2 * s.clock * x, power = s.power * (y + u);
+    return x * (clock > power ? clock : power);
+  };
+  if (i128{(m - 1) / t.m + 1} * ((n - 1) / t.n + 1) * b <= sms) return 0;
+  const i128 a = 4096 * cost(t, n - r), bn = 4096 * cost(kHwTiles[kHw64x64], r);
+  const i128 d = 3969 * cost(t, n) - a - bn;
+  return d > 0 && 4 * a * bn < d * d ? r : 0;
+}
+// H100 / H200 shapes of the batch job (immerdink-eval analysis/20261209-narrow/rule.py): the
+// model gains 4.5, 5.0 and 3.2 %; with 640 against 700 columns it predicted the measured 6.5 %.
+static_assert(hw_narrow_rule(128, 700, 700, kHw128x128, 132) == 60);   // freebatch
+static_assert(hw_narrow_rule(60, 800, 2400, kHw64x128, 132) == 32);    // zpq
+static_assert(hw_narrow_rule(128, 1200, 16384, kHw128x128, 132) == 48);  // aqb
+static_assert(hw_narrow_rule(512, 576, 64, kHw128x128, 132) == 64);
+static_assert(hw_narrow_rule(4096, 4160, 1, kHw128x128, 132) == 0);  // 33 -> 32 + 1 rounds: no gain
+static_assert(hw_narrow_rule(2048, 1100, 1, kHw64x128, 132) == 0);   // r = 76 > 64
+static_assert(hw_narrow_rule(4096, 129, 1, kHw64x128, 132) == 0);    // one round
+static_assert(hw_narrow_rule(128, 700, 700, kHw64x64, 132) == 0);    // already 64 wide
+static_assert(hw_narrow_rule(128, 64, 700, kHw128x128, 132) == 0);   // n < 128
+static_assert(hw_narrow_rule(4100, 4100, 1, kHw128x128, 132) == 4);  // 9 -> 8 rounds + 1 narrow
+static_assert(hw_narrow_rule(2147483520, 2147483452, 1, kHw128x128, 132) == 0);  // gains 0.1 %
+static_assert(hw_narrow_rule(1, 2147483452, 1048576, kHw128x128, 132) == 0);
+
 // The FP64 pack's kernel (hwgemm_pack): the tiled smem-transpose pack when the source's fastest
 // index runs along the packed rows (pack_pivot along_rows, radix) and the radix divides b·rows;
 // else the element-wise pack.

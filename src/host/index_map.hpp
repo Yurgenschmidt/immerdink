@@ -164,6 +164,11 @@ constexpr bool hw_swaps(const HwView& v) { return v.fully_affine() && !v.acc[2].
 constexpr int32_t hw_plan_tile(const HwView& v, int64_t m, int64_t n, int64_t b, bool sm90, int sms) {
   return hw_swaps(v) ? hw_tile_rule(n, m, b, sm90, sms) : hw_tile_rule(m, n, b, sm90, sms);
 }
+// §6i.7 the narrow last columns (hw_narrow_rule) of the GEMM's own n, for the plan's tile.
+constexpr int64_t hw_plan_narrow(const HwView& v, int64_t m, int64_t n, int64_t b, int32_t tile,
+                                 int sms) {
+  return hw_swaps(v) ? hw_narrow_rule(n, m, b, tile, sms) : hw_narrow_rule(m, n, b, tile, sms);
+}
 
 // §6i.6 row 5 for HWGEMM (non-empty output, k >= 2): one GEMM's K extent (the slab length,
 // §6i.3, or k when slab is 0) <= kHwMaxK and m, n <= kHwMaxMN. CUTLASS rounds both up to a tile

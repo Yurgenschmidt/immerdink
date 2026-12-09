@@ -453,5 +453,16 @@ IMD_API int imd_test_set_hw_tile(int32_t tile) {
   imd::detail::hw_tile_override() = tile;
   return 0;
 }
+// §6i.7 twins of imd_prof_plan_hw_narrow / imd_prof_set_hw_narrow (tests/test_hwgemm.py).
+IMD_API int imd_test_plan_hw_narrow(imd_plan_t plan, int64_t* cols) {
+  if (plan == nullptr || cols == nullptr) return 1;
+  *cols = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw_narrow : 0;
+  return 0;
+}
+IMD_API int imd_test_set_hw_narrow(int32_t mode) {
+  if (mode < -1 || mode > 2) return 1;
+  imd::detail::hw_narrow_override() = mode;
+  return 0;
+}
 
 }  // extern "C"

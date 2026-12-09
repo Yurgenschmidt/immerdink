@@ -41,6 +41,9 @@ struct HwGemmCall {
   int64_t c_bstride = 0;
   double alpha = 1.0, beta = 0.0;      // §3.7 store_out: E = a == 1 ? D : RN(a D); C = b == 0 ? E : fma(b, C, E)
   int32_t tile = -1;                   // HwTile, or -1: the rule (hw_tile_rule)
+  // §6i.7: the GEMM's last `narrow` columns (of its own n, after the C^T swap) run as a second
+  // launch with the 64x64 tile; 0 none, -1 the rule (hw_narrow_rule). A plan passes its own.
+  int64_t narrow = -1;
 };
 
 // The Sm90 kernels carry sm_90+ code (ptxVersion >= 90); without them every call runs the Sm80
@@ -50,6 +53,10 @@ bool hw_sm90_usable();
 // Test / benchmark hook (imd_test_set_hw_tile, imd_prof_set_hw_tile): the tile of HWGEMM plans created afterwards,
 // -1 = the rule. sm_80 / sm_89 have kHw64x64 only (another tile: INVALID_VALUE per call).
 int& hw_tile_override();
+// Test / benchmark hook (imd_test_set_hw_narrow, imd_prof_set_hw_narrow) for plans created
+// afterwards: -1 the rule (hw_narrow_rule), 0 never, 1 whenever possible (hw_narrow_cols),
+// 2 (tests) split n mod 128 <= 64 columns off whatever the tile, also on sm_8x (64x64 twice).
+int& hw_narrow_override();
 
 // Queue the GEMM(s) of one call on `stream` (chunks of <= 65535 batches on grid.z and of
 // <= 65535 column tiles on grid.y). SUCCESS, NOT_SUPPORTED (no kernel for this device), or
@@ -81,6 +88,8 @@ struct HwOwnCall {
   bool c_pair = false;  // columns (j, j + 1), j even, are neighbours in C (HwView::c_pair)
   double alpha = 1.0, beta = 0.0;
   int32_t tile = -1;
+  int64_t narrow = -1;  // as HwGemmCall::narrow
+  int64_t j_begin = 0;  // the first column this call computes (the narrow launch: n - narrow)
 };
 // The own GEMM kernel (src/hwgemm/hw_own.cuh): SUCCESS, NOT_SUPPORTED (no kernel for this
 // device), INVALID_VALUE (tile), CUDA_ERROR. Same chunking as hwgemm_enqueue.

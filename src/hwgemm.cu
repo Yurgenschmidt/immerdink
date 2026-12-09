@@ -38,6 +38,10 @@ int& hw_tile_override() {
   static int v = -1;
   return v;
 }
+int& hw_narrow_override() {
+  static int v = -1;
+  return v;
+}
 
 namespace {
 
@@ -261,7 +265,19 @@ imd_status_t hwgemm_enqueue(const HwGemmCall& call, cudaStream_t stream) {
   }
   if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms);
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
-  return sm90 ? hw_sm90_run(c, stream) : hw_sm80_run(c, stream);
+  const int64_t r = call.narrow >= 0 ? call.narrow : hw_narrow_rule(c.m, c.n, c.b, c.tile, di.sms);
+  if (!hw_narrow_ok(c.n, r)) return IMD_STATUS_INVALID_VALUE;
+  const auto run = [&](const HwNorm& x) { return sm90 ? hw_sm90_run(x, stream) : hw_sm80_run(x, stream); };
+  if (r == 0) return run(c);
+  // §6i.7: columns [0, n - r) with the plan's tile, then [n - r, n) with 64x64 (disjoint columns,
+  // the same K order: the same bits)
+  HwNorm w = c;
+  w.n = c.n - r;
+  if (const imd_status_t st = run(w); st != IMD_STATUS_SUCCESS) return st;
+  w.n = r, w.tile = kHw64x64;
+  w.B.base += (c.n - r) * (c.B.k_contig ? c.B.ld : 1);
+  w.C += c.n - r;
+  return run(w);
 }
 
 int& hw_own_override() {
@@ -326,7 +342,18 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   HwOwnCall c = call;
   if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms);
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
-  return sm90 ? hw_own_sm90_run(c, stream) : hw_own_sm80_run(c, stream);
+  const int64_t r = c.narrow >= 0 ? c.narrow : hw_narrow_rule(c.m, c.n, c.b, c.tile, di.sms);
+  if (c.j_begin != 0 || !hw_narrow_ok(c.n, r)) return IMD_STATUS_INVALID_VALUE;
+  const auto run = [&](const HwOwnCall& x) {
+    return sm90 ? hw_own_sm90_run(x, stream) : hw_own_sm80_run(x, stream);
+  };
+  if (r == 0) return run(c);
+  // §6i.7: as hwgemm_enqueue; the own kernel takes the column range [j_begin, n) itself
+  HwOwnCall w = c;
+  w.n = c.n - r;
+  if (const imd_status_t st = run(w); st != IMD_STATUS_SUCCESS) return st;
+  w.n = c.n, w.j_begin = c.n - r, w.tile = kHw64x64;
+  return run(w);
 }
 
 }  // namespace imd::detail

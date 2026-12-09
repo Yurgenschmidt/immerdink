@@ -2584,7 +2584,7 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
     oc.c_bstride = v.bstride[2], oc.c_pair = v.c_pair;
     if (!v.batch_affine) oc.c_bat = at(vo.c_bat);
     oc.alpha = alpha, oc.beta = h0 == 0 ? beta : 1.0;
-    oc.tile = p.hw_tile;
+    oc.tile = p.hw_tile, oc.narrow = p.hw_narrow;
     const imd_status_t st = hwgemm_own_enqueue(oc, stream);
     IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
     if (st != IMD_STATUS_SUCCESS) return st;
@@ -2608,7 +2608,7 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
     hc.C = C, hc.ldc = p.hw.acc[2].ld, hc.c_j_contig = p.hw.acc[2].row;
     hc.c_bstride = p.hw.bstride[2];
     hc.alpha = alpha, hc.beta = beta;
-    hc.tile = p.hw_tile;
+    hc.tile = p.hw_tile, hc.narrow = p.hw_narrow;
     IMD_PROF(stream, "begin");
     if (alpha == 0.0) {
       const imd_status_t st = hwgemm_beta(hc, stream);

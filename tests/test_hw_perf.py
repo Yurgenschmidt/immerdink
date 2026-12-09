@@ -226,6 +226,67 @@ def test_tiles(lib):
     print("ok    tile rule")
 
 
+TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22))
+
+
+def rule_narrow(m, n, b, tile, sms):
+    """DESIGN §6i.7's narrow last columns, from its text: r = n mod 128 (128-wide tile,
+    n >= 128, 0 < r <= 64, more than one round), split iff sqrt(a) + sqrt(b) < 63/64 sqrt(c)
+    with the tile rule's T^2 per launch."""
+    tm, tn = TILE_SHAPES[tile][:2]
+    r = n % 128
+    if tn != 128 or n < 128 or r == 0 or r > 64 or -(-m // tm) * -(-n // tn) * b <= sms:
+        return 0
+    U = m * n * b
+
+    def cost(t, cols):
+        sm, sn, clock, power = TILE_SHAPES[t]
+        tiles = -(-m // sm) * -(-cols // sn) * b
+        x = -(-tiles // sms) * sms * sm * sn * 1024 // U
+        y = tiles * sm * sn * 1024 // U
+        u = m * cols * b * 1024 // U
+        return x * max(2 * clock * x, power * (y + u))
+
+    a, bb = 4096 * cost(tile, n - r), 4096 * cost(2, r)
+    d = 3969 * cost(tile, n) - a - bb
+    return r if d > 0 and 4 * a * bb < d * d else 0
+
+
+def test_narrow(lib):
+    """§6i.7 the narrow last columns on 132 SMs (family 90): one more GEMM launch in the
+    prediction and in the lowering for the H100 table; the GEMM phase's work is the two
+    launches' tiles. Random shapes against the rule written out above."""
+    text = calibrated(lib).format()
+    sms = host.Calibration.parse(text, lib).meta["sm_count"]
+    cal = host.Calibration.parse(text.replace(f"sm_count = {sms}\n", "sm_count = 132\n"), lib)
+    b, m, n, k = 700, 128, 700, 64  # freebatch's GEMM: 5 columns of 128x128, then 60 of 64x64
+    spec, ext = "lik,ljk->lij", dict(l=b, i=m, j=n, k=k)
+    pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib)
+    g = pr.phase("HWGEMM gemm")
+    check(pr.hw_tile == 0 and pr.kernel_launches == 2 and g.launches == 2,
+          f"narrow: tile {pr.hw_tile}, launches {pr.kernel_launches} / {g.launches}")
+    flop = (b * 5 * 2 * 128 * 128 + b * 2 * 2 * 64 * 64) * up16(k)
+    check(close(g.ops, flop), f"narrow gemm work {g.ops}, want {flop}")
+    lw = host.lowering(spec, ext, N=8, mode="HWGEMM", table_id=1, sm_count=132, lib=lib)
+    l0 = host.lowering(spec, ext, N=8, mode="HWGEMM", lib=lib)
+    check(lw.kernel_launches == 2 and l0.kernel_launches == 1,
+          f"lowering launches {lw.kernel_launches} (H100 table) / {l0.kernel_launches} (RTX 4090)")
+    rng = random.Random(76)
+    split = 0
+    for _ in range(300):
+        m, n, b = (int(2 ** rng.uniform(1, top)) for top in (12, 12, 9))
+        n = n // 128 * 128 + rng.choice((1, 17, 60, 64, 65, 100)) if n >= 128 else n
+        spec = "lik,ljk->lij" if b > 1 else "ik,jk->ij"
+        ext = dict(i=m, j=n, k=16, **(dict(l=b) if b > 1 else {}))
+        lw = host.lowering(spec, ext, N=8, mode="HWGEMM", table_id=1, sm_count=132, lib=lib)
+        want = rule_narrow(lw.m, lw.n, lw.b, rule_tile(lw.m, lw.n, lw.b, 132), 132)
+        split += want > 0
+        check(lw.kernel_launches == 1 + (want > 0),
+              f"launches of {m} x {n} ({b}): {lw.kernel_launches}, narrow {want}")
+    check(split >= 10, f"random shapes split {split} times")
+    print(f"ok    narrow columns ({split} of 300 random shapes split)")
+
+
 def test_rank(lib):
     ext = dict(i=40, j=30, k=500)
     strides = ([2, 80], None, None)  # A packed
@@ -277,7 +338,8 @@ def main():
     cal = host.Calibration.default(lib)
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
               lambda: test_shared(lib),
-              lambda: test_calibrated(lib), lambda: test_tiles(lib), lambda: test_rank(lib)):
+              lambda: test_calibrated(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
+              lambda: test_rank(lib)):
         try:
             t()
         except (AssertionError, host.ImmerdinkError, KeyError, StopIteration) as e:

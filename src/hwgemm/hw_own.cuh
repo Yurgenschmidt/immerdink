@@ -218,7 +218,7 @@ imd_status_t HwOwn<Arch, TB, Warp, Inst, S, LA, LB>::launch(const imd::detail::H
   static_assert(TB::kN >= 64, "a column chunk must fit 65535 tiles");
   for (int64_t z0 = 0; z0 < c.b; z0 += kMaxGrid) {
     const int64_t nb = c.b - z0 < kMaxGrid ? c.b - z0 : kMaxGrid;
-    for (int64_t j0 = 0; j0 < c.n; j0 += col_chunk) {
+    for (int64_t j0 = c.j_begin; j0 < c.n; j0 += col_chunk) {  // j_begin: hwgemm_own_enqueue
       const int64_t nn = c.n - j0 < col_chunk ? c.n - j0 : col_chunk;
       p.z0 = z0, p.j0 = static_cast<int>(j0), p.n = static_cast<int>(j0 + nn);
       const cutlass::gemm::GemmCoord tiles(static_cast<int>(tiles_m),
