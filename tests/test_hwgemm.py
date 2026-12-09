@@ -62,6 +62,8 @@ def setup_hooks(lib):
     L.imd_test_set_hw_stage.restype = None
     L.imd_test_plan_hw_stage.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
     L.imd_test_plan_hw_stage.restype = C.c_int
+    L.imd_test_set_hw_stage_rows.argtypes = [C.c_int64]
+    L.imd_test_set_hw_stage_rows.restype = None
 
 
 NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
@@ -944,18 +946,33 @@ def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
                           affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
         finally:
             lib.lib.imd_test_set_hw_narrow(-1)
+        # copy v2: groups of batches x row blocks (rows not a multiple of the tile height, a
+        # partial last block), 16-batch lanes partly filled, odd n (the copy's scalar loads)
+        for (i_, j_, k_, b_, g_, r_) in ((200, 90, 33, 20, 16, 64), (150, 77, 40, 21, 16, 100),
+                                         (130, 64, 20, 5, 5, 128), (90, 33, 17, 40, 32, 37)):
+            lib.lib.imd_test_set_hw_stage(g_)
+            lib.lib.imd_test_set_hw_stage_rows(r_)
+            A, B, Cd = call(i_, j_, k_, b_, (1, 0, 2))
+            n += run_case(lib, cuda, f"staged rows {i_}x{j_}x{k_} b{b_} G{g_} R{r_}", A, B, Cd, abn,
+                          rng, affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
+        lib.lib.imd_test_set_hw_stage_rows(-1)
+        lib.lib.imd_test_set_hw_stage(4)
         # K slabs: per slab every group's GEMM and copy, the copy with the slab's beta
         A, B, Cd = call(40, 60, 100, 8, (1, 0, 2))
         n += run_slab_case(lib, cuda, "staged slabs 40x60x100 b8", A, B, Cd, (1, 0), 40, 48, ab,
                            rng, tiles=tiles, verbose=verbose)
+        lib.lib.imd_test_set_hw_stage_rows(64)
+        n += run_slab_case(lib, cuda, "staged slabs rows 40x60x100 b8 R64", A, B, Cd, (1, 0), 40, 48, ab,
+                           rng, tiles=tiles, verbose=verbose)
     finally:
         lib.lib.imd_test_set_hw_stage(-1)
+        lib.lib.imd_test_set_hw_stage_rows(-1)
     seen = STAGE_SEEN[first:]
     direct = [x for x in seen if x[1] <= 0]
     if direct:
         raise Fail(f"{len(direct)} of {len(seen)} plans did not stage: {direct[:3]}")
-    if not any(x[1] == 3 for x in seen):
-        raise Fail("no plan with 3 batches per group")
+    if not any(x[1] == 3 for x in seen) or not any(x[1] == 32 for x in seen):
+        raise Fail("no plan with 3 or with 32 batches per group")
     # the rule: 16 x 64^2 is far below the copy's fixed cost (DESIGN §6i.2)
     A, B, Cd = call(64, 64, 64, 16, (1, 0, 2))
     n += run_case(lib, cuda, "staged rule 64x64x64 b16", A, B, Cd, abn[:1], rng, affine=False,

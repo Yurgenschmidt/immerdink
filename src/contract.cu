@@ -2595,21 +2595,25 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
     // E = RN(alpha D) into PC (dense, batch slowest, beta 0), then the copy stores PC into C with
     // this slab's beta; the next group's GEMM follows the copy on the one stream.
     double* const pc = region<double>(ws, p, Region::PC);
+    const int64_t R = v.stage_rows;  // rows per group (copy v2: groups are batches x row blocks)
     for (int64_t z0 = 0; z0 < p.b; z0 += v.stage) {
-      const int64_t g = std::min(v.stage, p.b - z0);
-      HwOwnCall gc = oc;
-      gc.b = z0 + g, gc.z_begin = z0, gc.c_lam0 = z0;
-      gc.C = pc, gc.c_si = p.n, gc.c_sj = 1, gc.c_bstride = p.m * p.n;
-      gc.c_row = gc.c_col = gc.c_bat = nullptr, gc.c_pair = true;
-      gc.beta = 0.0;
-      if (const imd_status_t st = hwgemm_own_enqueue(gc, stream); st != IMD_STATUS_SUCCESS) return st;
-      IMD_PROF(stream, "HWGEMM gemm");
-      HwCopyCall cc;
-      cc.src = pc, cc.m = p.m, cc.n = p.n, cc.g = g, cc.z0 = z0;
-      cc.C = C, cc.c_row = at(vo.c_row), cc.c_col = at(vo.c_col), cc.c_bat = at(vo.c_bat);
-      cc.c_bstride = v.bstride[2], cc.beta = oc.beta;
-      if (const imd_status_t st = hwgemm_copy_c(cc, stream); st != IMD_STATUS_SUCCESS) return st;
-      IMD_PROF(stream, "HWGEMM copy C");
+      for (int64_t r0 = 0; r0 < p.m; r0 += R) {
+        const int64_t g = std::min(v.stage, p.b - z0), rr = std::min(R, p.m - r0);
+        HwOwnCall gc = oc;
+        gc.b = z0 + g, gc.z_begin = z0, gc.c_lam0 = z0;
+        gc.m = r0 + rr, gc.i_begin = r0, gc.c_i0 = r0;
+        gc.C = pc, gc.c_si = p.n, gc.c_sj = 1, gc.c_bstride = rr * p.n;
+        gc.c_row = gc.c_col = gc.c_bat = nullptr, gc.c_pair = true;
+        gc.beta = 0.0;
+        if (const imd_status_t st = hwgemm_own_enqueue(gc, stream); st != IMD_STATUS_SUCCESS) return st;
+        IMD_PROF(stream, "HWGEMM gemm");
+        HwCopyCall cc;
+        cc.src = pc, cc.m = rr, cc.n = p.n, cc.g = g, cc.z0 = z0, cc.r0 = r0;
+        cc.C = C, cc.c_row = at(vo.c_row), cc.c_col = at(vo.c_col), cc.c_bat = at(vo.c_bat);
+        cc.c_bstride = v.bstride[2], cc.beta = oc.beta;
+        if (const imd_status_t st = hwgemm_copy_c(cc, stream); st != IMD_STATUS_SUCCESS) return st;
+        IMD_PROF(stream, "HWGEMM copy C");
+      }
     }
   }
   return IMD_STATUS_SUCCESS;

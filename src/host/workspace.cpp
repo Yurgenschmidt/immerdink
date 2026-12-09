@@ -59,7 +59,7 @@ std::optional<WorkspaceLayout> hw_workspace_layout(const HwWorkspaceShape& s) {
     return std::nullopt;
   if (s.pack_b && !(bytes[static_cast<int>(Region::PB)] = product(8, s.batches_b, s.n, k_hat)))
     return std::nullopt;
-  if (s.stage > 0 && !(bytes[static_cast<int>(Region::PC)] = product(8, s.stage, s.m, s.n)))
+  if (s.stage > 0 && !(bytes[static_cast<int>(Region::PC)] = product(8, s.stage, s.stage_rows, s.n)))
     return std::nullopt;
   return place(bytes);
 }

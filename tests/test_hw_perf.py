@@ -289,20 +289,24 @@ def test_narrow(lib):
 
 def rule_stage(m, n, k, b, sms=132):
     """DESIGN §6i.2 staged C, for C = i j l with l fastest, b >= 16 and m, n >= 8 (every element
-    of one warp store on its own 128-byte line: lines = 32): the batches per group, 0 = direct."""
+    of one warp store on its own 128-byte line: lines = 32): (batches, rows) per group, (0, 0) = direct.
+    Groups: multiples of 16 batches (C's 128-byte line) with G m n <= 2^22, else 16 batches x R rows,
+    R a multiple of 128 with 16 R n <= 2^22 (at least 128)."""
     t = rule_tile(m, n, b, sms)
     tm, tn = ((128, 128), (64, 128), (64, 64))[t]
     d = 2 if 3 * (-(-m // tm)) * (-(-n // tn)) >= 132 else 1
     U = m * n * b
     if k * U > 80 * ((3 * 32 * d - 32) * U - 2 ** 26):
-        return 0
-    return min(max(4, (2 ** 22 // (m * n)) // 4 * 4), b, 65532)
+        return 0, 0
+    if 16 * m * n <= 2 ** 22:
+        return min(2 ** 22 // (m * n) // 16 * 16, 65520, b), m
+    return min(16, b), min(max(128, 2 ** 22 // (16 * n) // 128 * 128), m)
 
 
 def test_stage(lib):
-    """§6i.2 staged C: C's fastest index a batch. The workspace's PC region (8 G m n), the
+    """§6i.2 staged C: C's fastest index a batch. The workspace's PC region (8 G R n), the
     launches (K0, then per group the GEMM and the copy) and the predicted copy phase, for
-    random shapes against the rule written out above; then batchfast (16 x 1024^3: G = 4)."""
+    random shapes against the rule written out above; then batchfast (16 x 1024^3: 16 batches x 256 rows)."""
     rng = random.Random(77)
     staged = 0
     for _ in range(200):
@@ -310,11 +314,11 @@ def test_stage(lib):
         b, k = int(2 ** rng.uniform(4, 9)), int(2 ** rng.uniform(1, 13))
         spec, ext = "lik,ljk->ijl", dict(l=b, i=m, j=n, k=k)
         lw = host.lowering(spec, ext, N=8, mode="HWGEMM", lib=lib)
-        G = rule_stage(lw.m, lw.n, k, lw.b)
+        G, R = rule_stage(lw.m, lw.n, k, lw.b)
         lay = host.workspace_layout(spec, ext, N=8, mode="HWGEMM", lib=lib)
         pc = lay.regions.get("PC", (0, 0))[1]
-        check(pc == 8 * G * lw.m * lw.n, f"PC of {m} x {n} x {k} ({b}): {pc}, want G {G}")
-        groups = -(-lw.b // G) if G else 0
+        check(pc == 8 * G * R * lw.n, f"PC of {m} x {n} x {k} ({b}): {pc}, want G {G} x R {R}")
+        groups = -(-lw.b // G) * -(-lw.m // R) if G else 0
         want = 1 + (groups * 2 if G else 1)  # K0, then the GEMMs (and copies)
         check(lw.kernel_launches == want, f"launches of {m} x {n} x {k} ({b}): {lw.kernel_launches}, want {want}")
         staged += G > 0

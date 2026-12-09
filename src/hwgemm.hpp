@@ -92,14 +92,16 @@ struct HwOwnCall {
   int64_t j_begin = 0;  // the first column this call computes (the narrow launch: n - narrow)
   int64_t z_begin = 0;  // the first batch this call computes (b: the end); §6i.2 staged C's groups
   int64_t c_lam0 = 0;   // an affine C's batch lambda is at (lambda - c_lam0) c_bstride (PC: the group's first)
+  int64_t i_begin = 0;  // the first row this call computes (m: the end); staged C's row blocks
+  int64_t c_i0 = 0;     // an affine C's row i is at (i - c_i0) c_si (PC: the block's first row)
 };
 
-// §6i.2 staged C: PC (src[((lambda - z0) m + i) n + j], lambda in [z0, z0 + g)) -> C at
-// c_bat[lambda] (or lambda c_bstride when null) + c_row[i] + c_col[j], with
+// §6i.2 staged C: PC (src[((lambda - z0) m + i - r0) n + j], lambda in [z0, z0 + g), i in
+// [r0, r0 + m)) -> C at c_bat[lambda] (or lambda c_bstride when null) + c_row[i] + c_col[j], with
 // C = beta == 0 ? E : fma(beta, C, E) (§3.7 store_out after the GEMM's E = RN(alpha D)).
 struct HwCopyCall {
   const double* src = nullptr;
-  int64_t m = 0, n = 0, g = 0, z0 = 0;
+  int64_t m = 0, n = 0, g = 0, z0 = 0, r0 = 0;  // m: the group's rows
   double* C = nullptr;
   const int64_t *c_row = nullptr, *c_col = nullptr, *c_bat = nullptr;
   int64_t c_bstride = 0;

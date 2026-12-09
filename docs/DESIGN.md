@@ -6044,14 +6044,20 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
     min(k, L) ≤ 2560 · (w − u), that is iff staging saves about 5 % of the multiply-adds. Integers only:
     min(k, L) · b·m·n ≤ 80 · ((3 · lines · d − 32) · b·m·n − 2²⁶), d = 1 or 2. The tile is the family-90 rule's on
     132 SMs, as for the move choice, because the decision sets the workspace, which must not depend on the card.
-  - *Groups:* G = the largest multiple of 4 with G·m·n ≤ 2²² (PC ≤ 32 MiB), at least 4, at most b and 65532 (one
-    batch chunk per group). Per slab: the packs (all batches), then per group the GEMM (with its narrow launch if
-    any) and the copy. Batchfast (16 × 1024³): G = 4, PC = 32 MiB, against 134 MB for all 16 batches; the study
-    predicted 2-3 % less speed for the groups.
+  - *Groups* (copy v2): a group is G batches x R rows of C. u = min(16, the first batch extent) batches fill one
+    128-byte line of C, so G is a multiple of u: the largest with G·m·n ≤ 2²² (PC ≤ 32 MiB), at most b and 65520
+    (one batch chunk), and R = m; if even u·m·n is larger, G = u and R = the largest multiple of 128 (the tile
+    height) with u·R·n ≤ 2²², at least 128 (so PC exceeds 32 MiB only when u·128·n does: n > 2048 for u = 16). PC = 8·G·R·n bytes. Per slab:
+    the packs (all batches), then per group the GEMM on its batches and rows (with its narrow launch if any) and
+    the copy. Batchfast (16 × 1024³): 16 batches × 256 rows, 4 groups, PC = 32 MiB. The first version (groups of 4
+    batches, all rows) wrote one 32-byte sector of each line of C per group and gave bigstore (16 × 11600², k = 32)
+    a 4.3 GB PC; each group now writes whole lines, and every group reads all of B again (B is packed once).
   - *Switch:* `imd_options_t.hw_store` (was `reserved0`): 0 = the rule, 1 = never stage (no PC). Other values, or
     1 outside `IMD_HWGEMM`, are INVALID_VALUE. Host API 21.
-  - *Copy kernel* `hw_copy_c_kernel` (`src/hwgemm.cu`): a block takes 4 batches × 64 columns; a warp reads four
-    64-byte runs of PC and writes eight 32-byte runs of C (the batch is C's fastest index); one division per block.
+  - *Copy kernel* `hw_copy_c_kernel` (`src/hwgemm.cu`, copy v2): a warp takes 16 batches × 4 columns, so each
+    8-byte store instruction writes 2 × 16 neighbouring batches (whole lines of C); each thread reads its two
+    columns of PC as one 16-byte load (8-byte loads when n is odd). A block is 16 batches × 32 columns; per step
+    4 rows, with all loads (PC, `c_row`, and C when β ≠ 0) issued before any store.
   - The move choice (§6i.2 *Choice*) does not see staging; its `kCostBatchStore` still prices the direct store.
   - Model: `kernel_launches` counts per slab and group the GEMM launches and one copy; the time model has a phase
     "HWGEMM copy C" (`IMD_PERF_PHASE_HW_COPY_C` = 16, class `hw_pack`, its occupancy chain priced as the row

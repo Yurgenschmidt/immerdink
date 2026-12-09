@@ -187,23 +187,58 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_rows_kernel(HwPackTiled 
   }
 }
 
-// §6i.2 staged C: PC -> C (hwgemm_copy_c). C's fastest index is the batch, so a warp takes 4
-// batches x 8 columns: it reads four 64-byte runs of PC and writes eight 32-byte runs of C. A block
-// is 4 batches x 64 columns; grid.x runs over (batch quads) x (column tiles), one division per
-// block; grid.y and a loop over the rows. Same operations as store_out after the GEMM's E.
+// §6i.2 staged C: PC -> C (hwgemm_copy_c), copy v2. C's fastest index is the batch, so a warp
+// takes 16 batches (lane & 15) x 4 columns (2 per half-warp): each 8-byte store instruction writes
+// 2 x 16 neighbouring batches, whole 128-byte lines of C when the group is line-matched
+// (hw_stage_group); each thread reads its two columns of PC as one 16-byte load (n even). A block is
+// 8 warps = 16 batches x 32 columns; grid.x runs over (batch tiles) x (column tiles), columns
+// fastest, one division per block. Rows: grid.y, 4 rows per step with all loads (PC, c_row, and C
+// when beta != 0) issued before any store. Same operations as store_out after the GEMM's E.
+constexpr int kCopyRows = 4;
 __global__ void __launch_bounds__(256) hw_copy_c_kernel(HwCopyCall a) {
-  const int tid = threadIdx.x;
-  const int64_t quads = (a.g + 3) / 4;
-  const int64_t x = blockIdx.x, jt = x / quads, lq = x - jt * quads;
-  const int64_t q = lq * 4 + (tid & 3), j = jt * 64 + (tid >> 2);
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int64_t ctiles = (a.n + 31) / 32;
+  const int64_t x = blockIdx.x, bt = x / ctiles, ct = x - bt * ctiles;
+  const int64_t q = bt * 16 + (lane & 15), j = ct * 32 + warp * 4 + (lane >> 4) * 2;
   if (q >= a.g || j >= a.n) return;
+  const bool two = j + 1 < a.n;
   const int64_t lam = a.z0 + q;
-  const int64_t cbj = (a.c_bat ? a.c_bat[lam] : lam * a.c_bstride) + a.c_col[j];
-  const double* const src = a.src + q * a.m * a.n + j;
-  for (int64_t i = blockIdx.y; i < a.m; i += gridDim.y) {
-    double* const dst = a.C + cbj + a.c_row[i];
-    const double e = src[i * a.n];
-    *dst = a.beta == 0.0 ? e : __fma_rn(a.beta, *dst, e);
+  const int64_t cb = a.c_bat ? a.c_bat[lam] : lam * a.c_bstride;
+  const int64_t cj0 = cb + a.c_col[j], cj1 = two ? cb + a.c_col[j + 1] : 0;
+  const double* __restrict__ src = a.src + q * a.m * a.n + j;
+  double* __restrict__ C = a.C;
+  const bool vec = (a.n & 1) == 0;  // then src + i n is 16-byte aligned (PC is 256-aligned, j even)
+  const int64_t step = int64_t{gridDim.y} * kCopyRows;
+  for (int64_t i0 = int64_t{blockIdx.y} * kCopyRows; i0 < a.m; i0 += step) {
+    double e0[kCopyRows], e1[kCopyRows], c0[kCopyRows], c1[kCopyRows];
+    int64_t cr[kCopyRows];
+#pragma unroll
+    for (int r = 0; r < kCopyRows; ++r) {
+      const int64_t i = i0 + r;
+      if (i >= a.m) continue;
+      const double* s2 = src + i * a.n;
+      if (vec) {
+        const double2 v = *reinterpret_cast<const double2*>(s2);
+        e0[r] = v.x, e1[r] = v.y;
+      } else {
+        e0[r] = s2[0], e1[r] = two ? s2[1] : 0.0;
+      }
+      cr[r] = a.c_row[a.r0 + i];
+    }
+    if (a.beta != 0.0) {
+#pragma unroll
+      for (int r = 0; r < kCopyRows; ++r) {
+        if (i0 + r >= a.m) continue;
+        c0[r] = C[cj0 + cr[r]];
+        if (two) c1[r] = C[cj1 + cr[r]];
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kCopyRows; ++r) {
+      if (i0 + r >= a.m) continue;
+      C[cj0 + cr[r]] = a.beta == 0.0 ? e0[r] : __fma_rn(a.beta, c0[r], e0[r]);
+      if (two) C[cj1 + cr[r]] = a.beta == 0.0 ? e1[r] : __fma_rn(a.beta, c1[r], e1[r]);
+    }
   }
 }
 
@@ -357,10 +392,10 @@ imd_status_t hwgemm_pack(const HwPackCall& c, cudaStream_t stream) {
 
 imd_status_t hwgemm_copy_c(const HwCopyCall& c, cudaStream_t stream) {
   if (c.g == 0 || c.m == 0 || c.n == 0) return IMD_STATUS_SUCCESS;
-  const int64_t blocks = (c.g + 3) / 4 * ((c.n + 63) / 64);  // g <= 65532, n < 2^31: fits
+  const int64_t blocks = (c.g + 15) / 16 * ((c.n + 31) / 32);  // g <= 65520, n < 2^31: fits
   if (blocks > INT32_MAX) return IMD_STATUS_INVALID_VALUE;
-  // grid.y over the rows: about 8192 blocks in all (a few waves on any card), at most 65535
-  const int64_t rows = std::min<int64_t>({c.m, (8192 + blocks - 1) / blocks, 65535});
+  // grid.y over the rows (4 per step): about 8192 blocks in all (several waves), at most 65535
+  const int64_t rows = std::min<int64_t>({(c.m + kCopyRows - 1) / kCopyRows, (8192 + blocks - 1) / blocks, 65535});
   const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(rows));
   hw_copy_c_kernel<<<grid, 256, 0, stream>>>(c);
   return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;

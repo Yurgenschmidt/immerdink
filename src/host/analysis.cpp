@@ -44,7 +44,7 @@ std::optional<WorkspaceLayout> mode_layout(const Analysis& an, int32_t packed) {
     h.need_vec = v.need_vec, h.vec_resident = an.options.vec_mode == IMD_VEC_RESIDENT;
     h.pack_a = !v.acc[0].affine, h.pack_b = !v.acc[1].affine;
     h.slab = hw_slab_len(an.options.k_slab, lw.k);
-    h.stage = v.stage;
+    h.stage = v.stage, h.stage_rows = v.stage_rows;
     return hw_workspace_layout(h);
   }
   return workspace_layout({lw.m, lw.n, lw.k, lw.b, an.options.num_moduli,
@@ -161,7 +161,8 @@ imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B, const imd_ten
     hw_orders(&out->lowered);
     out->hw = hw_view(lw);
     // §6i.2 staged C: the batches per group, 0 for the direct store (hw_store = 1: never)
-    if (out->options.hw_store == 0) out->hw.stage = hw_stage_group(lw, out->hw, slab);
+    if (out->options.hw_store == 0)
+      out->hw.stage = hw_stage_group(lw, out->hw, slab, &out->hw.stage_rows);
   }
   const auto layout = mode_layout(*out, 0);
   if (!layout) return IMD_STATUS_INVALID_VALUE;
@@ -434,8 +435,10 @@ int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large, bool r
     };
     if (e.hw.fully_affine())
       return S * gemms(e.hw.acc[2].row ? e.n : e.m);  // hwgemm.cu: C column-major -> C^T
-    // §6i.2 staged C: per group of e.hw.stage batches (<= 65532: one batch chunk) its GEMMs and a copy
-    const int64_t G = e.hw.stage, groups = G > 0 ? (e.b + G - 1) / G : 0;
+    // §6i.2 staged C: per group of e.hw.stage batches (one batch chunk) x e.hw.stage_rows rows its
+    // GEMMs and a copy
+    const int64_t G = e.hw.stage, R = e.hw.stage_rows;
+    const int64_t groups = G > 0 ? (e.b + G - 1) / G * ((e.m + R - 1) / R) : 0;
     const int64_t cols = (e.n - e.hw_narrow + 65535 * 64 - 1) / (65535 * 64) + (e.hw_narrow > 0 ? 1 : 0);
     return (resident ? 0 : 1) +
            S * ((e.hw.acc[0].affine ? 0 : 1) + (e.hw.acc[1].affine ? 0 : 1) +

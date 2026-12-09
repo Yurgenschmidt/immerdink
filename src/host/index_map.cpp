@@ -570,6 +570,10 @@ int64_t& hw_stage_override() {
   static int64_t v = -1;
   return v;
 }
+int64_t& hw_stage_rows_override() {
+  static int64_t v = -1;
+  return v;
+}
 
 // spec-free helper: the offset in tensor X of index `idx` of group g (first fused mode fastest).
 namespace {
@@ -590,15 +594,23 @@ int64_t hw_offset(const Lowered& lw, int g, int X, int64_t idx) {
 // L2); the staged copy costs u = 1 + 2^21 / (b m n). Stage iff min(k, L) <= 2560 (w - u), in
 // integers min(k, L) b m n <= 80 ((3 lines d - 32) b m n - 2^26). The family-90 tile on 132 SMs,
 // as the move choice: the decision sets the workspace, which must not depend on the card.
-// G: the largest multiple of 4 with G m n <= 2^22 (PC <= 32 MiB), at least 4, at most b and 65532.
-int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab) {
-  constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J);
+// A group (copy v2, analysis/20261209-steps345-job review): u batches fill a 128-byte line of C
+// (u = 16, or the first batch extent if smaller), so G is a multiple of u; G m n <= 2^22 (PC <= 32
+// MiB) where u m n fits, else G = u and the rows are split into blocks of R, a multiple of 128 (the
+// tile height) with u R n <= 2^22, at least 128. G <= b and <= 65520 (one batch chunk).
+int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab, int64_t* rows) {
   const std::vector<FusedMode>& Lf = lw.fused[kL];
+  *rows = 0;
   const int64_t ov = hw_stage_override();
   if (ov == 0 || v.acc[kC].affine || v.c_pair || Lf.empty() || abs_u64(Lf.front().stride[kC]) != 1)
     return 0;
-  if (ov > 0) return std::min(ov, lw.b);
+  const int64_t rov = hw_stage_rows_override();
+  if (ov > 0) {
+    *rows = rov > 0 ? std::min(rov, lw.m) : lw.m;
+    return std::min(ov, lw.b);
+  }
   if (Lf.front().extent < 8) return 0;
+  constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J);
   int64_t line[32];
   int lines = 0;
   for (int64_t i = 0; i < std::min<int64_t>(lw.m, 8); ++i)
@@ -613,9 +625,19 @@ int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab) {
   const i128 U = i128{lw.m} * lw.n * lw.b;  // fits int64 (C's elements)
   const int64_t kk = slab > 0 && slab < lw.k ? slab : lw.k;
   if (i128{kk} * U > 80 * ((i128{3} * lines * d - 32) * U - (i128{1} << 26))) return 0;
+  const int64_t u = std::min<int64_t>(16, Lf.front().extent);
+  constexpr i128 kPc = i128{1} << 22;  // elements of PC: 32 MiB
   const i128 mn = i128{lw.m} * lw.n;
-  const i128 g = std::max<i128>(4, (i128{1} << 22) / mn / 4 * 4);
-  return static_cast<int64_t>(std::min<i128>(std::min<i128>(g, lw.b), 65532));
+  int64_t g, r = lw.m;
+  if (u * mn <= kPc) {
+    g = static_cast<int64_t>(std::min<i128>(kPc / mn / u * u, 65520));
+  } else {
+    g = u;
+    r = static_cast<int64_t>(std::max<i128>(128, kPc / (i128{u} * lw.n) / 128 * 128));
+  }
+  if (rov > 0) r = rov;
+  *rows = std::min(r, lw.m);
+  return std::min(g, lw.b);
 }
 
 bool hw_dims_ok(const Lowered& lw, int64_t slab) {

@@ -456,6 +456,8 @@ IMD_API int imd_test_set_hw_tile(int32_t tile) {
 // §6i.2 staged C (index_map.hpp hw_stage_override) for plans and sizes computed afterwards: -1 the
 // rule, 0 never, g > 0 whenever C's fastest index is a batch index, g batches per group.
 IMD_API void imd_test_set_hw_stage(int64_t g) { imd::detail::hw_stage_override() = g < -1 ? -1 : g; }
+// ... rows per group (-1: the rule; with the hook's g > 0, -1 means all m rows)
+IMD_API void imd_test_set_hw_stage_rows(int64_t r) { imd::detail::hw_stage_rows_override() = r < -1 ? -1 : r; }
 IMD_API int imd_test_plan_hw_stage(imd_plan_t plan, int64_t* g) {
   if (plan == nullptr || g == nullptr) return 1;
   *g = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw.stage : 0;

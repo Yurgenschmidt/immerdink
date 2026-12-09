@@ -543,7 +543,8 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const double cbytes = 8 * b * m * n * c_rw * csec;
   const double bytes = ab + cbytes;
   const int64_t own_n = affine ? (hv.acc[2].row ? e.n : e.m) : e.n;
-  const int64_t groups = staged ? (e.b + hv.stage - 1) / hv.stage : 0;  // a group: one batch chunk
+  const int64_t groups = staged ? (e.b + hv.stage - 1) / hv.stage * ((e.m + hv.stage_rows - 1) / hv.stage_rows)
+                                : 0;  // a group: one batch chunk x a block of rows
   const int64_t chunks = (staged ? groups : (e.b + 65534) / 65535) *
                          ((own_n - en.hw_narrow + 65535 * 64 - 1) / (65535 * 64) +
                           (en.hw_narrow > 0 ? 1 : 0));
@@ -561,7 +562,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
     const double c_read = dbl(S - 1) + (beta_read ? 1 : 0);
     const double sector = 8 * b * m * n * (dbl(S) + c_read), written = 8 * b * m * n * dbl(S);
     const double chain = dbl(S) * dbl(groups) *
-                         grid_chain(cal, IMD_PERF_KERNEL_HW_PACK_ROWS, hv.stage * e.m * e.n, 1);
+                         grid_chain(cal, IMD_PERF_KERNEL_HW_PACK_ROWS, hv.stage * hv.stage_rows * e.n, 1);
     PerfPhase& cp = add_phase(&P, IMD_PERF_PHASE_HW_COPY_C, IMD_PERF_CLASS_HW_PACK, S * groups,
                               {dbl(S * groups), sector, written, chain}, sector + written);
     cp.in_bytes = beta_read ? 8 * b * m * n : 0;
