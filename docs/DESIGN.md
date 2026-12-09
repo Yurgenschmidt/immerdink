@@ -6027,6 +6027,41 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
   kernel stores columns j and j + 1 (j even) with one 16-byte instruction when they are
   neighbours in C: the first mode of J over C has stride 1 and an even extent, or no mode after
   it. C's rows may be scattered. **[spec: IndexMap HwPairExact]**
+- **Staged C** (issue 75 step 3; `hw_stage_group`, `src/host/index_map.cpp`). *What:* when C's fastest index is a
+  batch index, the GEMM writes E = RN(α·D) of a group of G batches into a new workspace region `PC`
+  (`IMD_REGION_PC` = 10), dense with the batch slowest, and a copy kernel then stores PC into C through C's vectors:
+  C = β = 0 ? E : fma(β, C, E). *Why:* with the batch fastest in C, a warp's store touches up to 32 cache lines with
+  one 8-byte element each, which costs 3 to 6 times a copied element per element of C on H100 and H200 (the
+  `store` and `batchfast` probes, immerdink-eval `analysis/20261208-next-packed/store-c`); written dense and copied
+  once, the same C costs about one copied element. The two operations are those of the direct store, in the same
+  order, so the bits do not change. With slabs (§6i.3) every slab's GEMM writes PC and its copy follows, with the
+  caller's β on slab 0 and β = 1 later, as the direct store does.
+  - *When:* C is not affine, its columns are not stored in pairs, the first batch label (λ's fastest digit) has
+    stride ±1 in C and extent ≥ 8. Then, with `lines` the distinct 128-byte lines among C's elements of rows 0..7
+    and columns 0, 2, 4, 6 of batch 0 (what one warp store touches), w = 3 · lines / 32 copied elements per element
+    of C, doubled when four neighbouring batches' tiles do not fit in one round (3 · tiles per batch ≥ 132), and
+    u = 1 + 2²¹ / (b·m·n) for the staged copy (2²¹ stands for its fixed cost, about 8 µs): stage iff
+    min(k, L) ≤ 2560 · (w − u), that is iff staging saves about 5 % of the multiply-adds. Integers only:
+    min(k, L) · b·m·n ≤ 80 · ((3 · lines · d − 32) · b·m·n − 2²⁶), d = 1 or 2. The tile is the family-90 rule's on
+    132 SMs, as for the move choice, because the decision sets the workspace, which must not depend on the card.
+  - *Groups:* G = the largest multiple of 4 with G·m·n ≤ 2²² (PC ≤ 32 MiB), at least 4, at most b and 65532 (one
+    batch chunk per group). Per slab: the packs (all batches), then per group the GEMM (with its narrow launch if
+    any) and the copy. Batchfast (16 × 1024³): G = 4, PC = 32 MiB, against 134 MB for all 16 batches; the study
+    predicted 2-3 % less speed for the groups.
+  - *Switch:* `imd_options_t.hw_store` (was `reserved0`): 0 = the rule, 1 = never stage (no PC). Other values, or
+    1 outside `IMD_HWGEMM`, are INVALID_VALUE. Host API 21.
+  - *Copy kernel* `hw_copy_c_kernel` (`src/hwgemm.cu`): a block takes 4 batches × 64 columns; a warp reads four
+    64-byte runs of PC and writes eight 32-byte runs of C (the batch is C's fastest index); one division per block.
+  - The move choice (§6i.2 *Choice*) does not see staging; its `kCostBatchStore` still prices the direct store.
+  - Model: `kernel_launches` counts per slab and group the GEMM launches and one copy; the time model has a phase
+    "HWGEMM copy C" (`IMD_PERF_PHASE_HW_COPY_C` = 16, class `hw_pack`, its occupancy chain priced as the row
+    pack's until the copy is calibrated), and the GEMM phase stores dense.
+  - Test hook `imd_test_set_hw_stage(g)`: g > 0 stages whenever C's fastest index is a batch index, with g batches
+    per group, so small calls and partial groups run on any card (`tests/test_hwgemm.py` suite staged, bit for
+    bit against DIRECT); `tests/test_hw_perf.py` test_stage checks PC, the launches and the phase against the
+    rule written out.
+  **[spec: HwGemmPipeline CStage: per slab, group by group, GEMM -> PC then copy; mutants copy_two_streams,
+  gemms_then_copies, pc_short, pc_cell_by_batch, copy_last_slab_only, and the slab-beta mutants with staging]**
 - **Row orders.** The canonical order of the free groups I and J follows C's strides (§5 step 8).
   An operand that is one contiguous matrix in its *own* order then looks permuted and would be
   packed: in `kaib,jk->abij` A holds its rows as (a, i, b), C as (a, b, i). HWGEMM therefore
@@ -6060,7 +6095,8 @@ slab s, then GEMM(s); a fully affine call runs one GemmUniversal per slab with A
 to the slab's first K position. Slab 0's epilogue uses the caller's β (β = 0: C is not read);
 later slabs use β = 1; α applies to each slab's sum; α = 0 is the β-only kernel, once. Packed
 regions are sized by the largest slab (8·b_X·rows·⌈L⌉₁₆ bytes) and reused; the vectors still
-describe all of k. `kernel_launches` = K0 + S·(packs + GEMM chunks). Tests: the DIRECT slab
+describe all of k. `kernel_launches` = K0 + S·(packs + GEMM chunks), with a staged C (§6i.2)
+K0 + S·(packs + groups·(GEMM chunks + 1)). Tests: the DIRECT slab
 chain bit for bit (`tests/test_hwgemm.py` suite slabs), exact bytes
 (`tests/test_hw_workspace.py`). **[spec: HwGemmPipeline
 ResultExact, NoBadStep, SlabsPartition]**

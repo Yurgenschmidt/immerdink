@@ -56,8 +56,12 @@ int main(void) {
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_NOT_SUPPORTED);
     o = opt, o.compute = 1;
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_NOT_SUPPORTED);
-    o = opt, o.reserved0 = 1;
+    o = opt, o.hw_store = 1; /* host API 21: hw_store outside IMD_HWGEMM */
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_INVALID_VALUE);
+    o = opt, o.mode = IMD_HWGEMM, o.hw_store = 2;
+    CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_INVALID_VALUE);
+    o.hw_store = 1; /* never staged */
+    CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_SUCCESS);
     o = opt, o.k_slab = 16; /* k_slab outside IMD_HWGEMM */
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_INVALID_VALUE);
     o = opt, o.mode = IMD_HWGEMM, o.k_slab = -1;
@@ -82,7 +86,7 @@ int main(void) {
   CHECK(nreg == IMD_REGION_COUNT && total == 30720);
   {
     /* PA, PB (IMD_HWGEMM's packs): absent in EMULATE (offset 0, bytes 0) */
-    const uint64_t want[IMD_REGION_COUNT] = {102, 198, 51, 99, 952, 1632, 4608, 22032, 0, 0};
+    const uint64_t want[IMD_REGION_COUNT] = {102, 198, 51, 99, 952, 1632, 4608, 22032, 0, 0, 0};
     uint64_t off = 0;
     for (int r = 0; r < IMD_REGION_COUNT; ++r) {
       CHECK(reg[r].offset == (want[r] ? off : 0) && reg[r].bytes == want[r]);

@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 20 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 21 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -87,7 +87,10 @@ extern "C" {
                                       does not mean that 18's functions exist;
                                   20: IMD_HWGEMM may run a free index as a batch index (§6i.2):
                                       m, n, b, the workspace and the launches reported for such
-                                      a call are those of the GEMMs that run. No new functions */
+                                      a call are those of the GEMMs that run. No new functions;
+                                  21: IMD_HWGEMM stages C (§6i.2): imd_options_t.hw_store (was
+                                      reserved0), IMD_REGION_PC, IMD_PERF_PHASE_HW_COPY_C; the
+                                      narrow last columns (§6i.7) in kernel_launches */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -163,7 +166,9 @@ typedef struct {
   int32_t k4_tune;       /* IMD_K4_TUNE_OFF (0) | IMD_K4_TUNE_ON (v1.5)     */
   int32_t dtype;         /* IMD_F64 (0)                     (v16) */
   int32_t compute;       /* IMD_COMPUTE_DEFAULT (0)         (v16) */
-  int32_t reserved0;     /* 0 */
+  int32_t hw_store;      /* IMD_HWGEMM's store of C (§6i.2, host API 21): 0 = the rule
+                            (C staged through PC when that pays), 1 = never staged; other
+                            values, or 1 outside IMD_HWGEMM: INVALID_VALUE (was reserved0) */
   int64_t k_slab;        /* 0 = none (v16)                  */
 } imd_options_t;
 
@@ -195,7 +200,8 @@ enum {
   IMD_REGION_W = 7,   /* u8 products, all N planes     */
   IMD_REGION_PA = 8,  /* fp64 packed A (IMD_HWGEMM; host API 15) */
   IMD_REGION_PB = 9,  /* fp64 packed B (IMD_HWGEMM; host API 15) */
-  IMD_REGION_COUNT = 10
+  IMD_REGION_PC = 10, /* fp64 staged C, one group of batches (IMD_HWGEMM; host API 21) */
+  IMD_REGION_COUNT = 11
 };
 typedef struct {
   uint64_t offset; /* bytes from the workspace base; 256-aligned */
@@ -538,7 +544,9 @@ enum {
   IMD_PERF_PHASE_HW_PACK_B = 14, /* "HWGEMM pack B" (v16)                                  */
   IMD_PERF_PHASE_HW_GEMM = 15,   /* "HWGEMM gemm"   (v16; launches = S x chunks; the call
                                     term is its slot 5, no separate call phase)            */
-  IMD_PERF_PHASE_COUNT = 16
+  IMD_PERF_PHASE_HW_COPY_C = 16, /* "HWGEMM copy C" (host API 21, §6i.2 staged C; class hw_pack;
+                                    launches = S x groups)                                   */
+  IMD_PERF_PHASE_COUNT = 17
 };
 /* imd_perf_request_t.flags, imd_perf_rank_request_t.flags */
 enum { IMD_PERF_BETA_NONZERO = 1, IMD_PERF_ALPHA_ZERO = 2 };

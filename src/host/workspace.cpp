@@ -59,6 +59,8 @@ std::optional<WorkspaceLayout> hw_workspace_layout(const HwWorkspaceShape& s) {
     return std::nullopt;
   if (s.pack_b && !(bytes[static_cast<int>(Region::PB)] = product(8, s.batches_b, s.n, k_hat)))
     return std::nullopt;
+  if (s.stage > 0 && !(bytes[static_cast<int>(Region::PC)] = product(8, s.stage, s.m, s.n)))
+    return std::nullopt;
   return place(bytes);
 }
 
@@ -92,7 +94,7 @@ std::optional<WorkspaceLayout> workspace_layout(const WorkspaceShape& s) {
     bytes[static_cast<int>(Region::RA)] = product(g, s.b, s.m, k_hat);
     bytes[static_cast<int>(Region::RB)] = product(g, s.b, n_hat, k_hat);
     bytes[static_cast<int>(Region::W)] = product(N, s.b, s.m, n_hat);
-    for (int r = 0; r <= static_cast<int>(Region::W); ++r)  // PA, PB: HWGEMM only
+    for (int r = 0; r <= static_cast<int>(Region::W); ++r)  // PA, PB, PC: HWGEMM only
       if (!bytes[r]) return std::nullopt;
   }
   // v1.2 IMD_VEC_RESIDENT: the vectors are plan memory; still sized above, so an

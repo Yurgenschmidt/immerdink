@@ -58,6 +58,10 @@ def setup_hooks(lib):
     L.imd_test_set_hw_narrow.restype = C.c_int
     L.imd_test_plan_hw_narrow.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
     L.imd_test_plan_hw_narrow.restype = C.c_int
+    L.imd_test_set_hw_stage.argtypes = [C.c_int64]
+    L.imd_test_set_hw_stage.restype = None
+    L.imd_test_plan_hw_stage.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
+    L.imd_test_plan_hw_stage.restype = C.c_int
 
 
 NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
@@ -67,6 +71,15 @@ def plan_narrow(lib, plan):
     r = C.c_int64(-9)
     assert lib.lib.imd_test_plan_hw_narrow(plan, C.byref(r)) == 0
     return r.value
+
+
+STAGE_SEEN = []  # (case, the plan's batches per staged group, 0: direct store)
+
+
+def plan_stage(lib, plan):
+    g = C.c_int64(-9)
+    assert lib.lib.imd_test_plan_hw_stage(plan, C.byref(g)) == 0
+    return g.value
 
 
 def plan_tile(lib, plan):
@@ -207,6 +220,7 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                                    f"device bytes {nbytes}, {'fully affine' if affine else 'needed'}")
                 got_tile = plan_tile(lib, ph)
                 NARROW_SEEN.append((name, got_tile, plan_narrow(lib, ph)))
+                STAGE_SEEN.append((name, plan_stage(lib, ph)))
                 if expect == "HWGEMM" and tile >= 0 and got_tile != tile:
                     raise Fail(f"{name}: plan tile {got_tile}, want {tile}")
                 if expect != "HWGEMM" and got_tile != -1:
@@ -655,6 +669,7 @@ def run_slab_case(lib, cuda, name, A, B, Cd, kmode, k_slab, L, alphas_betas, rng
             lib.lib.imd_test_set_hw_tile(-1)
             if st != "SUCCESS":
                 raise Fail(f"{name}: HWGEMM plan (k_slab {k_slab}) {st}")
+            STAGE_SEEN.append((name, plan_stage(lib, ph)))
             try:
                 for alpha, beta in alphas_betas:
                     want, got = np.empty(lc), np.empty(lc)
@@ -881,6 +896,75 @@ def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """§6i.2 staged C: C's fastest index a batch; the GEMM writes groups of G batches into PC,
+    the copy stores them into C (hook: G = 4 or 3 whenever C's fastest index is a batch index, so
+    small calls stage, with a partial last group). Against DIRECT, bit for bit, C filled with NaN
+    for beta = 0; one and two batch modes (scattered batches: c_bat), packs, the narrow last
+    columns, K slabs (the copy with the slab's beta). Then the rule (hook off): a small call stays
+    direct."""
+    I1, J1, K1, L1, L2 = 1, 2, 3, 6, 7
+    tiles = (0, 2) if cc_major >= 9 else (2,)
+    n, first = 0, len(STAGE_SEEN)
+    abn = [(1.0, 0.0), (3.0, -2.0), (-1.5, 1.0)]
+
+    def call(i_, j_, k_, b_, a_order, c_order=(2, 1, 0)):
+        """A (i, k, l), B (k, j, l), C (i, j, l): order lists, first fastest."""
+        A = Desc([I1, K1, L1], [i_, k_, b_], strides([i_, k_, b_], list(a_order)))
+        B = Desc([K1, J1, L1], [k_, j_, b_], strides([k_, j_, b_], [0, 1, 2]))
+        Cd = Desc([I1, J1, L1], [i_, j_, b_], strides([i_, j_, b_], list(c_order)))
+        return A, B, Cd
+
+    lib.lib.imd_test_set_hw_stage(4)
+    try:
+        for (i_, j_, k_, b_) in ((70, 90, 33, 10), (129, 65, 50, 9), (8, 200, 17, 4)):
+            for ao in ((1, 0, 2), (0, 1, 2)):
+                A, B, Cd = call(i_, j_, k_, b_, ao)
+                n += run_case(lib, cuda, f"staged {i_}x{j_}x{k_} b{b_} A{ao}", A, B, Cd, abn, rng,
+                              affine=False, tiles=tiles, c_fill_nan=True, specials=True,
+                              verbose=verbose)
+        # A packed (its batch between its rows: not one affine run)
+        A = Desc([I1, K1, L1], [60, 40, 7], strides([60, 40, 7], [0, 2, 1]))
+        _, B, Cd = call(60, 75, 40, 7, (1, 0, 2))
+        n += run_case(lib, cuda, "staged A packed 60x75x40 b7", A, B, Cd, abn, rng, affine=False,
+                      tiles=tiles, c_fill_nan=True, verbose=verbose)
+        # two batch modes that do not fuse: C l1 fastest, then j, l2, i (c_bat scatters the batches)
+        e = [50, 70, 30, 5, 3]  # i j k l1 l2
+        A = Desc([I1, K1, L2, L1], [50, 30, 3, 5], strides([50, 30, 3, 5], [1, 0, 2, 3]))
+        B = Desc([K1, J1, L1, L2], [30, 70, 5, 3], strides([30, 70, 5, 3], [0, 1, 2, 3]))
+        Cd = Desc([I1, J1, L1, L2], [50, 70, 5, 3], strides([50, 70, 5, 3], [2, 1, 3, 0]))
+        n += run_case(lib, cuda, "staged two batch modes 50x70x30 b5x3", A, B, Cd, abn, rng,
+                      affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
+        # with the narrow last columns (both side remainders, so the split happens after a swap too)
+        lib.lib.imd_test_set_hw_narrow(1 if cc_major >= 9 else 2)
+        lib.lib.imd_test_set_hw_stage(3)
+        try:
+            A, B, Cd = call(140, 136, 20, 7, (1, 0, 2))
+            n += run_case(lib, cuda, "staged narrow 140x136x20 b7", A, B, Cd, abn, rng,
+                          affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+        # K slabs: per slab every group's GEMM and copy, the copy with the slab's beta
+        A, B, Cd = call(40, 60, 100, 8, (1, 0, 2))
+        n += run_slab_case(lib, cuda, "staged slabs 40x60x100 b8", A, B, Cd, (1, 0), 40, 48, ab,
+                           rng, tiles=tiles, verbose=verbose)
+    finally:
+        lib.lib.imd_test_set_hw_stage(-1)
+    seen = STAGE_SEEN[first:]
+    direct = [x for x in seen if x[1] <= 0]
+    if direct:
+        raise Fail(f"{len(direct)} of {len(seen)} plans did not stage: {direct[:3]}")
+    if not any(x[1] == 3 for x in seen):
+        raise Fail("no plan with 3 batches per group")
+    # the rule: 16 x 64^2 is far below the copy's fixed cost (DESIGN §6i.2)
+    A, B, Cd = call(64, 64, 64, 16, (1, 0, 2))
+    n += run_case(lib, cuda, "staged rule 64x64x64 b16", A, B, Cd, abn[:1], rng, affine=False,
+                  verbose=verbose)
+    if STAGE_SEEN[-1][1] != 0:
+        raise Fail(f"the rule staged a small call: {STAGE_SEEN[-1]}")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--lib", default=hz.default_lib())
@@ -900,6 +984,7 @@ def main():
               ("order", lambda *a: suite_order(*a, cc_major=cc)),
               ("tiles", lambda *a: suite_tiles(*a, cc_major=cc)),
               ("narrow", lambda *a: suite_narrow(*a, cc_major=cc)),
+              ("staged", lambda *a: suite_staged(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),

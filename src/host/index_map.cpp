@@ -566,6 +566,58 @@ HwView hw_view(const Lowered& lw) {
   return v;
 }
 
+int64_t& hw_stage_override() {
+  static int64_t v = -1;
+  return v;
+}
+
+// spec-free helper: the offset in tensor X of index `idx` of group g (first fused mode fastest).
+namespace {
+int64_t hw_offset(const Lowered& lw, int g, int X, int64_t idx) {
+  int64_t off = 0;
+  for (const FusedMode& f : lw.fused[g]) {
+    off += idx % f.extent * f.stride[X];
+    idx /= f.extent;
+  }
+  return off;
+}
+}  // namespace
+
+// §6i.2 staged C (immerdink-eval analysis/20261209-staged-c/rule.py, from the store-c study):
+// lines = the distinct 128-byte lines of C's elements in rows 0..7 x columns 0, 2, 4, 6 (one warp
+// store); a direct element costs w = 3 lines / 32 copied elements, doubled when four neighbouring
+// batches' tiles do not fit in one round of 132 (their stores into one sector then do not meet in
+// L2); the staged copy costs u = 1 + 2^21 / (b m n). Stage iff min(k, L) <= 2560 (w - u), in
+// integers min(k, L) b m n <= 80 ((3 lines d - 32) b m n - 2^26). The family-90 tile on 132 SMs,
+// as the move choice: the decision sets the workspace, which must not depend on the card.
+// G: the largest multiple of 4 with G m n <= 2^22 (PC <= 32 MiB), at least 4, at most b and 65532.
+int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab) {
+  constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J);
+  const std::vector<FusedMode>& Lf = lw.fused[kL];
+  const int64_t ov = hw_stage_override();
+  if (ov == 0 || v.acc[kC].affine || v.c_pair || Lf.empty() || abs_u64(Lf.front().stride[kC]) != 1)
+    return 0;
+  if (ov > 0) return std::min(ov, lw.b);
+  if (Lf.front().extent < 8) return 0;
+  int64_t line[32];
+  int lines = 0;
+  for (int64_t i = 0; i < std::min<int64_t>(lw.m, 8); ++i)
+    for (int64_t j = 0; j < std::min<int64_t>(lw.n, 7); j += 2) {
+      const int64_t o = hw_offset(lw, I, kC, i) + hw_offset(lw, J, kC, j);  // |o| < 2^63 / 8
+      const int64_t q = o >= 0 ? o / 16 : -((-o + 15) / 16);  // floor(8 o / 128)
+      if (std::find(line, line + lines, q) == line + lines) line[lines++] = q;
+    }
+  const int32_t t = hw_plan_tile(v, lw.m, lw.n, lw.b, true, 132);
+  const i128 per_batch = i128{(lw.m - 1) / kHwTiles[t].m + 1} * ((lw.n - 1) / kHwTiles[t].n + 1);
+  const int d = 3 * per_batch >= 132 ? 2 : 1;
+  const i128 U = i128{lw.m} * lw.n * lw.b;  // fits int64 (C's elements)
+  const int64_t kk = slab > 0 && slab < lw.k ? slab : lw.k;
+  if (i128{kk} * U > 80 * ((i128{3} * lines * d - 32) * U - (i128{1} << 26))) return 0;
+  const i128 mn = i128{lw.m} * lw.n;
+  const i128 g = std::max<i128>(4, (i128{1} << 22) / mn / 4 * 4);
+  return static_cast<int64_t>(std::min<i128>(std::min<i128>(g, lw.b), 65532));
+}
+
 bool hw_dims_ok(const Lowered& lw, int64_t slab) {
   return lw.m <= kHwMaxMN && lw.n <= kHwMaxMN && (slab > 0 ? slab : lw.k) <= kHwMaxK;
 }

@@ -22,7 +22,8 @@ bool options_ok(const imd_options_t& o) {
          o.residue_group <= o.num_moduli && (o.rounding == IMD_RN || o.rounding == IMD_TRUNC) &&
          (o.mode == IMD_EMULATE || o.mode == IMD_DIRECT || o.mode == IMD_HWGEMM) &&
          (o.vec_mode == IMD_VEC_GENERATE || o.vec_mode == IMD_VEC_RESIDENT) &&
-         (o.k4_tune == IMD_K4_TUNE_OFF || o.k4_tune == IMD_K4_TUNE_ON);
+         (o.k4_tune == IMD_K4_TUNE_OFF || o.k4_tune == IMD_K4_TUNE_ON) &&
+         (o.hw_store == 0 || (o.hw_store == 1 && o.mode == IMD_HWGEMM));  // §6i.2 staged C
 }
 
 // v1.21 §6i: the HWGEMM GEMM runs (HWGEMM mode, non-empty output, k >= 2).
@@ -43,6 +44,7 @@ std::optional<WorkspaceLayout> mode_layout(const Analysis& an, int32_t packed) {
     h.need_vec = v.need_vec, h.vec_resident = an.options.vec_mode == IMD_VEC_RESIDENT;
     h.pack_a = !v.acc[0].affine, h.pack_b = !v.acc[1].affine;
     h.slab = hw_slab_len(an.options.k_slab, lw.k);
+    h.stage = v.stage;
     return hw_workspace_layout(h);
   }
   return workspace_layout({lw.m, lw.n, lw.k, lw.b, an.options.num_moduli,
@@ -120,7 +122,6 @@ imd_status_t read_options(const imd_options_t* in, imd_options_t* out) {
   std::memcpy(out, in, sizeof(imd_options_t));
   out->struct_size = sizeof(imd_options_t);
   if (out->dtype != IMD_F64 || out->compute != IMD_COMPUTE_DEFAULT) return IMD_STATUS_NOT_SUPPORTED;
-  if (out->reserved0 != 0) return IMD_STATUS_INVALID_VALUE;
   return IMD_STATUS_SUCCESS;
 }
 
@@ -159,6 +160,8 @@ imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B, const imd_ten
     static_assert(kHwMaxK % kHwQ == 0);
     hw_orders(&out->lowered);
     out->hw = hw_view(lw);
+    // §6i.2 staged C: the batches per group, 0 for the direct store (hw_store = 1: never)
+    if (out->options.hw_store == 0) out->hw.stage = hw_stage_group(lw, out->hw, slab);
   }
   const auto layout = mode_layout(*out, 0);
   if (!layout) return IMD_STATUS_INVALID_VALUE;
@@ -431,8 +434,12 @@ int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large, bool r
     };
     if (e.hw.fully_affine())
       return S * gemms(e.hw.acc[2].row ? e.n : e.m);  // hwgemm.cu: C column-major -> C^T
+    // §6i.2 staged C: per group of e.hw.stage batches (<= 65532: one batch chunk) its GEMMs and a copy
+    const int64_t G = e.hw.stage, groups = G > 0 ? (e.b + G - 1) / G : 0;
+    const int64_t cols = (e.n - e.hw_narrow + 65535 * 64 - 1) / (65535 * 64) + (e.hw_narrow > 0 ? 1 : 0);
     return (resident ? 0 : 1) +
-           S * ((e.hw.acc[0].affine ? 0 : 1) + (e.hw.acc[1].affine ? 0 : 1) + gemms(e.n));
+           S * ((e.hw.acc[0].affine ? 0 : 1) + (e.hw.acc[1].affine ? 0 : 1) +
+                (G > 0 ? groups * (cols + 1) : gemms(e.n)));
   }
   const int64_t k0 = resident ? 0 : 1;
   if (!emulates(e)) return k0 + 1;  // DIRECT, K-empty or k = 0: K0 + one kernel

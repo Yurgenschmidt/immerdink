@@ -453,6 +453,14 @@ IMD_API int imd_test_set_hw_tile(int32_t tile) {
   imd::detail::hw_tile_override() = tile;
   return 0;
 }
+// §6i.2 staged C (index_map.hpp hw_stage_override) for plans and sizes computed afterwards: -1 the
+// rule, 0 never, g > 0 whenever C's fastest index is a batch index, g batches per group.
+IMD_API void imd_test_set_hw_stage(int64_t g) { imd::detail::hw_stage_override() = g < -1 ? -1 : g; }
+IMD_API int imd_test_plan_hw_stage(imd_plan_t plan, int64_t* g) {
+  if (plan == nullptr || g == nullptr) return 1;
+  *g = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw.stage : 0;
+  return 0;
+}
 // §6i.7 twins of imd_prof_plan_hw_narrow / imd_prof_set_hw_narrow (tests/test_hwgemm.py).
 IMD_API int imd_test_plan_hw_narrow(imd_plan_t plan, int64_t* cols) {
   if (plan == nullptr || cols == nullptr) return 1;

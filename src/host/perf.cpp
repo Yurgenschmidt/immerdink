@@ -146,7 +146,7 @@ constexpr bool kClockBound[IMD_PERF_CLASS_COUNT][kP] = {
 const char* const kPhaseNames[IMD_PERF_PHASE_COUNT] = {
     "K0 vec", "KF fused", "KL A", "KL B", "K2 pack A", "K3 pack B", "K4 gemm", "K5 crt",
     "DIRECT", "K5 beta-only", "call", "pack prep", "pack KL", "HWGEMM pack A", "HWGEMM pack B",
-    "HWGEMM gemm"};
+    "HWGEMM gemm", "HWGEMM copy C"};
 
 static_assert(IMD_PERF_CLASS_COUNT * kP <= IMD_PERF_PARAM_CAPACITY, "param slots");
 static_assert(IMD_PERF_CLASS_COUNT <= IMD_PERF_CLASS_CAPACITY, "band rows");
@@ -536,12 +536,15 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   double ab = 0;
   for (int x = 0; x < 2; ++x)
     ab += 8 * nb[x] * rows[x] * (pk[x] ? hat_sum : len_sum);
-  const double csec = hv.acc[2].affine || hv.c_pair ? 1.0 : 4.0;  // c_pair: runs along C's fastest index
-  const double c_rw = dbl(S) + dbl(S - 1) + (beta_read ? 1 : 0);
+  // §6i.2 staged C: the GEMM writes PC dense (S times, never read); the copy phase below moves C
+  const bool staged = hv.stage > 0;
+  const double csec = staged || hv.acc[2].affine || hv.c_pair ? 1.0 : 4.0;  // c_pair: runs along C's fastest index
+  const double c_rw = staged ? dbl(S) : dbl(S) + dbl(S - 1) + (beta_read ? 1 : 0);
   const double cbytes = 8 * b * m * n * c_rw * csec;
   const double bytes = ab + cbytes;
   const int64_t own_n = affine ? (hv.acc[2].row ? e.n : e.m) : e.n;
-  const int64_t chunks = ((e.b + 65534) / 65535) *
+  const int64_t groups = staged ? (e.b + hv.stage - 1) / hv.stage : 0;  // a group: one batch chunk
+  const int64_t chunks = (staged ? groups : (e.b + 65534) / 65535) *
                          ((own_n - en.hw_narrow + 65535 * 64 - 1) / (65535 * 64) +
                           (en.hw_narrow > 0 ? 1 : 0));
   const bool gemm_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_GEMM) && cal.hw_family != 0;
@@ -552,6 +555,19 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
                (pk[1] ? 0 : 8 * n * len_sum * nb[1]) +
                (beta_read ? 8 * b * m * n : 0);
   g.roofline = !gemm_cal;
+  if (staged) {
+    // the copy (class hw_pack, priced like the tiled pack: it reads PC and writes C in whole
+    // sectors): per slab and group one launch; C read S - 1 + [beta != 0] times
+    const double c_read = dbl(S - 1) + (beta_read ? 1 : 0);
+    const double sector = 8 * b * m * n * (dbl(S) + c_read), written = 8 * b * m * n * dbl(S);
+    const double chain = dbl(S) * dbl(groups) *
+                         grid_chain(cal, IMD_PERF_KERNEL_HW_PACK_ROWS, hv.stage * e.m * e.n, 1);
+    PerfPhase& cp = add_phase(&P, IMD_PERF_PHASE_HW_COPY_C, IMD_PERF_CLASS_HW_PACK, S * groups,
+                              {dbl(S * groups), sector, written, chain}, sector + written);
+    cp.in_bytes = beta_read ? 8 * b * m * n : 0;
+    cp.roofline = !pack_cal;
+    g.in_bytes -= beta_read ? 8 * b * m * n : 0;  // the copy reads the caller's C, not the GEMM
+  }
   P.inputs = inputs + (beta_read ? 8 * b * m * n : 0);
   P.launches = plan_launches(en, false, 0, resident, 0);
 }

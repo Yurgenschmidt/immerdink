@@ -90,7 +90,22 @@ struct HwOwnCall {
   int32_t tile = -1;
   int64_t narrow = -1;  // as HwGemmCall::narrow
   int64_t j_begin = 0;  // the first column this call computes (the narrow launch: n - narrow)
+  int64_t z_begin = 0;  // the first batch this call computes (b: the end); §6i.2 staged C's groups
+  int64_t c_lam0 = 0;   // an affine C's batch lambda is at (lambda - c_lam0) c_bstride (PC: the group's first)
 };
+
+// §6i.2 staged C: PC (src[((lambda - z0) m + i) n + j], lambda in [z0, z0 + g)) -> C at
+// c_bat[lambda] (or lambda c_bstride when null) + c_row[i] + c_col[j], with
+// C = beta == 0 ? E : fma(beta, C, E) (§3.7 store_out after the GEMM's E = RN(alpha D)).
+struct HwCopyCall {
+  const double* src = nullptr;
+  int64_t m = 0, n = 0, g = 0, z0 = 0;
+  double* C = nullptr;
+  const int64_t *c_row = nullptr, *c_col = nullptr, *c_bat = nullptr;
+  int64_t c_bstride = 0;
+  double beta = 0.0;
+};
+imd_status_t hwgemm_copy_c(const HwCopyCall& c, cudaStream_t stream);
 // The own GEMM kernel (src/hwgemm/hw_own.cuh): SUCCESS, NOT_SUPPORTED (no kernel for this
 // device), INVALID_VALUE (tile), CUDA_ERROR. Same chunking as hwgemm_enqueue.
 imd_status_t hwgemm_own_enqueue(const HwOwnCall& c, cudaStream_t stream);
@@ -122,7 +137,7 @@ bool& hw_own_vec2();
 // Device-status coverage (issue 18 D4, src/device_state.cpp): the code versions of one kernel
 // per HWGEMM module: 0 hw_beta_kernel (hwgemm.cu), 1 the Sm80 GEMM (hw_sm80.cu), 2 the Sm90
 // GEMM (hw_sm90.cu), 3 hw_pack_kernel (hwgemm.cu), 4 / 5 the own Sm80 / Sm90 GEMM
-// (hw_own_sm80.cu, hw_own_sm90.cu), 6 hw_pack_rows_kernel (hwgemm.cu). cudaErrorInvalidValue
+// (hw_own_sm80.cu, hw_own_sm90.cu), 6 hw_pack_rows_kernel, 7 hw_copy_c_kernel (hwgemm.cu). cudaErrorInvalidValue
 // for another index.
 constexpr int32_t kHwKernelVersionCount = 7;
 cudaError_t hw_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx);
