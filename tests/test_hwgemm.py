@@ -825,9 +825,11 @@ def plan_route(lib, A, B, Cd, tile):
 def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
     """Step 2 (§6i.7 routing, hook imd_test_set_hw_route): fully affine plans with row-major C on
     the 128x128 / 64x128 tiles and k >= kmin run through the own kernel (k8 on sm_90). Which plans
-    route: never by default, never with a column-major C, the 64x64 tile, k < kmin or outside
-    compute capability 9.x. The routed calls are bit-identical to DIRECT (narrow columns, batches,
-    alpha = 0 included), and with --shim launch the plan's count."""
+    route: never by default, never on the 64x64 tile, with k < kmin or outside compute capability
+    9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
+    A's, so the GEMM's own C is row-major (index_map.cpp; only an empty I or J leaves it column-
+    major). The routed calls are bit-identical to DIRECT (every layout of A, B and C, narrow
+    columns, batches, alpha = 0 included), and with --shim launch the plan's count."""
     n = 0
     A, B, Cd = gemm_case(300, 260, 64, 1, "r", "c", "r")
     if plan_route(lib, A, B, Cd, 0) != 0:
@@ -836,7 +838,7 @@ def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
     try:
         sm90 = 1 if cc_major == 9 else 0
         for (la, lb, lc, tile, want) in (("r", "c", "r", 0, sm90), ("c", "r", "r", 1, sm90),
-                                         ("r", "r", "c", 0, 0), ("r", "c", "r", 2, 0)):
+                                         ("r", "r", "c", 0, sm90), ("r", "c", "r", 2, 0)):
             A, B, Cd = gemm_case(300, 260, 64, 1, la, lb, lc)
             got = plan_route(lib, A, B, Cd, tile)
             if got != want:
@@ -851,9 +853,10 @@ def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
         for (i_, j_, k_, b_, gap) in shapes[: 2 if quick else 3]:
             for la in "rc":
                 for lb in "rc":
-                    A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, "r", batch=b_ > 1, gap=gap)
-                    n += run_case(lib, cuda, f"route {i_}x{j_}x{k_} b{b_} A{la} B{lb}", A, B, Cd, ab,
-                                  rng, tiles=tiles, verbose=verbose)
+                    for lc in "rc":
+                        A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
+                        n += run_case(lib, cuda, f"route {i_}x{j_}x{k_} b{b_} A{la} B{lb} C{lc}", A, B,
+                                      Cd, ab, rng, tiles=tiles, verbose=verbose)
         # narrow last columns on a routed plan (the hook: whenever possible)
         lib.lib.imd_test_set_hw_narrow(1 if cc_major == 9 else 2)
         try:
