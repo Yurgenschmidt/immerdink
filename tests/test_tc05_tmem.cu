@@ -15,9 +15,12 @@
 //     0x0000, 0x0020, 0x0040, 0x0060 in the lane field).
 //   Section 9.7.18.10.5.1, Figures 211 and 212 (Layout A: M = 256, cta_group::2): rows 0-127 are in the even CTA of the
 //     pair, rows 128-255 in the odd one, with the same warp-rank rule on m % 128. Figure 212 labels rows 128-255 with lane
-//     fields 0x0080-0x00E0; a CTA has only 128 lanes, and CuTe (tmem_frg with N_SM = 2, M_MMA = 128) puts them at lanes
-//     0-127 of the odd CTA. This test takes CuTe's reading (lane m % 128) and says so; the run kit's TMEM layout probe
-//     settles it with one tcgen05.ld on the hardware.
+//     fields 0x0080-0x00E0, a pair-wide row numbering, not the address the odd CTA uses: the PTX text gives a CTA 128 lanes
+//     (section 9.7.18.1) and lets tcgen05.ld read only its own CTA's TMEM, with warp-rank % 4 == w reaching lanes 32w ..
+//     32w + 31 (section 9.7.18.8.1), so Figure 211's "warp-rank % 4 == 0 + Odd CTA" rows 128-159 are lanes 0-31 there;
+//     Figure 214 (Layout B, the other cta_group::2 layout) labels the odd CTA's rows with per-CTA addresses; CuTe
+//     (tmem_frg, N_SM = 2, M_MMA = 128), CUTLASS's 2-SM tutorial and kernel, DeepGEMM and ThunderKittens all read lanes
+//     0-127 in both CTAs. So the odd CTA's row m is at lane m % 128 (checked 2026-12-10; the run kit's layout probe confirms).
 //
 // Checks: (1) every CuTe tcgen05.ld.32x32b atom (.x1 to .x128) maps (thread, register, bit) to the address Figure 186
 // gives; (2) CuTe's int32 accumulator layout for M = 128 (1 SM) and for M = 256 (2 SMs, per CTA) is lane m (m % 128),
