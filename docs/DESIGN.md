@@ -4614,9 +4614,15 @@ PRs, 37 calls of 1 ms or more from ehrenfest2 shapes the fit has not seen: media
 worst 27.9 %, predictions 9 % short on average. The target for a first table is 10 % and 25 %. Known limits:
 - The H200 table does about as well on the same calls (median 7.2 %, 90th percentile 20.8 %).
 - A gathered (split) operand is predicted too fast on the H100: split reads and split rings come out at 0.72 to 0.90 of the
-  measured time, while contiguous calls are mostly within 10 %. The missing time is in the encode and the GEMM: the
-  encode dominates on the smaller ladder reads, the GEMM on the rings and the large dimer QZ read, which are the worst
-  calls. Both tables share this.
+  measured time, contiguous calls mostly within 10 %. Against the contiguous twin of the same call, the extra time is
+  mostly the encode of each gathered operand, 1.4 to 1.9 times its prediction (one gather with runs of 8 has no
+  predicted extra at all); in a sweep of one gathered operand the
+  measured cost per value outgrows the model's as rows get longer (1.01, 1.12, 1.17 times at k = 16384, 49152, 196608).
+  The GEMM changes little with the layout (split / contiguous 0.92 to 1.11 per phase; a few per cent slower on most calls
+  with a gathered operand, up to 42 % of the extra phase time on the dimer TZ ring). Both tables share this.
+- The GEMM of the rings and the large dimer QZ read takes 1.25 to 1.5 times its prediction in both layouts; the cause is
+  not known (the clock was only recorded as a median over the whole call). Call times of these long calls also vary
+  between repetitions (up to 84 % of the median on the contiguous dimer TZ ring), so their errors per call are uncertain.
 
 **Tests.** `host_perf` checks the encode and GEMM phases against a transcription of this section on random shapes (both
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
