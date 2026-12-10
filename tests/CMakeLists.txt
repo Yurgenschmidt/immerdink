@@ -236,6 +236,13 @@ target_include_directories(test_hopper_epilogue PRIVATE "${PROJECT_SOURCE_DIR}/s
 target_link_libraries(test_hopper_epilogue PRIVATE imd_constants imd_cutlass)
 add_test(NAME hopper_epilogue COMMAND test_hopper_epilogue)
 set_tests_properties(hopper_epilogue PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+# Issue 109 (Step 4): the B200 tcgen05 K4 epilogue arithmetic on accumulators placed in tcgen05.ld order (one row per thread,
+# 32 consecutive columns per load), against K4's own epilogue and a host reference. Runs on any sm_80+ GPU.
+add_executable(test_tc05_epilogue test_tc05_epilogue.cu)
+target_include_directories(test_tc05_epilogue PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_tc05_epilogue PRIVATE imd_constants imd_cutlass)
+add_test(NAME tc05_epilogue COMMAND test_tc05_epilogue)
+set_tests_properties(tc05_epilogue PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
 # The register order the Hopper fast epilogue assumes, against CuTe's partition_C of the real TiledMma of every variant. Host code only
 # (no GPU), but built for sm_90a because the variants are.
