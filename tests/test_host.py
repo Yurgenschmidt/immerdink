@@ -2338,17 +2338,31 @@ def suite_perf_sm90(cal):
     rebuilt = host.Calibration.from_values(h200.meta, h200.params, extra=h200.extra)
     if rebuilt.format() != text:
         raise Fail("from_values of the H200 table")
+    # the H100 table: canonical text, round trip, picked by its card's full name
+    h100, marks = host.Calibration.for_device((9, 0), 132, "NVIDIA H100 80GB HBM3")
+    with open(os.path.join(ROOT, "src/host/calib/h100_sm90.calib")) as f:
+        text100 = f.read()
+    if h100.format() != text100 or bytes(host.Calibration.parse(text100)._raw) != bytes(h100._raw):
+        raise Fail("the H100 table is not its canonical text, or does not round trip")
+    if marks != {"APPROXIMATE"} or not h100.has_sm90 or h100.meta["gpu"] != "NVIDIA H100 80GB HBM3":
+        raise Fail(f"for_device(H100): {marks}")
+    if text100 == text:
+        raise Fail("the H100 and H200 tables are the same text")
     # (1) which table a card gets
-    for cc, sms, name, hopper, want in (
-            ((9, 0), 132, "NVIDIA H100 80GB HBM3", True, {"APPROXIMATE", "OTHER_CARD"}),
-            ((9, 0), 132, "NVIDIA H200 NVL", True, {"APPROXIMATE", "OTHER_CARD"}),
-            ((9, 0), 114, "NVIDIA H200", True, {"APPROXIMATE", "OTHER_CARD"}),
-            ((8, 9), 128, "NVIDIA GeForce RTX 4090", False, set()),
-            ((8, 9), 80, "NVIDIA GeForce RTX 4080", False, {"OTHER_CARD"}),
-            ((12, 0), 170, "NVIDIA GeForce RTX 5090", False, {"OTHER_CARD"})):
+    for cc, sms, name, table, want in (
+            ((9, 0), 132, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE"}),
+            ((9, 0), 114, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H100 PCIe", text, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 132, "NVIDIA H200", text, {"APPROXIMATE"}),
+            ((9, 0), 132, "NVIDIA H200 NVL", text, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H200", text, {"APPROXIMATE", "OTHER_CARD"}),
+            ((8, 9), 128, "NVIDIA GeForce RTX 4090", cal.format(), set()),
+            ((8, 9), 80, "NVIDIA GeForce RTX 4080", cal.format(), {"OTHER_CARD"}),
+            ((8, 9), 132, "NVIDIA H100 80GB HBM3", cal.format(), {"OTHER_CARD"}),
+            ((12, 0), 170, "NVIDIA GeForce RTX 5090", cal.format(), {"OTHER_CARD"})):
         c, mk = host.Calibration.for_device(cc, sms, name)
-        if mk != want or c.format() != (text if hopper else cal.format()):
-            raise Fail(f"for_device({name}): {mk}")
+        if mk != want or c.format() != table:
+            raise Fail(f"for_device({cc}, {sms}, {name}): {mk}")
         count += 1
     try:
         host.Calibration.for_device((7, 5), 72, "TITAN RTX")

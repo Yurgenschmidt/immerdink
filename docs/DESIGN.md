@@ -4578,8 +4578,9 @@ GEMM kernels that changes their speed.** `imd_perf_calib_parse` refuses such a f
 hold it.
 
 **API (host API 17).**
-- `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: the H200 table for compute
-  capability 9.0, else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
+- `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: with compute capability
+  9.0 the table whose `gpu` is the card's name (the H100 table for "NVIDIA H100 80GB HBM3"), the H200 table for every
+  other 9.0 card; else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
   calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
@@ -4597,11 +4598,25 @@ occupancy entries are the 4090's too; only `kl8` and `kl4` matter here, and thos
 Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median error 3.3 %, 90th percentile 6.3 %, worst
 8.2 %. The target for a first table is 10 % and 25 %. Known limits:
 - Some of these calls have the same shapes as the fit cases, and the block and tile rules were added after looking at the
-  data, so this is not a blind test. H100 has not been measured; it gets the H200 table, marked `OTHER_CARD`.
+  data, so this is not a blind test. The H100 has its own table (below); other 9.0 cards get this one, marked `OTHER_CARD`.
 - Predictions tend to be too short: 2 % on these calls, 9 % on 40 calls measured with an older library. The call band
   covers both sets. Encodes of some ring contractions are up to 25 % short.
 - Calls below 1 ms have no measured error; their bands are a placeholder of 0.5 to 2. A gathered operand with one or two
   blocks per row was not measured.
+
+**The H100 table** (`src/host/calib/h100_sm90.calib`, approximate, for "NVIDIA H100 80GB HBM3"). Encode, GEMM and short
+rows (`kf.byte`) are fitted to one H100 job with the library before PRs 85 and 86, in the form of the re-read term above
+(`kl.l2byte`); `peak_dram_bytes_per_s` is the H100's 3.35 TB/s and enters only the lower bounds. CRT is the H200
+table's fit; on the blind calls below its phase comes out at 0.68 to 1.08 of the measured time (median 0.92). The rates
+that were not measured (K0, K1 + K2, DIRECT, beta) are the H200 table's too, scaled to the H200's 4.8 TB/s, about 1.4x
+the H100's 3.35 TB/s; of these only K0 is not marked `NOT_MEASURED`. Blind test on another H100 job with the library after both
+PRs, 37 calls of 1 ms or more from ehrenfest2 shapes the fit has not seen: median error 8.6 %, 90th percentile 19.4 %,
+worst 27.9 %, predictions 9 % short on average. The target for a first table is 10 % and 25 %. Known limits:
+- The H200 table does about as well on the same calls (median 7.2 %, 90th percentile 20.8 %).
+- A gathered (split) operand is predicted too fast on the H100: split reads and split rings come out at 0.72 to 0.90 of the
+  measured time, while contiguous calls are mostly within 10 %. The missing time is in the encode and the GEMM: the
+  encode dominates on the smaller ladder reads, the GEMM on the rings and the large dimer QZ read, which are the worst
+  calls. Both tables share this.
 
 **Tests.** `host_perf` checks the encode and GEMM phases against a transcription of this section on random shapes (both
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
@@ -6956,5 +6971,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   `perf_marks`, `PERF_MARKS`.
 - Added later, without a new host API number: the second read of long rows that the kernel loads directly, feature x[5] of
   an encode phase, priced with `kl.l2byte` (§6c.11 "Re-read"). The H200 table has 0 there and predicts as before.
+- Added later, without a new host API number: the shipped H100 table `src/host/calib/h100_sm90.calib` (approximate).
+  `imd_perf_calib_for_device` returns it for a 9.0 card named "NVIDIA H100 80GB HBM3" (marked `OTHER_CARD`
+  as before if the SM count is not the table's 132); every other 9.0 card still gets the H200 table. No function, struct or format changes.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
