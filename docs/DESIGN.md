@@ -2308,7 +2308,10 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
                                  void* ws, size_t ws_bytes, cudaStream_t);
 ```
 - `imd_pack_create`: `imd_pack_layout`'s statuses, ALLOC_FAILED (the host object). The
-  handle copies the descriptor (O(rank)); no device work.
+  handle copies the descriptor (O(rank)); no device work. The GPU that is current at this call
+  selects the kernels `imd_pack` runs (the instruction-sequence set of its device class, as
+  `imd_plan_create` does for a plan). This affects speed only, the packed bytes are the same
+  under every set, so create the handle on the GPU that will pack.
 - `imd_pack` checks, in order: null pointers (X and packed when `pack_bytes > 0`, ws when
   `pack_ws_bytes > 0`) → INVALID_VALUE; `pack_bytes = 0` → SUCCESS, nothing touched;
   ALIASING (packed ∩ X; ws ∩ X or packed); MISALIGNED (X 8, packed and ws 256 bytes);
@@ -4553,16 +4556,21 @@ takes as long as a full one):
 
 | phase | time |
 |---|---|
-| encode of one operand (KL, `imd_pack`) | `slots · (slot + slot_mod · g + reread · r)` |
+| encode of one operand (KL, `imd_pack`) | `slots · (slot + slot_mod · g + reread · r)`; loaded directly: `8 · kl.l2byte` for `reread` |
 | GEMM launch served by `wgmma` | `waves · (wave + wave_k · k_c)` |
 
 - **Slots.** KL works on blocks of 4096 values, th rows × tk of k (§4 KL). A row takes `nc = ceil(k_hat / tk)` blocks.
   `slots = W · S · o · 4096 · nc`, with `W = ceil(tiles / (S · o))` waves, `tiles` from `kl_launch` and o = 2 blocks per
   SM for nc ≤ 2, else 1 (the occupancy entries `kl8`, `kl4`).
-- **Re-read.** r = 0 if the kernel loads the operand directly: its contracted indices form one run of stride 1
-  (`k_affine_of`, the test `launch_kl` uses). Otherwise every value is gathered on its own and `r = max(nc − 2, 0) / nc`,
-  the share of the row that is read again. The kernel also needs a 16-byte aligned operand for direct loads; the model
-  assumes it.
+- **Re-read.** `r = max(nc − 2, 0) / nc` is the share of a row that is read a second time. Its price depends on how the
+  kernel loads the operand. If the contracted indices form one run of stride 1 (`k_affine_of`, the test `launch_kl`
+  uses), it loads whole vectors directly, and the rate is `8 · kl.l2byte` (ns per byte, 8 bytes per value). Otherwise it
+  gathers every value on its own, and the rate is `reread`. The kernel also needs a 16-byte aligned operand for direct
+  loads; the model assumes it.
+- **Why `kl.l2byte`.** The class `sm90` has no free parameter slot. `kl.l2byte` already means "a byte read again" in the
+  4090's KL formula, which a table with `sm90` keys does not use. It is 0 in the H200 table, whose predictions are
+  therefore unchanged. An offline fit gives about 2.5 ps per value on the H100 and 0.6 ps on the H200, so an H100 table
+  needs it. A file that takes its `kl` keys from the 4090 table must set this one to 0 or to its own rate.
 - **GEMM waves.** `ceil(T / S)` with `T = 2 ceil(ceil(m / 128) / 2) · ceil(n_c / 256) · z_c`: output tiles of 128 × 256,
   rows rounded to pairs, over the launch's columns n_c and batches z_c. k_c is the length of its K chunk.
 - **Which GEMM kernel.** `k4_wgmma_pick` decides per launch, as in `gemm_k4.cu`. Launches it does not serve use the
@@ -5933,12 +5941,16 @@ own device is not used.
 its table set. `spec/devices.py` is the reference; `tests/test_devices.py` compares the two on 63 756 synthetic
 cards, injected registries, and kills eight mutants of the rule.
 
-**6h.3 Kernel code kind.** For every kernel of the library (the 99 with an `IMD_PERF_KERNEL_*` id and 11 more:
-the K1 kernels and the large-mode instantiations; `tests/check_kernel_sites.py` fails if a launch site is not
-listed) `imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
+**6h.3 Kernel code kind.** For every kernel on a fixed list (the 90 `IMD_PERF_KERNEL_*` ids, and
+`kExtraKernels` = 16 without an id: the K1 kernels, the instantiations for many index modes, and one instance of
+each later kernel twin; `tests/check_kernel_sites.py` fails if the kernel name of a launch site is not listed)
+`imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
 (`imd_kernel_code_kind`, version = 10 major + minor): call failed `UNUSABLE`; `binary == ptx == device` `NATIVE`;
 `binary == ptx < device` with the same major `COMPATIBLE`; `binary != ptx`, `binary == device`, `ptx < device`
 `RECOMPILED` (the driver compiled PTX; measured: binary 89, ptx 80); anything else `UNUSABLE`.
+`kernels_checked` is 115, not 106: the five pack kernels are checked for two and for three pack words, and
+each of the four K4 configurations for its store-mod and its add-mod kernel. `failing_kernel` is the
+`IMD_PERF_KERNEL_*` id, or `IMD_PERF_KERNEL_COUNT` + i for kernel i without an id (`extra_kernel_versions`).
 
 **6h.4 Plan status** `imd_plan_status_of(match, worst code kind)`: `UNSUPPORTED` if the match is `UNSUPPORTED` or
 the code `UNUSABLE`; else `RECOMPILED` if the code is; else `APPROXIMATE` if the match is not `EXACT` or the code
@@ -7286,5 +7298,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - The optional calibration class `sm90`, `imd_perf_calib_t.sm90_kernels` (was `reserved`), `IMD_PERF_SM90_KERNELS`,
   `imd_perf_calib_for_device`, `imd_perf_marks`, `IMD_PERF_MARK_*`. No struct grows. Python: `Calibration.for_device`,
   `perf_marks`, `PERF_MARKS`.
+- Added later, without a new host API number: the second read of long rows that the kernel loads directly, feature x[5] of
+  an encode phase, priced with `kl.l2byte` (§6c.11 "Re-read"). The H200 table has 0 there and predicts as before.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
