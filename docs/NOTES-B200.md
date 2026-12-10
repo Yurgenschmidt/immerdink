@@ -60,3 +60,47 @@ host-side decisions for those cards, stay identical unless the PR says why.
 First estimate (N = 14, inferred from the datasheet and published B200 INT8 rates): about 147 TFLOPS-eq
 at 8192³ against about 36 TFLOPS for native FP64 GEMM on B200. The estimate is being redone from a
 first-principles model; this page will carry the result.
+
+## The tcgen05 K4 backend, version 0 (Step 5)
+
+**What it is.** A second K4 implementation for compute capability 10.0, beside the `mma.sync` K4, the
+same way the Hopper backend sits beside it. It writes the same W bytes: the INT8 products are summed
+exactly in 32-bit integers, so the order of the sums cannot change them. It is **off by default twice
+over**:
+- it is built only with `-DIMMERDINK_K4_TCGEN05=ON`;
+- even then a plan uses it only when a test or benchmark asks for it (`IMD_TEST_K4=tcgen05` in the test
+  harness, `--k4b tcgen05` in `imd_bench`). There is no B200 measurement yet, so there is no rule for
+  choosing it, and a plan never picks it by itself.
+
+**The kernel.** It is assembled from CUTLASS 4.8's sm100 GEMM (vendored and compiled, not copied) and our
+own epilogue:
+- one CTA per output tile of 128 × 256, with `tcgen05.mma` issued by one SM for its own tile
+  (`cta_group::1`), in a cluster of one;
+- 4 shared-memory stages of 48 KiB; two 256-column accumulators in tensor memory, so the epilogue of
+  one tile overlaps the main loop of the next;
+- an epilogue of 128 threads. Thread t reads output row t from tensor-memory lane t, 32 columns at a
+  time, reduces them mod p with the same arithmetic as the other K4 kernels, and stores 32 bytes.
+
+Why one SM and a cluster of one, rather than the faster-feeding two-SM tile: tensor memory is allocated
+by a blocking instruction. A TLA+ model (`spec/TmemAlloc.tla`) shows that any CTA that waits on another SM
+while it holds tensor memory can deadlock against another kernel's CTAs on the same SMs. That covers a
+two-SM pair, and also a multicast cluster of one-SM CTAs. A one-SM CTA in a cluster of one never waits on
+another SM, so it is safe whatever the hardware does. It runs the tensor core at the same rate; its cost
+is more L2 traffic. The two-SM tile is the first candidate once a B200 run can measure both.
+
+**What is checked without a B200.**
+- `test_tc05_epilogue`: the epilogue's arithmetic on the RTX 4090, against `mma.sync`'s epilogue and a host
+  reference.
+- `test_tc05_epi_partition`: the epilogue's per-thread partition, on the host. Each thread holds its own
+  row, read from the tensor-memory addresses the MMA wrote.
+- `test_tc05_tmem` and `test_tc05_desc` (Step 4): the layout tables from the PTX text.
+- `test_k4_tc05_select`: the host rules (device gate, legality, forced-only).
+- `tools/check_k4_tcgen05_sass.sh`: the machine code. It checks 4 MMAs per K step and 8 tensor-memory
+  loads; no other tensor-core path; no spills; and the MMA and the epilogue in separate loops.
+- `tools/decision_ident.sh`: no other card's decisions change.
+- `test_k4_tc05`: through the whole library on any device. On a B200 the same test is the first hardware
+  check: every forced launch must be served by the tcgen05 kernel and match `mma.sync` bit for bit.
+
+**What only a B200 can show.** That the kernel's output is right, its speed, and where it is limited.
+The prediction is 0.59-0.73 of the INT8 peak for K4 on large multi-wave shapes, limited by the tensor
+pipe or by the L2 feed (about 19 TB/s needed against 17-21 TB/s measured on B200).

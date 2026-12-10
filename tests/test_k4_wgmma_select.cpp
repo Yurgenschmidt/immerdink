@@ -93,7 +93,10 @@ int main() {
   CHECK(kK4BackendMma == 0 && kK4BackendWgmma == 1 && kK4BackendWgmmaForced == 2);  // the values the hooks and records report
   for (int o = -1; o <= 1; ++o)
     for (int c = 0; c < 2; ++c) CHECK(k4_backend_resolve(o, false, c != 0) == kK4BackendMma);  // unavailable: never wgmma
-  CHECK(k4_backend_valid(-1) && k4_backend_valid(0) && k4_backend_valid(1) && !k4_backend_valid(2) && !k4_backend_valid(-2));
+  CHECK(k4_backend_valid(-1) && k4_backend_valid(0) && k4_backend_valid(1) && !k4_backend_valid(2) && k4_backend_valid(3) &&
+        !k4_backend_valid(4) && !k4_backend_valid(-2));
+  // issue 109: the tcgen05 request never gives a wgmma plan (host/k4_tc05.hpp resolves it; tests/test_k4_tc05_select.cpp)
+  for (int c = 0; c < 4; ++c) CHECK(k4_backend_resolve(kK4BackendTc05, c & 1, c & 2) == kK4BackendMma);
 
   // ---- the R2 table (batch 14, 4, 1)
   for (int64_t zc : {14, 4, 1}) {

@@ -18,11 +18,16 @@ namespace imd::detail {
 // The backend a PLAN tries first (K4Plan::backend). kK4BackendWgmmaForced is "wgmma, forced": the profitability floor is lifted for every
 // launch of the plan (legality never is). It is a property of the plan, fixed at plan creation, so a benchmark that resets the process-wide
 // override right after imd_plan_create still times the forced path.
-enum K4Backend : int32_t { kK4BackendMma = 0, kK4BackendWgmma = 1, kK4BackendWgmmaForced = 2 };
+// Issue 109: kK4BackendTc05Forced is the B200 tcgen05 backend (host/k4_tc05.hpp), which exists only forced (no profitability rule yet).
+enum K4Backend : int32_t { kK4BackendMma = 0, kK4BackendWgmma = 1, kK4BackendWgmmaForced = 2, kK4BackendTc05Forced = 3 };
 // The process-wide override REQUEST (test / benchmark hooks only, read at plan creation): kK4BackendAuto = the device class's rule, kK4BackendMma,
-// kK4BackendWgmma = force the Hopper backend (the plan then gets kK4BackendWgmmaForced where the device has it).
+// kK4BackendWgmma = force the Hopper backend (the plan then gets kK4BackendWgmmaForced where the device has it), kK4BackendTc05 (issue 109) =
+// force the B200 tcgen05 backend (the plan then gets kK4BackendTc05Forced where the device has it). The request has the plan's value, so
+// a 3 in a record means tcgen05 whether it is a request or a plan (2 stays a plan-only value). A request names one backend: wgmma on a
+// B200 or tcgen05 on an H100 gives an mma.sync plan.
 constexpr int32_t kK4BackendAuto = -1;
-constexpr bool k4_backend_valid(int32_t v) { return v >= kK4BackendAuto && v <= kK4BackendWgmma; }
+constexpr int32_t kK4BackendTc05 = kK4BackendTc05Forced;
+constexpr bool k4_backend_valid(int32_t v) { return (v >= kK4BackendAuto && v <= kK4BackendWgmma) || v == kK4BackendTc05; }
 
 // ---- device classes -------------------------------------------------------------------------------------------
 // One row per K4 table set of the registry (host/device_class.cpp, IMD_TABLE_*). A class defaults to the wgmma backend only where
@@ -54,7 +59,7 @@ constexpr bool k4_wgmma_device_ok(int32_t table_id, int32_t cc_major, int32_t cc
 // where the device has it the plan is kK4BackendWgmmaForced), else the class's default (kK4BackendWgmma: floor applies). `available` = the
 // class allows it, the build has it, the probe found its kernels.
 constexpr int32_t k4_backend_resolve(int32_t override_backend, bool available, bool class_default) {
-  if (!available) return kK4BackendMma;
+  if (!available || override_backend == kK4BackendTc05) return kK4BackendMma;
   if (override_backend == kK4BackendAuto) return class_default ? kK4BackendWgmma : kK4BackendMma;
   return override_backend == kK4BackendWgmma ? kK4BackendWgmmaForced : kK4BackendMma;
 }
