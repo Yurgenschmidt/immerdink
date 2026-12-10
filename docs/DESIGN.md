@@ -4794,6 +4794,63 @@ storing, refusals and clean-up were checked by hand with a stub `calibrate.sh` (
 with a stand-in `nvidia-smi`. `bench_perf_fit_sm90`: phase times made by the library under the shipped H100 table fit
 back to its `sm90` rates (relative 1e-6); a shared phase name is not fitted and is summed by `perf_validate`.
 
+### 6c.13 The DRAM floor of a call, `l2_physical_bytes` **[host API 22, issue 23]**
+
+**What and why.** The time model (§6c.1) prices each phase from fitted rates. A call that is limited by memory
+bandwidth rather than arithmetic can then be predicted faster than the card's memory can move its data. Example
+(ehrenfest finding T103): the outer product `ia,jb->iajb` with i = j = 21, a = b = 978 writes 3.37 GB; the H200 table
+predicted 0.336 ms, but writing 3.37 GB at the H200's peak of 4.8 TB/s takes 0.70 ms. A caller choosing between
+emulation and native FP64 (IMD_AUTO, planned as host API 23) needs every prediction to respect that limit. So a
+calibration may carry the card's physical L2 size, and with it every prediction is at least the call's **DRAM floor**:
+
+  F = (max(0, I - L2) + max(0, O - L2)) / `peak_dram_bytes_per_s`
+
+- I: the call's distinct input bytes. For each operand A, B (and C when beta != 0), 8 bytes times the product of the
+  extents of its labels, a label repeated in one operand (a diagonal) counted once, a label of stride 0 (a broadcast)
+  not at all, and at most the view's span (overlapping strides). A packed operand counts 0: its bytes are the pack
+  call's (below), and so do A and B in the beta-only call (alpha = 0 or k = 0, §3.7). O: C's distinct
+  bytes, the same way.
+- `imd_perf_predict_pack`: I = the packed operand's distinct bytes, O = the pack buffer (`pack_bytes`).
+- L2 = `l2_physical_bytes`: what fits in the L2 may never reach DRAM, so only the excess on each side counts. This is
+  the device's physical size, not `l2_bytes`, which is a fitted effective size (21.6 MiB on the 4090 against 72
+  physical).
+- F is a lower bound of the DRAM traffic (each distinct byte crosses at most once beyond the L2) at the peak rate, so
+  it never exceeds a real time if the peak is a true upper bound. It needs no fit and has no clock term.
+
+**Where it applies.** At call level, not per phase: `time_s = max(sum of the phases, F)` in every regime, cache state
+and clock (the clock model's call time is clamped the same way, so the time stays non-increasing in the clock),
+`time_lo_s = max(band low, F)`, and `time_hi_s` from the clamped time. Phase times, bounds and power are unchanged. The
+fit (`bench/perf_fit.py`) never sees a floor: its seed has no key; it writes `l2_physical_bytes` (the records'
+device L2) into the output table only. `bench/perf_validate.py` compares the floored predictions, so the bands it
+writes describe what callers get.
+
+**API.** `imd_perf_calib_t.l2_physical_bytes` (double, at the end of the version-22 tail; 3872 to 3880 bytes) and
+`imd_perf_t.floor_s` (double, after `hw_slabs`; 2000 to 2008 bytes), both host API 22 (the version-22 layout had not
+been released). Key `l2_physical_bytes` (format 2, optional, >= 0; 0 or absent: no floor and bit-identical predictions
+to before). A struct view smaller than version 22 has neither field and predicts without the floor. Python:
+`Prediction.floor_s`, `Calibration.extra["l2_physical_bytes"]`.
+
+**Shipped tables.** The key is set in all four: RTX 4090 75497472 (`cuDeviceGetAttribute`), H100 52428800, H200
+62914560 and RTX PRO 6000 134217728 (each the `l2_bytes` the card reports in its `imd_bench` records).
+
+**Checked.** No measured call of the hold-out and calibration records is below its floor: RTX PRO 6000 648 calls (floor
+> 0 on 212, closest measured / floor 1.74), H100 job 16834940 128 calls (all > 0, closest 1.37, a direct call), RTX 4090
+393 calls (165 > 0, closest 6.37). The floor binds on none of them (none is bandwidth-bound), so their errors are
+unchanged. It binds on T103: H200 0.336 ms becomes 0.692 ms.
+
+**Limits.**
+- The peaks are the shipped tables' (data sheets). A peak below the card's real one makes the floor too high; the
+  RTX PRO 6000's 1.597e12 B/s has not been checked against its data sheet, but its closest call is still 1.74x the
+  floor.
+- It is a call-level bound only. Phases whose own DRAM term is missing or undercounted (the wgmma K4 on Hopper, DIRECT)
+  can still be priced too fast inside a call the floor does not bind; giving them real DRAM terms is later work.
+- Distinct bytes undercount a strided view that touches whole sectors for few elements; F stays a lower bound.
+
+**Tests.** `host_perf` (DRAM floor): the key's grammar and round trip; no key = bit-identical; the formula on the
+outer product, a packed operand, a pack call, beta != 0, alpha = 0 and a broadcast operand; time and band clamped; small and
+compute-bound calls unchanged. `host_c_api`: the sizes and offsets. The older-view checks zero the key with the
+v1.18 keys.
+
 ## 6e. Hot-path planner queries from Python [v1.11]
 
 Eric (2026-10-05): **"Planner calls will be very many one at a time calls on a hot path"**
@@ -7393,3 +7450,6 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   class from records of compute capability 9.0; `bench/perf_validate.py` compares a Hopper call (two phases of one name
   added up) and writes `band.sm90`; `tools/calibrate.sh --sm90`; `bench/sweep_calib_sm90.txt`,
   `bench/sweep_perf_validate_sm90.txt`; `tools/immerdink-calibrate` no longer refuses 9.0. No library change.
+- Also in host API 22 (its layout not yet released): §6c.13 the DRAM floor, key `l2_physical_bytes`,
+  `imd_perf_calib_t.l2_physical_bytes` (3872 to 3880 bytes), `imd_perf_t.floor_s` (2000 to 2008 bytes),
+  `Prediction.floor_s`; set in the four shipped tables. Without the key predictions are bit-identical.

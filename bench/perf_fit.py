@@ -1544,6 +1544,8 @@ def main(argv=None):
         sys.exit("calibration metadata cannot be written (DESIGN §6c.3):\n  " + "\n  ".join(probs))
     if user is not None:
         extra.update(user)
+    if not a.format1:  # DESIGN §6c.13: the device's L2 turns on the DRAM floor (output only: the
+        extra["l2_physical_bytes"] = float(l2)  # fit above saw no floor)
     cal = host.Calibration.from_values(meta, params, a.lib, extra)
     text = cal.format()
     with open(a.out, "w") as f:

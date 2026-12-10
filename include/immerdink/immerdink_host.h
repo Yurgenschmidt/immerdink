@@ -702,6 +702,9 @@ typedef struct {
                                0 from every other function                                    */
   char library[48];         /* the commit that measured it (key library); information only     */
   char scope[48];           /* "full" (key scope) or "": every class fitted                    */
+  double l2_physical_bytes; /* the card's physical L2 (key l2_physical_bytes, DESIGN §6c.13): with
+                               it every prediction is at least its DRAM floor (imd_perf_t.floor_s);
+                               0: no floor. Not l2_bytes, which is a fitted effective size      */
 } imd_perf_calib_t;
 
 /* The shipped calibration (RTX 4090, sm_89). out->struct_size must be set; SUCCESS. A
@@ -880,7 +883,7 @@ typedef struct {
   int32_t k4_config;     /* the K4 configuration predicted (IMD_K4_128x256 without K4)      */
   int32_t sm_count;      /* the calibration's                                               */
   int32_t num_phases;    /* entries of phase[] in launch order (the call term last)         */
-  double time_s;         /* predicted time: the sum of the phases                           */
+  double time_s;         /* predicted time: the sum of the phases (v22: at least floor_s)    */
   double bound_s;        /* sum of the phase bounds                                         */
   double flops_eq;       /* 2 b m n k (imd_pack: 0)                                         */
   double tflops_eq;      /* flops_eq / time_s / 1e12 (0 when time_s is 0)                   */
@@ -917,6 +920,11 @@ typedef struct {
   int32_t hw_tile;       /* HWGEMM: the tile predicted (0 128x128, 1 64x128, 2 64x64); else -1 */
   int64_t hw_slab;       /* HWGEMM: the slab length L (k without slabs); else 0             */
   int64_t hw_slabs;      /* HWGEMM: the number of slabs S; else 0                           */
+  /* ---- v22 (§6c.13) ---- */
+  double floor_s;        /* the call's DRAM floor: (max(0, I - L2) + max(0, O - L2)) / peak_dram,
+                            I its distinct input bytes, O its output (a pack: the pack buffer),
+                            L2 the calibration's l2_physical_bytes. time_s and time_lo_s are at
+                            least this; 0 without l2_physical_bytes                          */
 } imd_perf_t;
 
 /* Predicted imd_contract (packing != NULL: imd_contract_packed of that packed plan). Returns

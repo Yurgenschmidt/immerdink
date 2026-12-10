@@ -441,9 +441,9 @@ int main(void) {
     /* v16 (DESIGN §6i.5): 3760, peak_fp64_tc_flops_per_s at 3744, hw_family at 3752 */
     CHECK(offsetof(imd_perf_calib_t, kernels) == 3760 && offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
           offsetof(imd_perf_calib_t, hw_family) == 3752);
-    /* v22 (DESIGN §6c.12): 3872, kernels, cc_major, cc_minor, source at 3760..3772, library at
-     * 3776, scope at 3824 */
-    CHECK(sizeof(imd_perf_calib_t) == 3872 && offsetof(imd_perf_calib_t, source) == 3772 &&
+    /* v22 (DESIGN §6c.12, §6c.13): 3880, kernels, cc_major, cc_minor, source at 3760..3772, library at
+     * 3776, scope at 3824, l2_physical_bytes at 3872 */
+    CHECK(sizeof(imd_perf_calib_t) == 3880 && offsetof(imd_perf_calib_t, source) == 3772 && offsetof(imd_perf_calib_t, l2_physical_bytes) == 3872 &&
           offsetof(imd_perf_calib_t, library) == 3776 && offsetof(imd_perf_calib_t, scope) == 3824 &&
           IMD_HOST_API_VERSION >= 22);
     CHECK(offsetof(imd_perf_calib_t, energy_byte_f_pj) == 3672 &&
@@ -460,7 +460,7 @@ int main(void) {
           strcmp(imd_perf_param_name(IMD_PERF_CLASS_KL, 4), "chain") == 0 &&
           IMD_PERF_CLASS_KL * IMD_PERF_MAX_PARAMS + 4 == 16);
     CHECK(sizeof(imd_perf_phase_t) == 96 &&
-          sizeof(imd_perf_t) == 2000 && sizeof(imd_perf_candidate_t) == 232 &&
+          sizeof(imd_perf_t) == 2008 && offsetof(imd_perf_t, floor_s) == 2000 && sizeof(imd_perf_candidate_t) == 232 &&
           sizeof(imd_perf_rank_request_t) == 120 && sizeof(imd_perf_request_t) == 48);
     /* v16 (§6i.5): appended HWGEMM fields (v8: 1976, 192, 96) */
     CHECK(offsetof(imd_perf_t, uncalibrated_phases) == 1976 && offsetof(imd_perf_t, hw_slabs) == 1992 &&

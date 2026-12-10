@@ -236,7 +236,8 @@ class _PerfCalib(C.Structure):
                 ("reserved16", C.c_int32),
                 # v22 (DESIGN §6c.12): time tables made by users
                 ("kernels", C.c_int32), ("cc_major", C.c_int32), ("cc_minor", C.c_int32),
-                ("source", C.c_int32), ("library", C.c_char * 48), ("scope", C.c_char * 48)]
+                ("source", C.c_int32), ("library", C.c_char * 48), ("scope", C.c_char * 48),
+                ("l2_physical_bytes", C.c_double)]  # v22 (§6c.13)
 
 
 # The string fields of a calibration and their capacities in bytes, NUL included (the
@@ -301,7 +302,8 @@ class _Perf(C.Structure):
                 ("err_status", C.c_int32), ("err_metric", C.c_int32),
                 # v16 (DESIGN §6i.5)
                 ("uncalibrated_phases", C.c_uint32), ("hw_tile", C.c_int32),
-                ("hw_slab", C.c_int64), ("hw_slabs", C.c_int64)]
+                ("hw_slab", C.c_int64), ("hw_slabs", C.c_int64),
+                ("floor_s", C.c_double)]  # v22 (§6c.13)
 
 
 class _RankRequest(C.Structure):
@@ -342,10 +344,10 @@ assert C.sizeof(_Lowering) == 200  # version 7 (issue 18; v6 = 192, DESIGN v1.13
 assert _Lowering.k_align.offset == 184 and _Lowering.table_id.offset == 192
 assert C.sizeof(_Options) == 48  # host API 16
 assert C.sizeof(_PackDesc) == 72 and C.sizeof(_PackLayout) == 136
-assert C.sizeof(_PerfCalib) == 3872 and _PerfCalib.kernels.offset == 3760 and \
+assert C.sizeof(_PerfCalib) == 3880 and _PerfCalib.kernels.offset == 3760 and \
     _PerfCalib.library.offset == 3776 and _PerfCalib.hw_family.offset == 3752 and _PerfCalib.energy_byte_f_pj.offset == 3672 and \
     _PerfCalib.pack_l2_hit_bytes.offset == 3680 and _PerfCalib.clock_boost_mhz.offset == 3688 and \
-    _PerfCalib.pack_l2_planes.offset == 3736 and C.sizeof(_PerfPhase) == 96 and C.sizeof(_Perf) == 2000
+    _PerfCalib.pack_l2_planes.offset == 3736 and C.sizeof(_PerfPhase) == 96 and C.sizeof(_Perf) == 2008 and _Perf.floor_s.offset == 2000
 assert C.sizeof(_RankRequest) == 120 and C.sizeof(_Candidate) == 232
 assert C.sizeof(_PerfRequest) == 48
 assert C.sizeof(_ErrRequest) == 64 and C.sizeof(_Err) == 72
@@ -1003,6 +1005,8 @@ class Calibration:
             out["library"] = r.library.decode()
         if r.scope:
             out["scope"] = r.scope.decode()
+        if r.l2_physical_bytes != 0:  # v22 (§6c.13), optional
+            out["l2_physical_bytes"] = r.l2_physical_bytes
         return out
 
     @property
@@ -1274,6 +1278,7 @@ class Prediction:
     hw_tile: int = -1             # HWGEMM: tile (0 128x128, 1 64x128, 2 64x64), slab length L
     hw_slab: int = 0              # and slab count S
     hw_slabs: int = 0
+    floor_s: float = 0.0          # v22 (§6c.13): the DRAM floor; time_s >= it (0: no l2_physical_bytes)
 
     def phase(self, name):
         """The PhasePrediction with this name, or None. With an H100 / H200 table a call can
@@ -1304,7 +1309,7 @@ def _prediction(r, st):
                       cac.get(r.cache, "COLD"), r.clock_mhz, r.power_w, r.warm_bytes,
                       r.time_lo_s, r.time_hi_s, r.err_bound, r.err_typical,
                       ERR_STATUS[r.err_status], _ERR_METRIC_NAME[r.err_metric],
-                      r.uncalibrated_phases, r.hw_tile, r.hw_slab, r.hw_slabs)
+                      r.uncalibrated_phases, r.hw_tile, r.hw_slab, r.hw_slabs, r.floor_s)
 
 
 _ERR_METRIC_NAME = {v: k for k, v in ERR_METRICS.items()}

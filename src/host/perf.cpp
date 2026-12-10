@@ -212,8 +212,9 @@ static_assert(kCandidateV8Size == 192, "v8 candidate");
 // v16 (DESIGN §6i.5): appended HWGEMM fields only.
 static_assert(kCalibV16Size == kCalibV13Size + 16, "v16 calib");
 // v22 (DESIGN §6c.12): appended the user-table keys and the source only.
-static_assert(kCalibV16Size == 3760 && kCalibV22Size == kCalibV16Size + 16 + 96, "v22 calib");
-static_assert(sizeof(imd_perf_t) == kPerfV8Size + 24, "v16 prediction");
+static_assert(kCalibV16Size == 3760 && kCalibV22Size == kCalibV16Size + 16 + 96 + 8, "v22 calib");
+static_assert(offsetof(imd_perf_t, floor_s) == kPerfV8Size + 24, "v16 prediction");
+static_assert(sizeof(imd_perf_t) == offsetof(imd_perf_t, floor_s) + 8, "v22 prediction");
 static_assert(sizeof(imd_perf_candidate_t) == kCandidateV8Size + 40, "v16 candidate");
 static_assert(kRankRequestV16Size == kRankRequestV8Size + 24, "v16 rank request");
 static_assert(sizeof(imd_err_request_t) == 64 && sizeof(imd_err_t) == 72, "v8 error structs");
@@ -1086,6 +1087,7 @@ bool calib_valid(const imd_perf_calib_t& c) {
     if (!finite_nonneg(v)) return false;
   if (c.pack_l2_planes != 0 && c.pack_l2_planes != 1) return false;  // v1.18
   if (!finite_nonneg(c.peak_fp64_tc_flops_per_s)) return false;     // v16
+  if (!finite_nonneg(c.l2_physical_bytes)) return false;            // v22 (§6c.13)
   if (c.hw_family != 0 && c.hw_family != 80 && c.hw_family != 90) return false;
   if (c.reserved16 != 0) return false;
   // v22 (§6c.12): cc and kernels both or neither; NUL-terminated strings; a known source
@@ -1221,7 +1223,8 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
   constexpr int kHwSlot = kRetiredSlot + kRetiredKeyCount;  // v16: peak_fp64_tc, hw_family
   constexpr int kSm90BandSlot = kHwSlot + 2;  // band.sm90, sm90.kernels
   constexpr int kUserSlot = kSm90BandSlot + 2;  // v22: cc, kernels, library, scope
-  constexpr int kSeen = kUserSlot + 4;
+  constexpr int kL2PhysSlot = kUserSlot + 4;  // v22 (§6c.13): l2_physical_bytes
+  constexpr int kSeen = kL2PhysSlot + 1;
   int32_t seen[kSeen] = {};   // the line of each key seen (0: not seen)
   int32_t first_v2_line = 0;  // the first line of a format-2-only key
   std::string first_v2_key;
@@ -1241,6 +1244,7 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       return std::string(kSm90Prefix) + "." + kSm90Names[slot - kFixed - kSm90];
     if (slot == kSm90BandSlot) return kSm90BandKey;
     if (slot == kSm90BandSlot + 1) return kSm90KernelsKey;
+    if (slot == kL2PhysSlot) return "l2_physical_bytes";
     if (slot >= kUserSlot) return kUserKeys[slot - kUserSlot];
     if (slot < kKernelSlot) {
       const int cl = (slot - kFixed) / kP, j = (slot - kFixed) % kP;
@@ -1298,6 +1302,10 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       double d = 0;
       if (!parse_number(val, &d) || d < 0) return bad("a finite number >= 0");
       r.peak_fp64_tc_flops_per_s = d, slot = kHwSlot, v2 = true;
+    } else if (key == "l2_physical_bytes") {  // v22 (§6c.13), format 2, optional
+      double d = 0;
+      if (!parse_number(val, &d) || d < 0) return bad("a finite number >= 0");
+      r.l2_physical_bytes = d, slot = kL2PhysSlot, v2 = true;
     } else if (key == "hw_family") {
       int64_t f = 0;
       if (!parse_int(val, &f) || (f != 0 && f != 80 && f != 90)) return bad("0, 80 or 90");
@@ -1565,6 +1573,11 @@ std::string format_calib(const imd_perf_calib_t& c) {
   }
   if (f2 && c.library[0] != '\0') str("library", c.library, sizeof c.library);
   if (f2 && c.scope[0] != '\0') str("scope", c.scope, sizeof c.scope);
+  if (f2 && c.l2_physical_bytes != 0) {  // v22 (§6c.13): only when set
+    s += "l2_physical_bytes = ";
+    append_number(&s, c.l2_physical_bytes);
+    s += '\n';
+  }
   for (int cl = 0; cl < IMD_PERF_CLASS_COUNT; ++cl)
     for (int j = 0; j < kP; ++j) {
       if (kParamNames[cl][j] == nullptr || (!f2 && kFormat2Param[cl][j])) continue;
@@ -2025,7 +2038,7 @@ double call_seconds(const imd_perf_calib_t& cal, const PerfPhases& P, double sca
                     const CacheTerms& c = CacheTerms()) {
   double t = 0;
   for (int i = 0; i < P.n; ++i) t += phase_seconds(cal, P.ph[i], scale, c);
-  return t;
+  return std::max(t, P.floor_s);  // v22 (§6c.13): clock-free, so t(f) stays non-increasing
 }
 
 // The call's average power at clock f (DESIGN §6c.1 "Clock regimes", v1.15 §6c.7): idle +
@@ -2143,13 +2156,15 @@ void fill_prediction(const imd_perf_calib_t& cal, const PerfPhases& P, const Req
     t += o.time_s;
     bound += o.bound_s;
   }
+  t = std::max(t, P.floor_s);  // v22 (§6c.13): the DRAM floor (0 without l2_physical_bytes)
+  r->floor_s = P.floor_s;
   r->time_s = t;
   r->bound_s = bound;
   r->eps_s = 0;  // v1.15 (§6c.1): no eps path, the fields are always 0
   r->eps_fraction = 0;
   r->tflops_eq = t > 0 ? r->flops_eq / t * 1e-12 : 0;
   const double* bc = cal.band_call[band_class_of(t)];
-  lo = t * bc[0], hi = t * bc[1];
+  lo = std::max(t * bc[0], P.floor_s), hi = t * bc[1];
   r->time_lo_s = lo, r->time_hi_s = hi;
   r->regime = regime;
   r->cache = q.cache;
@@ -2168,6 +2183,32 @@ int32_t dispatch_of(const ExecPlan& e) {
                                : IMD_DISPATCH_DIRECT;
 }
 
+// v22 (DESIGN §6c.13): the bytes of a tensor view's distinct elements: each label once (a repeated
+// label is a diagonal), a stride-0 label not at all (broadcast), and never more than the view's span
+// (overlapping strides). A lower bound of what the view's reads or writes move.
+double distinct_bytes(const imd_tensor_t& t) {
+  if (t.rank <= 0) return 8;
+  double elems = 1, span = 1;
+  for (int32_t i = 0; i < t.rank; ++i) {
+    const double ext = static_cast<double>(t.extent[i]);
+    if (ext <= 0) return 0;
+    span += std::fabs(static_cast<double>(t.stride[i])) * (ext - 1);
+    if (t.stride[i] == 0) continue;
+    bool seen = false;
+    for (int32_t j = 0; j < i; ++j) seen = seen || (t.label[j] == t.label[i] && t.stride[j] != 0);
+    if (!seen) elems *= ext;
+  }
+  return 8 * std::min(elems, span);
+}
+
+// v22 (§6c.13): the DRAM floor of a call moving `in` distinct input bytes and `out` output bytes: what
+// does not fit in the physical L2 crosses DRAM at most at the peak rate. 0 without the key.
+double dram_floor(const imd_perf_calib_t& cal, double in, double out) {
+  const double l2 = cal.l2_physical_bytes, peak = cal.peak_dram_bytes_per_s;
+  if (!(l2 > 0) || !(peak > 0)) return 0;
+  return (std::max(0.0, in - l2) + std::max(0.0, out - l2)) / peak;
+}
+
 // The contract prediction of a lowered packing: status, and on SUCCESS *r filled.
 imd_status_t predict_contract(const imd_tensor_t* A, const imd_tensor_t* B, const imd_tensor_t* C,
                               const imd_options_t* options, const imd_packing_t* packing,
@@ -2181,6 +2222,16 @@ imd_status_t predict_contract(const imd_tensor_t* A, const imd_tensor_t* B, cons
   if (const imd_status_t st = plan_data(an, &e); st != IMD_STATUS_SUCCESS) return st;
   PerfPhases P;
   perf_contract_phases(an, e, q.flags, emulates(e) ? q.k4 : -1, cal, &P);
+  if (e.path != Path::kNoop) {  // v22 (§6c.13): distinct inputs (a packed operand: none), the output
+    // the beta-only call (alpha = 0 or k = 0, §3.7) reads neither A nor B
+    const bool beta_read = (q.flags & IMD_PERF_BETA_NONZERO) != 0;
+    const bool ab = (q.flags & IMD_PERF_ALPHA_ZERO) == 0 && e.k != 0;
+    const double out = distinct_bytes(*C);
+    const double in = (!ab || (packing != nullptr && packing->A != nullptr) ? 0.0 : distinct_bytes(*A)) +
+                      (!ab || (packing != nullptr && packing->B != nullptr) ? 0.0 : distinct_bytes(*B)) +
+                      (beta_read ? out : 0.0);
+    P.floor_s = dram_floor(cal, in, out);
+  }
   r->dispatch = dispatch_of(e);
   r->workspace_bytes = an.layout.total;
   r->plan_device_bytes = e.device_bytes;
@@ -2205,6 +2256,7 @@ imd_status_t predict_pack(const imd_pack_desc_t& d, const KAlignSel& sel, const 
   if (const imd_status_t st = pack_lower(d, sel, &pl); st != IMD_STATUS_SUCCESS) return st;
   PerfPhases P;
   perf_pack_phases(pl, cal, &P);
+  P.floor_s = dram_floor(cal, distinct_bytes(*d.tensor), static_cast<double>(pl.layout.total));  // §6c.13
   r->dispatch = IMD_DISPATCH_EMULATE;
   r->pack_bytes = pl.layout.total;
   r->pack_ws_bytes = pl.ws_bytes;
