@@ -327,14 +327,14 @@ def test_stage(lib):
     check(staged >= 20, f"random shapes staged {staged} times")
     spec, ext = "lik,ljk->ijl", dict(l=16, i=1024, j=1024, k=1024)
     lay = host.workspace_layout(spec, ext, N=8, mode="HWGEMM", lib=lib)
-    check(lay.regions["PC"][1] == 32 << 20, f"batchfast PC {lay.regions['PC']}")
+    check(lay.regions["PC"][1] == 128 << 20, f"batchfast PC {lay.regions['PC']}")  # one group: 16 batches, all rows
     pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", lib=lib)
     cp = pr.phase("HWGEMM copy C")
-    check(cp.launches == 4 and pr.phase("HWGEMM gemm").launches == 4 and pr.kernel_launches == 9,
+    check(cp.launches == 1 and pr.phase("HWGEMM gemm").launches == 1 and pr.kernel_launches == 3,
           f"batchfast launches: copy {cp.launches}, total {pr.kernel_launches}")
     # beta != 0 and two slabs: the copy runs per slab and group, the GEMM writes PC only
     pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", beta=True, k_slab=512, lib=lib)
-    check(pr.phase("HWGEMM copy C").launches == 8, f"slabbed copy {pr.phase('HWGEMM copy C').launches}")
+    check(pr.phase("HWGEMM copy C").launches == 2, f"slabbed copy {pr.phase('HWGEMM copy C').launches}")
     print(f"ok    staged C ({staged} of 200 random shapes staged)")
 
 
