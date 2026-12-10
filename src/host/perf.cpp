@@ -481,6 +481,9 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const int32_t tile = e.hw_tile >= 0 ? e.hw_tile
                                       : hw_plan_tile(hv, e.m, e.n, e.b, sm90, cal.sm_count);
   P.hw_tile = tile;
+  // §6i.7 routing: the plan's (a device plan), else the shared rule (hw_rules.hpp)
+  const bool routed = e.hw_tile >= 0 ? e.hw_route
+                                     : hw_route_rule(affine, hv.acc[2].row, sm90, tile, e.k, kHwRouteKmin);
   // §6i.7: the narrow last columns, the plan's (a device plan) or the rule's for that tile
   ExecPlan en = e;
   en.hw_narrow = e.hw_tile >= 0 ? e.hw_narrow
@@ -554,7 +557,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
                           (en.hw_narrow > 0 ? 1 : 0));
   const bool gemm_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_GEMM) && cal.hw_family != 0;
   PerfPhase& g = add_phase(&P, IMD_PERF_PHASE_HW_GEMM, IMD_PERF_CLASS_HW_GEMM, S * chunks,
-                           {dbl(S * chunks), flop_time, idle, bytes, affine ? 0.0 : flop, 1}, bytes,
+                           {dbl(S * chunks), flop_time, idle, bytes, affine && !routed ? 0.0 : flop, 1}, bytes,
                            flop, 3);
   g.in_bytes = (pk[0] ? 0 : 8 * m * len_sum * nb[0]) +
                (pk[1] ? 0 : 8 * n * len_sum * nb[1]) +

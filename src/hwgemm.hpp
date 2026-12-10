@@ -140,6 +140,12 @@ bool& hw_own_vec2();
 // 64x128 tiles with the m16n8k8 loop (src/hwgemm/hw_k8.cuh); false: the CUTLASS m16n8k4
 // mainloop (hw_own.cuh). The same bits either way.
 bool& hw_k8();
+// Step 2 routing (§6i.7, imd_test_set_hw_route): fully affine HWGEMM plans created afterwards run
+// through the own kernel when they are on the Sm90 family, C is row-major (the GEMM is not
+// transposed: the own kernel's paired C stores), their tile is 128x128 or 64x128 and k >= this
+// value (hw_route_rule). Default kHwRouteKmin (hw_rules.hpp, measured in J1); -1: never, every
+// fully affine call runs stage 1's GemmUniversal.
+int64_t& hw_route_kmin();
 
 // Device-status coverage (issue 18 D4, src/device_state.cpp): the code versions of one kernel
 // per HWGEMM module: 0 hw_beta_kernel (hwgemm.cu), 1 the Sm80 GEMM (hw_sm80.cu), 2 the Sm90

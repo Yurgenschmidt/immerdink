@@ -2625,7 +2625,7 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
                               double beta, double* C, void* ws, cudaStream_t stream,
                               const void* const* packed) {
   if (p.path == Path::kNoop) return IMD_STATUS_SUCCESS;
-  if (p.path == Path::kHwGemm && (!p.hw.fully_affine() || hw_own_override()))
+  if (p.path == Path::kHwGemm && (!p.hw.fully_affine() || p.hw_route || hw_own_override()))
     return enqueue_hwgemm_own(p, alpha, A, B, beta, C, ws, stream);
   if (p.path == Path::kHwGemm) {  // v1.21 §6i stage 1: fully affine, no workspace, no K0
     HwGemmCall hc;

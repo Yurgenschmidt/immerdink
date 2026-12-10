@@ -183,6 +183,33 @@ def test_calibrated(lib):
     print("ok    calibrated")
 
 
+def test_route(lib):
+    """§6i.7 routing on family 90: a fully affine call runs the own kernel, and so pays the own
+    feature (hw_gemm.own x the tile flops), exactly when k >= 1024 (and the tile is 128x128 or
+    64x128). Two calibrations that differ only in hw_gemm.own: the times differ by that much
+    times the flops at k = 1024, 2048, and not at k = 1008, 512."""
+    cal = calibrated(lib)
+    text = cal.format()
+    check("hw_gemm.own = 1e-06" in text or "hw_gemm.own = 1e-6" in text, "own key formatted")
+    key = "hw_gemm.own = 1e-06" if "hw_gemm.own = 1e-06" in text else "hw_gemm.own = 1e-6"
+    cal2 = host.Calibration.parse(text.replace(key, "hw_gemm.own = 3e-06"), lib)
+    m = n = 2048
+    for k, routed in ((512, False), (1008, False), (1024, True), (2048, True)):
+        t = []
+        for c in (cal, cal2):
+            pr = host.predict("ik,jk->ij", dict(i=m, j=n, k=k), N=8, mode="HWGEMM", regime="BURST",
+                              calib=c, lib=lib)
+            t.append((pr.phases[0].time_s, pr.hw_tile))
+        tile = t[0][1]
+        check(tile in (0, 1), f"tile {tile} of 2048 x 2048 on family 90")
+        tm, tn = (128, 128) if tile == 0 else (64, 128)
+        flop = -(-m // tm) * -(-n // tn) * 2 * tm * tn * up16(k)
+        want = 2e-6 * flop * 1e-9 if routed else 0.0
+        check(close(t[1][0] - t[0][0], want, 1e-6) if routed else t[1][0] == t[0][0],
+              f"k {k}: own term {t[1][0] - t[0][0]}, want {want}")
+    print("ok    route")
+
+
 def rule_tile(m, n, b, sms):
     """DESIGN §6i.7's tile rule, from its text."""
     cost = []
@@ -389,7 +416,7 @@ def main():
     cal = host.Calibration.default(lib)
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
               lambda: test_shared(lib),
-              lambda: test_calibrated(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
+              lambda: test_calibrated(lib), lambda: test_route(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
               lambda: test_stage(lib),
               lambda: test_rank(lib)):
         try:

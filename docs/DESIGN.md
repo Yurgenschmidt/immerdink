@@ -6299,9 +6299,21 @@ otherwise 8 bytes at a time. An F operand of A (rows fastest) has mma rows g and
 2g + 1 (one 16-byte shared load); the epilogue maps them back. 254-255 registers, no spills: one 128×128 block
 or two 64×128 blocks per SM. A CPU check runs the loop's own code with each GPU thread as a fiber and
 checks every copy and shared access (immerdink-eval `analysis/20261209-k8/emu_k8.cpp`). Hook:
-`imd_test_set_hw_k8` (1 default, 0 the CUTLASS mainloop; the same bits). Fully affine calls still run stage
-1's CUTLASS kernel (m16n8k4) unless `imd_test_set_hw_own` routes them here (routing as a plan-time rule:
-issue 75 step 2, measured per class before it becomes a default).
+`imd_test_set_hw_k8` (1 default, 0 the CUTLASS mainloop; the same bits).
+
+*Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
+CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
+says so. The rule (`hw_route_rule`, `kHwRouteKmin` in hw_rules.hpp) is used by both the plan and the
+host performance model, so a prediction made without a GPU charges the same kernel the call will run.
+It routes a call on the Sm90 family when the GEMM's own C is row-major, the tile is 128×128 or 64×128,
+and k ≥ 1024. A column-major C still routes: the lowering swaps A and B when C's fastest index belongs
+to A, so only an empty I or J leaves the GEMM's C column-major. Why 1024: the k8 loop issues fewer
+instructions, so under the 560 W power cap the card holds a higher clock. Per clock, though, it is
+2-6 % slower than stage 1 on these shapes. Measured in one process against stage 1 on H200 and H100
+(immerdink-eval `analysis/20261209-j1`): k ≥ 1536 gained on both cards (+0.9 to +3.6 %), k = 700-800
+lost (-0.6 to -4.2 %). k = 128 was even on H200 and +1 to +4 % on H100, so it is left out until both
+cards gain. Every routed result equals the unrouted one bit for bit. Hooks: `imd_test_set_hw_route`
+(-1 the default, -2 off, else a kmin) and `imd_test_set_hw_own` (every HWGEMM call through here).
 The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
 when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles
 along the rows, transposes them in shared memory and writes along K; when K is fastest,

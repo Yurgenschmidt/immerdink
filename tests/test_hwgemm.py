@@ -66,6 +66,10 @@ def setup_hooks(lib):
     L.imd_test_set_hw_stage_rows.restype = None
     L.imd_test_set_hw_k8.argtypes = [C.c_int32]
     L.imd_test_set_hw_k8.restype = None
+    L.imd_test_set_hw_route.argtypes = [C.c_int64]
+    L.imd_test_set_hw_route.restype = None
+    L.imd_test_plan_hw_route.argtypes = [C.c_void_p, C.POINTER(C.c_int32)]
+    L.imd_test_plan_hw_route.restype = C.c_int
 
 
 NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
@@ -779,7 +783,7 @@ def suite_own(lib, cuda, rng, ab, quick, verbose, cc_major):
 
 
 def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
-    """Step 5 (§6i.8): the m16n8k8 loop (hw_k8.cuh: the own kernel's sm_90 128x128 and 64x128
+    """Step 5 (§6i.7): the m16n8k8 loop (hw_k8.cuh: the own kernel's sm_90 128x128 and 64x128
     tiles) equals stage 1's CUTLASS kernel bit for bit, zero signs included, at every edge: rows
     and columns past the tile, k mod 16 and k < 16, odd leading dimensions (8-byte copies), every
     layout pair, batches; and with the loop switched off (hook) the m16n8k4 own kernel. sm_8x: none."""
@@ -802,6 +806,75 @@ def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
                       tiles=(0, 1), own=True, verbose=verbose)
     finally:
         lib.lib.imd_test_set_hw_k8(1)
+    return n
+
+
+def plan_route(lib, A, B, Cd, tile):
+    """Whether a HWGEMM plan for (A, B, C) on this tile (-1: the rule) runs through the own kernel."""
+    lib.lib.imd_test_set_hw_tile(tile)
+    st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+    lib.lib.imd_test_set_hw_tile(-1)
+    if st != "SUCCESS":
+        raise Fail(f"route: HWGEMM plan {st}")
+    r = C.c_int32(-9)
+    assert lib.lib.imd_test_plan_hw_route(ph, C.byref(r)) == 0
+    lib.plan_destroy(ph)
+    return r.value
+
+
+def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Step 2 (§6i.7 routing, hook imd_test_set_hw_route): fully affine plans with row-major C on
+    the 128x128 / 64x128 tiles and k >= kmin run through the own kernel (k8 on sm_90). Which plans
+    route: by default k >= 1024 (kHwRouteKmin, hw_rules.hpp; set_hw_route(-1) restores it, -2
+    turns routing off), never on the 64x64 tile, with k < kmin or outside compute capability 9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
+    A's, so the GEMM's own C is row-major (index_map.cpp; only an empty I or J leaves it column-
+    major). The routed calls are bit-identical to DIRECT (every layout of A, B and C, narrow
+    columns, batches, alpha = 0 included), and with --shim launch the plan's count."""
+    n = 0
+    sm90 = 1 if cc_major == 9 else 0
+    for (k_, want) in ((1008, 0), (1024, sm90)):
+        A, B, Cd = gemm_case(300, 260, k_, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != want:
+            raise Fail(f"route: k {k_} at the default threshold: {1 - want}, want {want}")
+    lib.lib.imd_test_set_hw_route(-2)
+    try:
+        A, B, Cd = gemm_case(300, 260, 1024, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != 0:
+            raise Fail("route: k 1024 routes with routing off (-2)")
+    finally:
+        lib.lib.imd_test_set_hw_route(-1)
+    lib.lib.imd_test_set_hw_route(0)
+    try:
+        for (la, lb, lc, tile, want) in (("r", "c", "r", 0, sm90), ("c", "r", "r", 1, sm90),
+                                         ("r", "r", "c", 0, sm90), ("r", "c", "r", 2, 0)):
+            A, B, Cd = gemm_case(300, 260, 64, 1, la, lb, lc)
+            got = plan_route(lib, A, B, Cd, tile)
+            if got != want:
+                raise Fail(f"route A{la} B{lb} C{lc} tile {tile}: {got}, want {want}")
+        lib.lib.imd_test_set_hw_route(65)
+        A, B, Cd = gemm_case(300, 260, 64, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != 0:
+            raise Fail("route: k 64 < kmin 65 routes")
+        lib.lib.imd_test_set_hw_route(0)
+        tiles = (0, 1) if cc_major == 9 else (2,)
+        shapes = [(129, 127, 17, 1, 0), (300, 260, 250, 3, 1), (65, 700, 64, 2, 0)]
+        for (i_, j_, k_, b_, gap) in shapes[: 2 if quick else 3]:
+            for la in "rc":
+                for lb in "rc":
+                    for lc in "rc":
+                        A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
+                        n += run_case(lib, cuda, f"route {i_}x{j_}x{k_} b{b_} A{la} B{lb} C{lc}", A, B,
+                                      Cd, ab, rng, tiles=tiles, verbose=verbose)
+        # narrow last columns on a routed plan (the hook: whenever possible)
+        lib.lib.imd_test_set_hw_narrow(1 if cc_major == 9 else 2)
+        try:
+            A, B, Cd = gemm_case(260, 700, 33, 2, "r", "c", "r", batch=True)
+            n += run_case(lib, cuda, "route narrow 260x700x33 b2", A, B, Cd, ab, rng, tiles=tiles,
+                          verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+    finally:
+        lib.lib.imd_test_set_hw_route(-1)
     return n
 
 
@@ -1060,6 +1133,7 @@ def main():
               ("staged", lambda *a: suite_staged(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
               ("k8", lambda *a: suite_k8(*a, cc_major=cc)),
+              ("route", lambda *a: suite_route(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),
               ("batches", lambda *a: suite_batches(*a, cc_major=cc)),

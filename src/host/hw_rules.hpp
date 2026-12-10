@@ -31,6 +31,18 @@ enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHwTileCoun
 constexpr bool hw_sm90_class(int cc_major) { return cc_major == 9; }
 static_assert(hw_sm90_class(9) && !hw_sm90_class(8) && !hw_sm90_class(10) && !hw_sm90_class(12));
 
+// §6i.7 routing (issue 75 step 2): a fully affine call runs through the own kernel (the k8 loop)
+// instead of stage 1's CUTLASS GemmUniversal when it is on the Sm90 family, the GEMM's own C is
+// row-major, the tile is 128x128 or 64x128 and k >= kmin. kHwRouteKmin from J1 (H200 16903556,
+// H100 16905468, routed against stage 1 in one process): k >= 1536 gained on both cards (sq1536
+// +3.6 / +3.0 %, sq4096 +2.3 / +3.0, sq8192 +2.4 / +0.9, ord_plain +1.9 / +2.1, columns +2.3 /
+// +1.3), k 700-800 lost (freebatch -2.4 / -1.4, columns700 -2.4 / -0.6, zpq -2.5 / -4.2); k = 128
+// (aqb) was even on H200 and +1 to +4 % on H100, left out until both cards gain.
+constexpr int64_t kHwRouteKmin = 1024;
+constexpr bool hw_route_rule(bool fully_affine, bool c_row, bool sm90, int32_t tile, int64_t k, int64_t kmin) {
+  return kmin >= 0 && fully_affine && c_row && sm90 && (tile == kHw128x128 || tile == kHw64x128) && k >= kmin;
+}
+
 struct HwTileShape {
   int32_t m, n, clock, power;
 };
