@@ -27,7 +27,7 @@ extern "C" {
 
 /* Version of the host query API (§6a "ABI stability"). It grows by one whenever a function
  * or a trailing struct field is added; nothing that exists changes meaning or layout. */
-#define IMD_HOST_API_VERSION 17 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 22 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -70,7 +70,12 @@ extern "C" {
                                       IMD_PERF_CLASS_SM90 (optional calibration keys sm90.*,
                                       band.sm90), imd_perf_calib_t sm90_kernels (was reserved),
                                       imd_perf_calib_for_device, imd_perf_marks,
-                                      IMD_PERF_MARK_* */
+                                      IMD_PERF_MARK_*;
+                                  18-21: reserved for the hardware GEMM mode (issue 75);
+                                  22: the predicted B200 table (issue 109, §6c.11):
+                                      IMD_PERF_MARK_PREDICTED, the sm90 encode form alone
+                                      (sm90.wave = sm90.wave_k = 0), compute capability 10.0
+                                      in imd_perf_calib_for_device */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -631,12 +636,15 @@ IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
 enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
        IMD_PERF_MARK_OTHER_CARD = 2,    /* the table was measured on another card               */
        IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
-       IMD_PERF_MARK_NOT_MEASURED = 8   /* with the sm90 class: a phase of class pack, k4_*, direct
+       IMD_PERF_MARK_NOT_MEASURED = 8,  /* with the sm90 class: a phase of class pack, k4_*, direct
                                            or beta, whose rates come from another card (K0's few
-                                           microseconds do not set it)                          */ };
+                                           microseconds do not set it)                          */
+       IMD_PERF_MARK_PREDICTED = 16     /* host API 22: derived from other cards' tables and a model,
+                                           no measurement on this card (version text "predicted...");
+                                           expect errors beyond its bands                        */ };
 /* The shipped table for a card: with compute capability 9.0 the H100 table for the card it was
- * measured on (name "NVIDIA H100 80GB HBM3"), the H200 table for every other one; else the
- * default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
+ * measured on (name "NVIDIA H100 80GB HBM3"), the H200 table for every other one; with 10.0 (host
+ * API 22) the predicted B200 table (marked PREDICTED); else the default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
  * functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or
  * for an out whose struct_size is below host API 17's. */
 struct imd_device_class_s;

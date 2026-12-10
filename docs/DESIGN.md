@@ -4580,14 +4580,34 @@ hold it.
 **API (host API 17).**
 - `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: with compute capability
   9.0 the table whose `gpu` is the card's name (the H100 table for "NVIDIA H100 80GB HBM3"), the H200 table for every
-  other 9.0 card; else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
+  other 9.0 card; with 10.0 the predicted B200 table (host API 22); else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
   calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
-  differs) and `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
-  K0's few microseconds do not set it). Nothing is refused: a marked prediction is more useful to a planner than none.
+  differs), `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
+  K0's few microseconds do not set it) and, host API 22, `PREDICTED` (the table was derived without measuring its card). Nothing is refused: a marked prediction is more useful to a planner than none.
 - **Encode time for a given layout:** `imd_perf_predict_pack` of the operand with the strides in question, phase "pack
   KL"; inside a contraction, the phases "KL A" and "KL B" of `imd_perf_predict`.
+
+**The predicted B200 table** **[v1.23, host API 22, issue 109]** (`src/host/calib/b200_sm100_predicted.calib`). No
+B200 has been measured. A planner on a B200 (compute capability 10.0, 148 SMs) still needs times shaped like that card's,
+not the 4090's at 128 SMs, so the library ships a table derived from the H200 table and the plan-v2 model of issue 109
+(`immerdink-eval/analysis/20261210-b200/v2/predicted/make_calib.py`). It describes what B200 runs on dev:
+- **The encode form alone.** B200 has no table set of its own, so it takes the reference rules and the `mma.sync` K4; but it
+  runs the sm_90 instruction-sequence set, whose KL kernels (the direct loads and the long-row kernel) are chosen by sequence
+  bits, not by the table set. So the table keeps the `sm90` encode terms (`sm90.slot`, `slot_mod`, `reread`) and sets
+  `sm90.wave = sm90.wave_k = 0`: the library then prices KL with the encode form and K4 with the `k4_*` round model, under
+  the reference rules. `sm90.wave_k = 0` is allowed only with `sm90.wave = 0` (else `INCONSISTENT`). An H100 or H200 table
+  has both rates above 0 and predicts exactly as before.
+- **How the numbers were made.** Memory rates (`byte`, `dram`) are the H200's divided by the bandwidth ratio (plan-v2
+  central: 7.7 TB/s datasheet at H200's achieved fraction, 1.60x). The other rates of the encode, KF, K4 and K5 classes are
+  scaled by one factor per class, fitted so that the library's phase times on ten reference shapes match plan-v2's B200
+  prediction for this configuration; pack, DIRECT and beta take the SM-count-and-clock ratio; launch costs are kept;
+  power and cache models are off. The bands are plan-v2's spread over its parameter ranges, widened by the fit's residuals:
+  calls 0.76-2.55.
+- **Marks.** The version text starts with `predicted`, which sets `IMD_PERF_MARK_PREDICTED` (16) on the table and every
+  prediction made with it, beside `APPROXIMATE`. Another 10.0 card (a GB200, say) gets the same table marked `OTHER_CARD`;
+  B300 (10.3) gets the default table. The first B200 measurement replaces the whole table.
 
 **The H200 table** (`src/host/calib/h200_sm90.calib`). Encode, GEMM, CRT (`k5.byte`, `k5.op`) and short rows (`kf.byte`)
 are fitted to one H200 job. The `mma.sync` rates are those of the sm_90 tile table, measured on an H100 (NOTES-20). The
@@ -6968,6 +6988,16 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   creation with `NOT_SUPPORTED`; an emulated plan on a foreign architecture no longer reports `CUDA_ERROR`.
 - Tests: `host_devices`, `device_kernel_sites`, `device_status`, `device_status_eager`; `tools/device_status_check.sh`
   (three builds on the 4090: native, PTX-only, foreign architecture).
+
+## v1.23 (§6c.11 the predicted B200 table; host API 22, issue 109; calibration format 2 unchanged; no semantic, layout, launch, pack-format or TLA+ change)
+
+- Host API 18 to 21 are kept for the hardware GEMM mode (issue 75).
+- `IMD_PERF_MARK_PREDICTED` (16): a table whose version text starts with `predicted`. No struct grows.
+- The `sm90` class may have the encode form alone: `sm90.wave = sm90.wave_k = 0` with `sm90.slot > 0`. KL is then priced
+  with the encode terms and K4 with the `k4_*` classes under the reference rules. Python: `Calibration.has_sm90_encode`.
+- The shipped predicted table `src/host/calib/b200_sm100_predicted.calib`; `imd_perf_calib_for_device` returns it for
+  compute capability 10.0. Every other card's table and every prediction made with it are bit for bit as before
+  (`tools/decision_ident.sh`: only the synthetic B200's lines change).
 
 ## v1.22 (§6c.11 the H100 / H200 time model; host API 17, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
 

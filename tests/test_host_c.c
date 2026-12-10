@@ -815,6 +815,23 @@ int main(void) {
       CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
       CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
       CHECK(imd_perf_marks(NULL, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+      /* host API 22 (issue 109): compute capability 10.0 takes the predicted B200 table: the encode form alone */
+      CHECK(IMD_PERF_MARK_PREDICTED == 16 && IMD_HOST_API_VERSION >= 22);
+      card.cc_major = 10, card.sm_count = 148;
+      strcpy(card.name, "NVIDIA B200");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
+            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_PREDICTED) && strcmp(hc.gpu, "NVIDIA B200") == 0 &&
+            hc.sm_count == 148 && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] == 0 &&
+            hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 2] > 0);
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS &&
+            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_PREDICTED));
+      card.cc_minor = 3;  /* B300: no table of its own */
+      strcpy(card.name, "NVIDIA B300");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_OTHER_CARD &&
+            strcmp(hc.gpu, "NVIDIA GeForce RTX 4090") == 0);
+      card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
+      strcpy(card.name, "NVIDIA H200");
+      CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
       CHECK(imd_perf_marks(NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
       CHECK(imd_perf_calib_for_device(NULL, &hc, &mk) == IMD_STATUS_INVALID_VALUE &&
             imd_perf_calib_for_device(&card, NULL, &mk) == IMD_STATUS_INVALID_VALUE);

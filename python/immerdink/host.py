@@ -40,7 +40,7 @@ __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "work
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
            "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
 
-API_VERSION = 17  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required)
+API_VERSION = 22  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required)
 # Pack formats (DESIGN v1.13 §4b, host API 9): the format of a pack is that of its k (2 iff
 # k > 96); PACK_FORMAT is the newest format the library writes.
 PACK_FORMAT_A16, PACK_FORMAT_A64 = 1, 2
@@ -65,7 +65,8 @@ PERF_CLASSES = ["k0", "kf", "kl", "pack", "k4_128x256", "k4_128x128", "k4_64x128
 PERF_CLASS_SM90, _SM90 = 15, "sm90"
 _PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90}
 PERF_SM90_PARAMS = ("wave", "wave_k", "slot", "slot_mod", "reread")  # its sixth slot is warm.kl_drop's
-PERF_MARKS = {"APPROXIMATE": 1, "OTHER_CARD": 2, "OTHER_KERNELS": 4, "NOT_MEASURED": 8}
+PERF_MARKS = {"APPROXIMATE": 1, "OTHER_CARD": 2, "OTHER_KERNELS": 4, "NOT_MEASURED": 8,
+              "PREDICTED": 16}  # PREDICTED: host API 22 (issue 109)
 PERF_PHASES = ["K0 vec", "KF fused", "KL A", "KL B", "K2 pack A", "K3 pack B", "K4 gemm",
                "K5 crt", "DIRECT", "K5 beta-only", "call", "pack prep", "pack KL"]
 _PERF_MAX_PARAMS, _PERF_PARAM_CAPACITY, _PERF_MAX_PHASES = 6, 96, 16
@@ -845,8 +846,9 @@ class Calibration:
     def for_device(cls, cc, sm_count, name, lib=None):
         """Host API 17: (calibration, marks), the shipped table for a card (imd_perf_calib_for_device,
         CUDA-free): for compute capability (9, 0) the H100 table if name is "NVIDIA H100 80GB HBM3",
-        else the H200 table; any other card the default one. marks: a
-        frozenset of PERF_MARKS names ("APPROXIMATE", "OTHER_CARD", "OTHER_KERNELS")."""
+        else the H200 table; (10, 0) the predicted B200 table (host API 22); any other card the
+        default one. marks: a frozenset of PERF_MARKS names ("APPROXIMATE", "OTHER_CARD",
+        "OTHER_KERNELS", "PREDICTED")."""
         h = load(lib) if not isinstance(lib, HostLibrary) else lib
         d = _DeviceClass(C.sizeof(_DeviceClass), int(cc[0]), int(cc[1]), int(sm_count), 0, 0, 0,
                          name.encode())
@@ -913,7 +915,7 @@ class Calibration:
         out.update(self.warm)
         out.update(self.bands)
         out["rank.tie_ratio"] = r.tie_ratio
-        if self.has_sm90:
+        if self.has_sm90_encode:
             out[f"{_SM90}.kernels"] = r.sm90_kernels
         return out
 
@@ -921,6 +923,13 @@ class Calibration:
     def has_sm90(self):
         """Host API 17: the calibration describes the H100 / H200 kernels (DESIGN §6c.11)."""
         return self._raw.param[PERF_CLASS_SM90 * _PERF_MAX_PARAMS + 1] > 0
+
+    @property
+    def has_sm90_encode(self):
+        """Host API 22: the calibration has the sm90 class's keys and prices KL with its encode form:
+        every H100 / H200 table, and a table with sm90.wave = sm90.wave_k = 0 (encode only: the
+        predicted B200 table, issue 109)."""
+        return self._raw.param[PERF_CLASS_SM90 * _PERF_MAX_PARAMS + 2] > 0
 
     @property
     def kernels(self):
@@ -957,7 +966,7 @@ class Calibration:
         out = {f"band.call_{n}": tuple(r.band_call[i]) for i, n in
                enumerate(("small", "mid", "large"))}
         out.update({f"band.{c}": tuple(r.band_class[i]) for i, c in enumerate(PERF_CLASSES)})
-        if self.has_sm90:
+        if self.has_sm90_encode:
             out[f"band.{_SM90}"] = tuple(r.band_class[PERF_CLASS_SM90])
         return out
 
@@ -989,7 +998,7 @@ class Calibration:
                 key = f"{PERF_CLASSES[cl]}.{name}"
                 if name is not None and (self._raw.format == 2 or key not in FORMAT2_PARAMS):
                     out[key] = self._raw.param[cl * _PERF_MAX_PARAMS + j]
-        if self.has_sm90:
+        if self.has_sm90_encode:
             for j, name in enumerate(PERF_SM90_PARAMS):
                 out[f"{_SM90}.{name}"] = self._raw.param[PERF_CLASS_SM90 * _PERF_MAX_PARAMS + j]
         return out
