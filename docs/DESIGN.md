@@ -4603,8 +4603,11 @@ not the 4090's at 128 SMs, so the library ships a table derived from the H200 ta
   central: 7.7 TB/s datasheet at H200's achieved fraction, 1.60x). The other rates of the encode, KF, K4 and K5 classes are
   scaled by one factor per class, fitted so that the library's phase times on ten reference shapes match plan-v2's B200
   prediction for this configuration; pack, DIRECT and beta take the SM-count-and-clock ratio; launch costs are kept;
-  power and cache models are off. The bands are plan-v2's spread over its parameter ranges, widened by the fit's residuals:
-  calls 0.76-2.55.
+  power and cache models are off. Four inputs come from public B200 measurements (gathered and cross-checked on
+  2026-12-10): the legacy `mma.sync` INT8 rate per SM and clock is about 0.8 of Hopper's (0.77-0.84); long tensor-heavy
+  runs hold 1.35-1.55 GHz (the clock range's low end; 1.86 GHz stays central for this quarter-rate path); streaming HBM
+  reaches 6.6-6.9 TB/s (the bandwidth range's high end; 5.6 TB/s stays central); `l2_bytes` is the 132,644,864 bytes a
+  B200 reports. The bands are plan-v2's spread over these ranges, widened by the fit's residuals: calls 0.74-1.61.
 - **Marks.** The version text starts with `predicted`, which sets `IMD_PERF_MARK_PREDICTED` (16) on the table and every
   prediction made with it, beside `APPROXIMATE`. Another 10.0 card (a GB200, say) gets the same table marked `OTHER_CARD`;
   B300 (10.3) gets the default table. The first B200 measurement replaces the whole table.
