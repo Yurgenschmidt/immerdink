@@ -49,20 +49,29 @@ def evaluate(samples, calib, lib=None):
     """Per sample: (label, measured s, predicted s, flops, [(phase, measured s, predicted s,
     class)], case, lo s, hi s), the prediction from the C library (imd_perf_predict with
     `calib`)."""
-    if calib is not None and calib.has_sm90:
-        raise ValueError("perf_validate compares one phase per name; a calibration with the sm90 "
-                         "class can have two K4 phases (DESIGN §6c.11)")
     rows = []
     for s in samples:
         p = s.again(calib)
         # v1.17: a --l2 flush record's phases are REPEAT state (imd_bench flushes before the
         # timed calls only); its total is COLD (v1.18: CLEAN)
         pp = s.again(calib, "REPEAT") if "l2=flush" in s.label else p
-        ph = [(q.name, s.measured[q.name], q.time_s, q.cls) for q in pp.phases
-              if q.name in s.measured]
+        ph = merged_phases(pp, s.measured)
         rows.append((s.label, s.timed_s, p.time_s, p.flops_eq, ph, s.case, p.time_lo_s,
                      p.time_hi_s))
     return rows
+
+
+def merged_phases(pred, measured):
+    """[(name, measured s, predicted s, class)] per measured phase name. Two predicted phases
+    of one name (a Hopper call: the K4 launches wgmma serves and those it does not, DESIGN
+    §6c.11) are added up, under the class of the larger."""
+    acc = {}
+    for q in pred.phases:
+        if q.name not in measured:
+            continue
+        t, cls, big = acc.get(q.name, (0.0, q.cls, -1.0))
+        acc[q.name] = (t + q.time_s, q.cls if q.time_s > big else cls, max(big, q.time_s))
+    return [(n, measured[n], t, cls) for n, (t, cls, _) in acc.items()]
 
 
 def pair_report(records, calib, lib=None):
@@ -159,6 +168,8 @@ def band_values(rows, lo_q=10, hi_q=90, min_n=5):
     out = {k: band(calls[i], pooled) for i, k in enumerate(BAND_KEYS)}
     for cls in host.PERF_CLASSES:
         out[f"band.{cls}"] = (1.0, 1.0) if cls == "call" else band(phases.get(cls, []), pooled_ph)
+    if "sm90" in phases:  # DESIGN §6c.11: only a calibration with the class has the key
+        out["band.sm90"] = band(phases["sm90"], pooled_ph)
     return out
 
 

@@ -26,8 +26,9 @@ Needs: the CUDA toolkit and CUTLASS (the bench build, as tools/calibrate.sh), Py
 the fit (IMMERDINK_PYTHON, default $IMMERDINK_ENV/bin/python3), and an idle GPU: the sweeps wait
 for the quiet gate and take the shared GPU lock. GPU time on an RTX 4090: about 12 min for the
 calibration sweep, about 1 for the cache sweep, a few with --validate. Never changes clocks.
-Compute capability 9.0 is refused for now: its sm90 class is not made by bench/perf_fit.py yet
-(planned; until then H100 / H200 keep the shipped tables).
+On compute capability 9.0 (H100, H200) it also runs bench/sweep_calib_sm90.txt, and with --validate
+bench/sweep_perf_validate_sm90.txt, and the table gets the sm90 class (the wgmma GEMM and the KL
+encode, DESIGN §6c.11); like the shipped H100 / H200 tables it carries the APPROXIMATE mark.
 """
 import argparse
 import datetime
@@ -91,10 +92,6 @@ def main():
 
     # Everything that can be refused is refused before any GPU time is spent.
     name, cc = card()
-    if cc == (9, 0):
-        die(f"{name} (compute capability 9.0) runs the sm90 kernels, whose class "
-            "bench/perf_fit.py does not make yet (DESIGN §6c.11, §6c.12; planned); until then it "
-            "keeps the shipped H100 / H200 tables")
     if cc < (8, 0):
         die(f"{name}: compute capability {cc[0]}.{cc[1]} is not supported (8.0 or newer)")
     want = tree_kernels(cc)
@@ -127,6 +124,8 @@ def main():
         cmd.append("--validate")
     if not a.sustained:
         cmd.append("--no-sustained")
+    if cc == (9, 0):  # DESIGN §6c.12: the sm90 class (H100 / H200)
+        cmd.append("--sm90")
     print("immerdink-calibrate: " + " ".join(cmd), flush=True)
     rc = subprocess.run(cmd, env=env).returncode
     try:
@@ -141,9 +140,11 @@ def main():
             die(f"the table does not load: {e}", 1)
         ex = cal.extra
         if (ex.get("kernels") != want or ex.get("cc") != f"{cc[0]}.{cc[1]}" or
-                ex.get("scope") != "full" or cal.meta["gpu"] != name):
+                ex.get("scope") != "full" or cal.meta["gpu"] != name or
+                cal.has_sm90 != (cc == (9, 0))):
             die(f"the table is not this card's: {cal.meta['gpu']}, cc {ex.get('cc')}, kernels "
-                f"{ex.get('kernels')} (this card: {name}, cc {cc[0]}.{cc[1]}, kernels {want})", 1)
+                f"{ex.get('kernels')}, sm90 class {cal.has_sm90} (this card: {name}, cc "
+                f"{cc[0]}.{cc[1]}, kernels {want})", 1)
         if store is not None:
             slug = re.sub(r"[^A-Za-z0-9]+", "_", cal.meta["gpu"]).strip("_")
             final = os.path.join(store, f"{slug}-sm{cal.meta['sm_count']}-k{want}-{stamp}.calib")

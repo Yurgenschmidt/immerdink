@@ -201,7 +201,8 @@ CLOCK_BOUND = {
     # DRAM bytes); v1.20: kl slot 4 is kl.chain (clock-bound, the busiest SM's steps)
     "k0": (2,), "kf": (2, 3, 5), "kl": (2, 3, 4), "pack": (2, 4),  # not wave (slot 5): memory latency
     "k4_128x256": (0, 1, 2, 3, 5), "k4_128x128": (0, 1, 2, 3, 5), "k4_64x128": (0, 1, 2, 3, 5),
-    "k4_64x64": (0, 1, 2, 3, 5), "k5": (2, 3), "direct": (2, 3), "beta": (2,), "call": ()}
+    "k4_64x64": (0, 1, 2, 3, 5), "k5": (2, 3), "direct": (2, 3), "beta": (2,), "call": (),
+    "sm90": ()}  # DESIGN §6c.11: the H100 / H200 class has no clock term
 
 
 def record_clock(rec):
@@ -340,9 +341,10 @@ def phase_rows(samples, fref=0.0):
     fitted parameters are the reference clock's (DESIGN §6c.1)."""
     rows = {}
     for s in samples:
+        names = [p.name for p in s.pred.phases]
         for p in s.pred.phases:
-            if p.cls == CALL or p.name not in s.measured:
-                continue
+            if p.cls == CALL or p.name not in s.measured or names.count(p.name) > 1:
+                continue  # a shared name (Hopper: wgmma and mma.sync K4) cannot be split
             t = s.measured[p.name]
             if t <= 0:
                 continue
@@ -521,6 +523,43 @@ def fit_k4(X, t, byte_col, rates=None, T=None):
     return best, best_err
 
 
+SM90_NAMES = ("wave", "wave_k", "slot", "slot_mod", "reread")  # perf.cpp kSm90Names order
+SM90_GEMM, SM90_ENCODE, SM90_DIRECT = (0, 1), (2, 3, 4, 5), 5  # x slots; 5: direct re-read bytes
+
+
+def fit_sm90(data, verbose=True, worst=0):
+    """DESIGN §6c.11 / §6c.12: the sm90 class from its phases' features (the library's own,
+    under a seed with the class). GEMM launches served by wgmma: waves x (wave + wave_k k_c),
+    x = (waves, waves k_c); encodes (KL with fused_large): slots x (slot + slot_mod g) + reread
+    x (gathered re-read slots) + kl.l2byte x (directly loaded re-read bytes), x[2..5]. Two
+    exact NNLS fits of the relative error, like every class. Returns ({key: ns per unit},
+    report rows); exits if wave_k or slot comes out 0 (the parser needs them > 0: the sweep
+    lacked K chunks of several lengths or encodes)."""
+    X = np.array([d[0] for d in data])
+    t = np.array([d[1] for d in data])
+    gemm = (X[:, SM90_GEMM[0]] > 0) | (X[:, SM90_GEMM[1]] > 0)
+    th = np.zeros(X.shape[1])
+    rep = []
+    for part, sel, cols in (("sm90 gemm", gemm, SM90_GEMM), ("sm90 encode", ~gemm, SM90_ENCODE)):
+        if sel.sum() == 0:
+            sys.exit(f"the sm90 fit: no {part} phases in the records")
+        th[list(cols)] = nnls_relative(X[sel][:, cols], t[sel])
+        pred = X[sel][:, cols] @ th[list(cols)]
+        err = np.abs(pred - t[sel]) / t[sel]
+        rep.append((part, int(sel.sum()), float(np.median(err)), float(np.percentile(err, 90))))
+        if worst:
+            labs = [d[2] for d, s in zip(data, sel) if s]
+            for i in np.argsort(-err)[:worst]:
+                print(f"    {part:<11} {100 * (pred[i] - t[sel][i]) / t[sel][i]:+7.1f}%  "
+                      f"{1e3 * t[sel][i]:9.4f} ms  {labs[i]}")
+    if not (th[1] > 0 and th[2] > 0):
+        sys.exit(f"the sm90 fit gave wave_k {th[1]:g} and slot {th[2]:g} s per unit; both must be "
+                 "> 0 (the sweep needs GEMMs of several K chunk lengths and long encodes)")
+    out = {f"sm90.{n}": float(th[j]) * 1e9 for j, n in enumerate(SM90_NAMES)}
+    out["kl.l2byte"] = float(th[SM90_DIRECT]) * 1e9  # the class's direct re-read rate (§6c.11)
+    return out, rep
+
+
 def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fref=0.0,
         drop=(), kl_chain=False):
     """drop: parameter keys forced to 0 (e.g. the v1.10 chain features, for an A/B). kl_chain
@@ -592,6 +631,10 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
         for n in names[cls]:
             if n and f"{cls}.{n}" not in params and cls != CALL:
                 params[f"{cls}.{n}"] = 0.0
+    if rows.get("sm90"):  # DESIGN §6c.11 / §6c.12: the H100 / H200 encode and GEMM
+        th, rep = fit_sm90(rows["sm90"], verbose, worst)
+        params.update(th)
+        report.extend(rep)
     params["beta.launch"] = params.get("k5.launch", 0.0)
     params["beta.byte"] = params.get("k5.byte", 0.0)
     # The call term: (t_timed - the C model's phases with these parameters, call term 0) on
@@ -1151,11 +1194,16 @@ def fit_kl_drop(samples, cal0, names, fref=0.0, grid=None, verbose=True):
     return best[1]
 
 
+def hopper_records(ok):
+    """The records are of compute capability 9.0 (device_cc 90): the H100 / H200 kernels."""
+    return {int(r["device_cc"]) for r in ok if r.get("device_cc")} == {90}
+
+
 def user_table_keys(ok, gpu, sms, lib):
     """Host API 22 (DESIGN §6c.12): the keys of a table made by a user, from the records: cc
     (device_cc), kernels (this host library's number for that cc), library (the records'
     commit), scope full; and "_peaks", the peaks of the shipped table measured on this card
-    ({} if there is none). Exits for compute capability 9.0: this fit has no sm90 class."""
+    ({} if there is none). Compute capability 9.0: the fit makes the sm90 class (main)."""
     ccs = {int(r["device_cc"]) for r in ok if r.get("device_cc")}
     if len(ccs) != 1:
         sys.exit(f"--user-table: the records need one device_cc, have {sorted(ccs)}")
@@ -1163,10 +1211,6 @@ def user_table_keys(ok, gpu, sms, lib):
     kern = host.perf_kernels_id(cc, lib)
     if kern == 0:
         sys.exit(f"--user-table: compute capability {cc[0]}.{cc[1]} is not supported")
-    if cc == (9, 0):
-        sys.exit("--user-table: compute capability 9.0 runs the sm90 kernels, whose class this "
-                 "fit does not make yet (DESIGN §6c.11, §6c.12; planned); keep the shipped H100 / "
-                 "H200 tables until then")
     commits = {r.get("commit") for r in ok if r.get("commit")}
     if len(commits) != 1:
         sys.exit(f"--user-table: the records need one commit, have {sorted(commits)}")
@@ -1365,6 +1409,13 @@ def main(argv=None):
               ", ".join(f"{n} {extra['kernel.' + n][0]}" for n in
                         ("k0", "kf16", "kf4", "kl8", "kl4", "pack", "k5_n14_e4", "k5b_n14")))
     params0 = base_params(a.lib) if extra is not None else host.Calibration.default(a.lib).params
+    if hopper_records(ok):  # DESIGN §6c.12: the class makes the library use the H100 / H200 rules
+        if extra is None:
+            ap.error("records of compute capability 9.0 need calibration format 2 (the sm90 class)")
+        base, _ = host.Calibration.for_device((9, 0), sms, gpu, a.lib)
+        params0 = dict(params0, **{k: v for k, v in base.params.items() if k.startswith("sm90.")})
+        extra.update({"sm90.kernels": host.perf_kernels_id((9, 0), a.lib), "band.sm90": (1.0, 1.0)})
+        print(f"compute capability 9.0: the sm90 class (seeded from the shipped {base.meta['gpu']} table)")
     if a.kl_chain:
         if extra is None:
             ap.error("--kl-chain needs calibration format 2")

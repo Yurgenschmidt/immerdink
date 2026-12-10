@@ -4751,11 +4751,33 @@ kernel number.
 - **Nothing half made is ever chosen**: the table is written under a temporary name that does not end in `.calib` and is
   linked to its final name only when every step, `--validate` included, has succeeded; an existing file is never
   replaced.
-- **What is refused before any GPU time:** compute capability 9.0 **for now** (its `sm90` class is not made by
-  `bench/perf_fit.py` yet, §6c.11: the shipped H100 / H200 tables were fitted by hand; making them with this command
-  is planned, and until then those cards keep the shipped tables) or below 8.0, and a `--lib` (the host
-  library that will load the table) whose kernel number for this card is not the tree's. After the fit, a table whose
-  `gpu`, `cc`, `kernels` or `scope` is not this card's is not stored.
+- **What is refused before any GPU time:** compute capability below 8.0, and a `--lib` (the host library that will
+  load the table) whose kernel number for this card is not the tree's. After the fit, a table whose `gpu`, `cc`,
+  `kernels` or `scope` is not this card's, or that lacks the `sm90` class on 9.0 (has it elsewhere), is not stored.
+- **H100 / H200 (compute capability 9.0).** `tools/calibrate.sh --sm90` (the command passes it on 9.0) also runs
+  `bench/sweep_calib_sm90.txt` after the standard sweep, and with `--validate` `bench/sweep_perf_validate_sm90.txt`
+  after the standard hold-out. `bench/perf_fit.py`, given records of compute capability 9.0 only, seeds the fit with
+  the shipped H100 / H200 table's `sm90` rates (they decide nothing in the features: which launches `wgmma` serves and
+  which encodes are `fused_large` follow the plan and the occupancy, not the rates), fits every other class as on any
+  card, and fits the `sm90` class in two exact NNLS fits of the relative error, on the library's own features (§6c.11):
+  the GEMM launches `wgmma` serves (`wave`, `wave_k`) and the KL encodes (`slot`, `slot_mod`, `reread`, and `kl.l2byte`
+  for the re-reads of an operand loaded directly). A call with both a `wgmma` and an `mma.sync` GEMM has one measured
+  time for two phases of one name: the fit leaves both out, and `bench/perf_validate.py` compares their sum. The fit
+  refuses (no table) if `wave_k` or `slot` comes out 0. `--validate` writes `band.sm90`.
+  - The Hopper sweeps are the cases the shipped H100 table was checked on (H100 job 16834940: the H200 fit shapes and
+    an H100 row-length sweep as the fit, the blind ehrenfest-like calls as the hold-out), each operand dense in its
+    memory order: imd_bench takes no strides. The library's `sm90` features of every converted case equal the
+    original's (checked offline), except five plain GEMMs of the fit, whose K was made 9/8 times longer to keep them out
+    of `bench/sweep_perf_validate.txt`; two fit cases with the GEMM view of a hold-out case were left out.
+  - **Checked offline** (records of H100 job 16834940, the fit on its 72 known calls, hold-out its 37 blind calls of
+    1 ms or more): the refit `sm90` class, other rates the shipped table's, gives a median error of 4.5 % and a 90th
+    percentile of 16.0 %, against 8.6 % and 19.4 % for the shipped H100 table. Making a table on an H100 with the
+    command is checked once on PACE before it is recommended (targets fixed before the run: median 5 %, 90th
+    percentile 15 % on calls of 1 ms or more, and no worse than the shipped H100 table on the same hold-out).
+  - The model's known Hopper limits stay (a refit changes rates, not formulas; §6c.11): gathered operands encode 1.4
+    to 1.9 times their prediction, rings and the large QZ reads take 1.25 to 1.5 times theirs in the GEMM. Every table
+    with the class keeps the `APPROXIMATE` mark. No IMD_HWGEMM (`hw_*`) keys are made: the shipped H100 / H200 tables
+    have none either.
 - Needs the CUDA toolkit and CUTLASS (the bench build), Python with numpy (`IMMERDINK_PYTHON`, default
   `$IMMERDINK_ENV/bin/python3`) and an idle GPU (the quiet gate and the shared GPU lock of `tools/run_bench.sh`). It
   never changes clocks. GPU time on an RTX 4090: about 12 minutes for the calibration sweep and about 1 for the cache
@@ -4768,7 +4790,9 @@ kernel number.
 **Tests.** `host_perf` and `host_c_api`: the keys' grammar (both or neither, the `sm90` rule, values, too long), the
 round trip, the marks, `imd_perf_kernels_id`, and the lookup on temporary directories (chosen, each skip reason, dates,
 `""`, NULL with and without the environment variable, a missing directory, a FIFO, a smaller struct). The command's
-storing, refusals and clean-up were checked by hand with a stub `calibrate.sh` (`IMMERDINK_CALIBRATE_SH`).
+storing, refusals and clean-up were checked by hand with a stub `calibrate.sh` (`IMMERDINK_CALIBRATE_SH`), on 9.0
+with a stand-in `nvidia-smi`. `bench_perf_fit_sm90`: phase times made by the library under the shipped H100 table fit
+back to its `sm90` rates (relative 1e-6); a shared phase name is not fitted and is summed by `perf_validate`.
 
 ## 6e. Hot-path planner queries from Python [v1.11]
 
@@ -7365,3 +7389,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - `tools/immerdink-calibrate`; `tools/calibrate.sh --no-sustained` and `IMMERDINK_PYTHON`; `bench/perf_fit.py
   --user-table` and `--date`.
 - The shipped tables, `imd_perf_calib_for_device` and the marks of every calibration without the new keys are unchanged.
+- Added later, without a new host API number: H100 / H200 tables made by users. `bench/perf_fit.py` fits the `sm90`
+  class from records of compute capability 9.0; `bench/perf_validate.py` compares a Hopper call (two phases of one name
+  added up) and writes `band.sm90`; `tools/calibrate.sh --sm90`; `bench/sweep_calib_sm90.txt`,
+  `bench/sweep_perf_validate_sm90.txt`; `tools/immerdink-calibrate` no longer refuses 9.0. No library change.
