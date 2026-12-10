@@ -21,6 +21,12 @@
 // stand for rows 2g and 2g + 1 (one 16-byte shared load gives both); the epilogue maps them back.
 // XOR terms spread 8 or 16 consecutive lanes over different banks.
 //
+// Persistent mode (issue 75 J2, hook imd_test_set_hw_k8_ps, off by default): one wave of blocks, each walking
+// the tiles x, x + G, x + 2G, ... of the same virtual grid (strip order, padding blocks skipped). At a tile's end
+// thread 0 writes the next tile and its operand offsets to shared memory, the block issues that tile's first
+// ST - 1 copies, and only then stores the finished tile's C: the stores and the next loads overlap, and no block
+// starts cold. Each tile's arithmetic is the same code, so the bits are the same.
+//
 // IMD_K8_EMU: the CPU check (immerdink-eval analysis/20261209-k8/emu_k8.cpp) defines it and
 // supplies namespace k8's primitives itself (each GPU thread a fiber, every shared access and copy
 // checked); only HwK8's device code is compiled then.
@@ -108,7 +114,8 @@ struct HwK8 {
   static constexpr int KH = IK / 4, GR = 16 / IK;   // h per thread and mma row; groups per step
   static constexpr int STAGE = (TM + TN) * 16;      // one ring buffer, in doubles
   static constexpr int kOff = ST * STAGE;           // A's and B's offsets for this lambda (2 x int64)
-  static constexpr int kSmemBytes = (kOff + 2) * 8;
+  static constexpr int kTile = kOff + 2;            // persistent: the tile's cx, cy, cz (cz < 0: none); walk r, z
+  static constexpr int kSmemBytes = (kOff + 7) * 8;
   static_assert(TM == 64 || TM == 128, "the 64x128 and 128x128 tiles");
 
   struct Params {
@@ -127,12 +134,49 @@ struct HwK8 {
     int tiles_n, lg_strip;              // column tiles; the strip width (log2, hw_order.cuh)
     double alpha, beta;
     bool vec2;                          // columns (j, j + 1), j even, are neighbours in C
+    int gx, gxy, nb, G;                 // persistent: the virtual grid (x, x * y, z) and the blocks launched
   };
 
-  // The tile of this block (HwTileOrder::get_tile_offset, from the special registers each time)
-  IMD_K8_DV static int m0(const Params& p) { return p.i0 + (k8::cx_() >> p.lg_strip) * TM; }
-  IMD_K8_DV static int n0(const Params& p) {
-    return p.j0 + ((k8::cy_() << p.lg_strip) + (k8::cx_() & ((1 << p.lg_strip) - 1))) * TN;
+  // The tile (HwTileOrder::get_tile_offset) of virtual block (cx, cy): read again where needed, from the special
+  // registers (one block per tile) or from shared memory (persistent), so nothing holds a register through the loop.
+  template <bool PS> IMD_K8_DV static int tcx() {
+    if constexpr (PS) return static_cast<int>(k8::lds64(kTile)); else return k8::cx_();
+  }
+  template <bool PS> IMD_K8_DV static int tcy() {
+    if constexpr (PS) return static_cast<int>(k8::lds64(kTile + 1)); else return k8::cy_();
+  }
+  template <bool PS> IMD_K8_DV static int tcz() {
+    if constexpr (PS) return static_cast<int>(k8::lds64(kTile + 2)); else return k8::cz_();
+  }
+  IMD_K8_DV static int m0c(const Params& p, int cx) { return p.i0 + (cx >> p.lg_strip) * TM; }
+  IMD_K8_DV static int n0c(const Params& p, int cx, int cy) {
+    return p.j0 + ((cy << p.lg_strip) + (cx & ((1 << p.lg_strip) - 1))) * TN;
+  }
+  IMD_K8_DV static bool pad(const Params& p, int cx, int cy) {  // a padding block of the last strip
+    return (cy << p.lg_strip) + (cx & ((1 << p.lg_strip) - 1)) >= p.tiles_n;
+  }
+  // Persistent, thread 0: from walk position (r, z) (r < gx gy, 32-bit), the first real tile at or after it; writes the
+  // tile (cz = -1: none left), the walk and this lambda's operand offsets. 32-bit divisions only (no call).
+  IMD_K8_DV static void walk(const Params& p, int r, int z) {
+    int cx = 0, cy = 0;
+    for (;; r += p.G) {
+      if (r >= p.gxy) { const int q = r / p.gxy; z += q, r -= q * p.gxy; }
+      if (z >= p.nb) break;
+      cy = r / p.gx, cx = r - cy * p.gx;
+      if (!pad(p, cx, cy)) break;
+    }
+    const bool none = z >= p.nb;
+    k8::sts64(kTile, cx), k8::sts64(kTile + 1, cy), k8::sts64(kTile + 2, none ? -1 : z);
+    k8::sts64(kTile + 3, r), k8::sts64(kTile + 4, z);
+    if (!none) {  // the host sends only calls without shared batches (a_shared = b_shared = 0): no 64-bit modulo
+      const int64_t lam = p.z0 + z;
+      k8::sts64(kOff, p.a_bat ? p.a_bat[lam] : lam * p.a_bs);
+      k8::sts64(kOff + 1, p.b_bat ? p.b_bat[lam] : lam * p.b_bs);
+    }
+  }
+  IMD_K8_DV static void offsets(const Params& p, int64_t lam) {  // thread 0: this lambda's operand offsets
+    k8::sts64(kOff, p.a_bat ? p.a_bat[lam] : (p.a_shared ? lam % p.a_shared : lam) * p.a_bs);
+    k8::sts64(kOff + 1, p.b_bat ? p.b_bat[lam] : (p.b_shared ? lam % p.b_shared : lam) * p.b_bs);
   }
 
   // Position (in doubles) of row r, depth h (0..15) in one operand's part of a buffer; X = its rows.
@@ -210,10 +254,10 @@ struct HwK8 {
   }
 
   // acc[nj][mi][2x + f]: mma row 8x + g (A F: row 2g + x), column 2t + f of mma tile (mi, nj).
-  IMD_K8_DV static void store(const Params& p, const double (&acc)[NJ][MI][4], int64_t lam) {
+  IMD_K8_DV static void store(const Params& p, const double (&acc)[NJ][MI][4], int cx, int cy, int64_t lam) {
     const int tid = k8::tid_(), g = tid >> 2 & 7, t = tid & 3, w = tid >> 5;
     const int wm = w % (TM / WM), wn = w / (TM / WM);
-    const int i0 = m0(p) + wm * WM, j0 = n0(p) + wn * WN;
+    const int i0 = m0c(p, cx) + wm * WM, j0 = n0c(p, cx, cy) + wn * WN;
     const int64_t cb = p.c_bat ? p.c_bat[lam] : (lam - p.c_lam0) * p.c_bs;
 #pragma unroll
     for (int mi = 0; mi < MI; ++mi)
@@ -244,36 +288,37 @@ struct HwK8 {
       }
   }
 
-  IMD_K8_DV static void run(const Params& p) {
-    if ((k8::cy_() << p.lg_strip) + (k8::cx_() & ((1 << p.lg_strip) - 1)) >= p.tiles_n) return;
+  template <bool PS> IMD_K8_DV static void run(const Params& p) {
+    if constexpr (!PS) {
+      if (pad(p, k8::cx_(), k8::cy_())) return;
+    }
     // The operands' offsets for this lambda, found once (a table load, a 64-bit modulo: a call) and kept in shared
     // memory, read by every step's copies: neither the call nor 4 more registers in the loop (k8 job 16885250:
     // the call in the loop cost 14 % per clock).
     if (k8::tid_() == 0) {
-      const int64_t lam = p.z0 + k8::cz_();
-      k8::sts64(kOff, p.a_bat ? p.a_bat[lam] : (p.a_shared ? lam % p.a_shared : lam) * p.a_bs);
-      k8::sts64(kOff + 1, p.b_bat ? p.b_bat[lam] : (p.b_shared ? lam % p.b_shared : lam) * p.b_bs);
+      if constexpr (PS) walk(p, k8::cx_(), 0);
+      else offsets(p, p.z0 + k8::cz_());
     }
     k8::sync();
+    if constexpr (PS) {
+      if (tcz<PS>() < 0) return;  // more blocks than tiles
+    }
     int wr = 0, sf = 0;  // ring offset written next; step fetched next
     const auto fetch_step = [&] {
       if (sf < p.steps) {
-        fetch<AK, TM>(wr, p.A + k8::lds64(kOff), p.lda, p.va, m0(p), p.m, p.k, sf);
-        fetch<BK, TN>(wr + 16 * TM, p.B + k8::lds64(kOff + 1), p.ldb, p.vb, n0(p), p.n, p.k, sf);
+        const int cx = tcx<PS>(), cy = tcy<PS>();
+        fetch<AK, TM>(wr, p.A + k8::lds64(kOff), p.lda, p.va, m0c(p, cx), p.m, p.k, sf);
+        fetch<BK, TN>(wr + 16 * TM, p.B + k8::lds64(kOff + 1), p.ldb, p.vb, n0c(p, cx, cy), p.n, p.k, sf);
       }
       k8::commit(), ++sf;  // an empty group keeps wait_group's count right
       wr = wr == (ST - 1) * STAGE ? 0 : wr + STAGE;
     };
 #pragma unroll
     for (int s = 0; s < ST - 1; ++s) fetch_step();
-    k8::wait_group<ST - 2>();
-    k8::sync();
 
     const int tid = k8::tid_(), g = tid >> 2 & 7, t = tid & 3, w = tid >> 5;
     const int wm = w % (TM / WM), wn = w / (TM / WM);
     double acc[NJ][MI][4], a[2][MI][2 * KH], b[2][NJ][KH];
-#pragma unroll
-    for (int x = 0; x < NJ * MI * 4; ++x) acc[x / (MI * 4)][x / 4 % MI][x % 4] = 0.0;
     const int wa = wm * WM * (AK ? 16 : 1), wb = 16 * TM + wn * WN * (BK ? 16 : 1);
     int rd = 0;  // ring offset of the buffer being read
     const auto load_group = [&](int c, int u) {
@@ -281,30 +326,56 @@ struct HwK8 {
 #pragma unroll
       for (int nj = 0; nj < NJ; nj += 2) load_b(b[u], nj, rd + wb, IK * c, g, t);
     };
-    load_group(0, 0);
-    fetch_step();  // buffer ST - 1 is still unused
-    for (int s = 0; s < p.steps; ++s) {
+    for (;;) {
+      k8::wait_group<ST - 2>();
+      k8::sync();
 #pragma unroll
-      for (int c = 0; c < GR; ++c) {
-        const int u = c % 2;
-        if (c == GR - 1) {  // the next group is the next step's first: its buffer must have landed
-          k8::wait_group<ST - 2>();
-          k8::sync();  // ... and nobody reads this buffer again
-          rd = rd == (ST - 1) * STAGE ? 0 : rd + STAGE;
-          fetch_step();  // refill the buffer just released
-        }
-        if (s + 1 < p.steps || c + 1 < GR) load_group((c + 1) % GR, 1 - u);
+      for (int x = 0; x < NJ * MI * 4; ++x) acc[x / (MI * 4)][x / 4 % MI][x % 4] = 0.0;
+      load_group(0, 0);
+      fetch_step();  // buffer ST - 1 is still unused
+      for (int s = 0; s < p.steps; ++s) {
 #pragma unroll
-        for (int mi = 0; mi < MI; ++mi)  // the same A fragment for NJ mma in a row
-#pragma unroll
-          for (int x = 0; x < NJ; ++x) {
-            const int nj = mi & 1 ? NJ - 1 - x : x;
-            k8::mma(acc[nj][mi], a[u][mi], b[u][nj]);
+        for (int c = 0; c < GR; ++c) {
+          const int u = c % 2;
+          if (c == GR - 1) {  // the next group is the next step's first: its buffer must have landed
+            k8::wait_group<ST - 2>();
+            k8::sync();  // ... and nobody reads this buffer again
+            rd = rd == (ST - 1) * STAGE ? 0 : rd + STAGE;
+            fetch_step();  // refill the buffer just released
           }
+          if (s + 1 < p.steps || c + 1 < GR) load_group((c + 1) % GR, 1 - u);
+#pragma unroll
+          for (int mi = 0; mi < MI; ++mi)  // the same A fragment for NJ mma in a row
+#pragma unroll
+            for (int x = 0; x < NJ; ++x) {
+              const int nj = mi & 1 ? NJ - 1 - x : x;
+              k8::mma(acc[nj][mi], a[u][mi], b[u][nj]);
+            }
+        }
+      }
+      if constexpr (!PS) {
+        k8::wait_group<0>();
+        store(p, acc, k8::cx_(), k8::cy_(), p.z0 + k8::cz_());
+        return;
+      } else {
+        // Every real copy of this tile has landed (each was waited for before its group was read); the ring and
+        // the tile in shared memory are free once every thread is past its last read of them.
+        const int cx = tcx<PS>(), cy = tcy<PS>(), cz = tcz<PS>();
+        const int wr0 = static_cast<int>(k8::lds64(kTile + 3)), wz0 = static_cast<int>(k8::lds64(kTile + 4));
+        k8::sync();
+        if (tid == 0) walk(p, wr0 + p.G, wz0);
+        k8::sync();
+        const bool more = tcz<PS>() >= 0;
+        wr = 0, sf = 0, rd = 0;
+        if (more) {
+#pragma unroll
+          for (int s = 0; s < ST - 1; ++s) fetch_step();  // the next tile's first copies, in flight during the store
+        }
+        store(p, acc, cx, cy, p.z0 + cz);
+        if (!more) break;
       }
     }
     k8::wait_group<0>();
-    store(p, acc, p.z0 + k8::cz_());
   }
 
 #ifndef IMD_K8_EMU
@@ -314,21 +385,21 @@ struct HwK8 {
 };
 
 #ifndef IMD_K8_EMU
-template <class K>
+template <class K, bool PS = false>
 __global__ void __launch_bounds__(K::kThreads) hw_k8_kernel(typename K::Params p) {
-  K::run(p);
+  K::template run<PS>(p);
 }
 
 template <int TM, bool AK, bool BK>
 cudaError_t HwK8<TM, AK, BK>::occupancy(int32_t* out, int32_t* binary, int32_t* ptx) {
   cudaFuncAttributes a{};
-  cudaError_t e = cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8>);
+  cudaError_t e = cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8, false>);
   if (e != cudaSuccess) return e;
   *binary = a.binaryVersion, *ptx = a.ptxVersion;
-  e = cudaFuncSetAttribute(hw_k8_kernel<HwK8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+  e = cudaFuncSetAttribute(hw_k8_kernel<HwK8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
   int r = 0;
   if (e == cudaSuccess)
-    e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&r, hw_k8_kernel<HwK8>, kThreads, kSmemBytes);
+    e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&r, hw_k8_kernel<HwK8, false>, kThreads, kSmemBytes);
   if (e != cudaSuccess) return e;
   out[0] = r, out[1] = a.numRegs, out[2] = static_cast<int32_t>(a.sharedSizeBytes) + kSmemBytes;
   out[3] = kThreads;
@@ -346,8 +417,28 @@ inline bool hw_k8_vec(const imd::detail::HwOwnOperand& o) {
 template <int TM, bool AK, bool BK>
 imd_status_t HwK8<TM, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaStream_t stream) {
   static const cudaError_t attr = cudaFuncSetAttribute(
-      hw_k8_kernel<HwK8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+      hw_k8_kernel<HwK8, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
   if (attr != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
+  // Persistent (hook hw_k8_ps): one wave of blocks; only without shared batches (no modulo in the walk).
+  // ps_blocks: resident blocks per SM (once per process), times this device's SM count.
+  const bool ps = imd::detail::hw_k8_ps() && c.A.shared == 0 && c.B.shared == 0;
+  int ps_wave = 0;
+  if (ps) {
+    static const int per_sm = [] {
+      int r = 0;
+      if (cudaFuncSetAttribute(hw_k8_kernel<HwK8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) !=
+              cudaSuccess ||
+          cudaOccupancyMaxActiveBlocksPerMultiprocessor(&r, hw_k8_kernel<HwK8, true>, kThreads, kSmemBytes) !=
+              cudaSuccess)
+        return 0;
+      return r;
+    }();
+    int dev = 0, sms = 0;
+    if (per_sm <= 0 || cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+      return IMD_STATUS_CUDA_ERROR;
+    ps_wave = per_sm * sms;
+  }
   Params p{};
   p.A = c.A.base, p.B = c.B.base, p.lda = c.A.ld, p.ldb = c.B.ld;
   p.a_bs = c.A.bstride, p.b_bs = c.B.bstride, p.a_bat = c.A.bat, p.b_bat = c.B.bat;
@@ -373,7 +464,16 @@ imd_status_t HwK8<TM, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaStrea
                                            static_cast<int>((nn + TN - 1) / TN), static_cast<int>(nb));
       p.tiles_n = tiles.n(), p.lg_strip = HwTileOrder::get_log_tile(tiles);
       const dim3 grid = HwTileOrder::get_grid_shape(tiles);
-      hw_k8_kernel<HwK8><<<grid, kThreads, kSmemBytes, stream>>>(p);
+      if (ps) {
+        // the virtual grid: x * y below 2^31 - G (the walk's 32-bit position), every block one tile at most
+        const int64_t gxy = int64_t{grid.x} * grid.y, total = gxy * grid.z;
+        if (gxy + ps_wave >= INT32_MAX) return IMD_STATUS_INVALID_VALUE;
+        p.gx = static_cast<int>(grid.x), p.gxy = static_cast<int>(gxy), p.nb = static_cast<int>(grid.z);
+        p.G = static_cast<int>(total < ps_wave ? total : ps_wave);
+        hw_k8_kernel<HwK8, true><<<p.G, kThreads, kSmemBytes, stream>>>(p);
+      } else {
+        hw_k8_kernel<HwK8, false><<<grid, kThreads, kSmemBytes, stream>>>(p);
+      }
       if (cudaPeekAtLastError() != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
     }
   }

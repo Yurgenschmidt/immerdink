@@ -450,6 +450,10 @@ IMD_API void imd_test_set_hw_own_vec2(int32_t on) { imd::detail::hw_own_vec2() =
 // Step 5 (hwgemm.hpp hw_k8): 1 (default) the m16n8k8 loop for the own kernel's sm_90 128x128 and
 // 64x128 tiles, 0 the CUTLASS m16n8k4 mainloop. Applies to launches from then on.
 IMD_API void imd_test_set_hw_k8(int32_t on) { imd::detail::hw_k8() = on != 0; }
+// Issue 75 J2 (hwgemm.hpp hw_k8_ps): 1 runs the k8 loop persistently, 0 (default) one block per tile.
+IMD_API void imd_test_set_hw_k8_ps(int32_t on) { imd::detail::hw_k8_ps() = on != 0; }
+// Issue 75 J2 (hwgemm.hpp hw_pack_pipe): 1 pipelines the along-rows pack's loads, 0 (default) not.
+IMD_API void imd_test_set_hw_pack_pipe(int32_t on) { imd::detail::hw_pack_pipe() = on != 0; }
 // Step 2 routing (hwgemm.hpp hw_route_kmin): fully affine HWGEMM plans created afterwards with
 // k >= kmin (on the Sm90 family, row-major C, tile 128x128 / 64x128) run through the own kernel;
 // -1: the default (kHwRouteKmin, hw_rules.hpp); -2: never. imd_test_plan_hw_route: whether a plan

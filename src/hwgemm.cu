@@ -136,6 +136,9 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_kernel(HwPackLinear a) {
 // tile to the pack: with 2 batches as the fast index it is 2 x 512, not a 32 x 32 tile of which
 // 1/16 is used. A block keeps its rows and walks up to `per_block` tiles along h, so it divides
 // once. Same values as hw_pack_kernel (a copy), only the access order differs.
+// PIPE (issue 75 J2, hook hw_pack_pipe, off by default): a thread's loads of the next h tile are
+// issued before the barrier and the write-out of the current one, so 2 x kPackTileU loads are in
+// flight instead of kPackTileU (J1: the pack waits on load latency, long scoreboard 55-59 %).
 constexpr int kPackTileU = kHwPackTile / kPackThreads;
 struct HwPackTiled {
   HwPackCall c;
@@ -143,6 +146,7 @@ struct HwPackTiled {
   int64_t dq;                                      // radix * k_hat: from row q to q + 1 in dst
   int32_t lg_tq, lg_th;
 };
+template <bool PIPE>
 __global__ void __launch_bounds__(kPackThreads) hw_pack_rows_kernel(HwPackTiled a) {
   const HwPackCall& c = a.c;
   __shared__ double tile[kHwPackTile + 64];  // tq <= 64 rows of th + 1: no bank conflicts along q
@@ -160,25 +164,31 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_rows_kernel(HwPackTiled 
       const int64_t rho = inner + c.radix * (q0 + rq), lam = rho / c.rows;
       base = c.bat[lam] + c.row[rho - lam * c.rows];
     }
-    const int64_t ht1 = min((hg + 1) * a.per_block, a.h_tiles);
+    const int64_t ht0 = hg * a.per_block, ht1 = min((hg + 1) * a.per_block, a.h_tiles);
     const int64_t q_left = a.Q - q0;
     double* const dst = c.dst + (inner + c.radix * q0) * c.k_hat;
-    for (int64_t ht = hg * a.per_block; ht < ht1; ++ht) {
+    // this thread's kPackTileU values of h tile ht (pad past k)
+    const auto load = [&](int64_t ht, double (&v)[kPackTileU]) {
+      const int64_t h0 = ht << a.lg_th, k_left = c.k - h0;
+#pragma unroll
+      for (int u = 0; u < kPackTileU; ++u) {
+        const int y = (tid + u * kPackThreads) >> a.lg_tq;
+        v[u] = c.pad;
+        if (y < th && y < k_left) v[u] = c.src[base + c.kk[h0 + y]];
+      }
+    };
+    double v[kPackTileU], vn[kPackTileU];
+    if (PIPE && row_in && ht0 < ht1) load(ht0, v);
+    for (int64_t ht = ht0; ht < ht1; ++ht) {
       const int64_t h0 = ht << a.lg_th;
       if (row_in) {
-        const int64_t k_left = c.k - h0;
-        double v[kPackTileU];
-#pragma unroll
-        for (int u = 0; u < kPackTileU; ++u) {
-          const int y = (tid + u * kPackThreads) >> a.lg_tq;
-          v[u] = c.pad;
-          if (y < th && y < k_left) v[u] = c.src[base + c.kk[h0 + y]];
-        }
+        if (!PIPE) load(ht, v);
 #pragma unroll
         for (int u = 0; u < kPackTileU; ++u) {
           const int y = (tid + u * kPackThreads) >> a.lg_tq;
           if (y < th) tile[rq * pitch + y] = v[u];
         }
+        if (PIPE && ht + 1 < ht1) load(ht + 1, vn);  // in flight during the barrier and the write-out
       }
       __syncthreads();
       const int64_t h_left = c.k_hat - h0;
@@ -188,6 +198,10 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_rows_kernel(HwPackTiled 
         if (q < tq && q < q_left && y < h_left) dst[q * a.dq + h0 + y] = tile[q * pitch + y];
       }
       __syncthreads();
+      if (PIPE) {
+#pragma unroll
+        for (int u = 0; u < kPackTileU; ++u) v[u] = vn[u];
+      }
     }
   }
 }
@@ -265,7 +279,7 @@ cudaError_t hw_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) {
     case 3: return versions_of(hw_pack_kernel<kPackU>, binary, ptx);
     case 4: return hw_own_sm80_versions(binary, ptx);
     case 5: return hw_own_sm90_versions(binary, ptx);
-    case 6: return versions_of(hw_pack_rows_kernel, binary, ptx);
+    case 6: return versions_of(hw_pack_rows_kernel<false>, binary, ptx);
     case 7: return versions_of(hw_copy_c_kernel, binary, ptx);
     default: return cudaErrorInvalidValue;
   }
@@ -291,7 +305,7 @@ cudaError_t plain_occupancy(Kernel kernel, int threads, int32_t* out, int32_t* b
 cudaError_t hw_kernel_occupancy(int32_t index, int32_t* out, int32_t* binary, int32_t* ptx) {
   switch (index) {
     case 0: return plain_occupancy(hw_pack_kernel<kPackU>, kPackThreads, out, binary, ptx);
-    case 1: return plain_occupancy(hw_pack_rows_kernel, kPackThreads, out, binary, ptx);
+    case 1: return plain_occupancy(hw_pack_rows_kernel<false>, kPackThreads, out, binary, ptx);
     case 2 + kHw128x128: case 2 + kHw64x128: case 2 + kHw64x64: {
       // Without the Sm90 family (sm90_here) only the Sm80 64x64 tile runs (hw_tile_rule): every
       // tile reports its row (the Sm90 128-row tiles need more shared memory than sm_8x / sm_12x have).
@@ -360,6 +374,14 @@ bool& hw_k8() {
   static bool v = true;
   return v;
 }
+bool& hw_k8_ps() {
+  static bool v = false;
+  return v;
+}
+bool& hw_pack_pipe() {
+  static bool v = false;
+  return v;
+}
 
 imd_status_t hwgemm_pack(const HwPackCall& c, cudaStream_t stream) {
   const int64_t total = c.b * c.rows * c.k_hat;
@@ -378,7 +400,10 @@ imd_status_t hwgemm_pack(const HwPackCall& c, cudaStream_t stream) {
     a.dq = c.radix * c.k_hat;
     const int64_t units = c.radix * a.q_tiles * a.groups;
     const unsigned grid = static_cast<unsigned>(units < kMaxGrid ? units : kMaxGrid);
-    hw_pack_rows_kernel<<<grid, kPackThreads, 0, stream>>>(a);
+    if (hw_pack_pipe())
+      hw_pack_rows_kernel<true><<<grid, kPackThreads, 0, stream>>>(a);
+    else
+      hw_pack_rows_kernel<false><<<grid, kPackThreads, 0, stream>>>(a);
     return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
   }
   DevInfo di;
