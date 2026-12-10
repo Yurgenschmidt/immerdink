@@ -20,6 +20,15 @@
 //   cta_group::1: M = 64 or 128, N = 8, 16, 24, 32, then steps of 16 up to 256;
 //   cta_group::2: M = 128 or 256, N = 32 to 256 in steps of 32.
 // The planned tiles (2-SM 256 x 256 and 256 x 128, 1-SM 128 x 256) must be among them.
+//
+// Second check: the 64-bit shared-memory matrix descriptor (PTX 9.5 section 9.7.18.4.1, Table 49):
+//   bits 0-14  encode(start address)      bit 15 reserved     bits 16-30  encode(leading-dimension byte offset)   bit 31 reserved
+//   bits 32-45 encode(stride-dimension byte offset)   bits 46-48  fixed 0b001   bits 49-51  base offset
+//   bit 52     leading-dimension mode (0: relative offset)       bit 53  lut::b K segment (not used)    bits 54-60  0
+//   bits 61-63 swizzle: 0 none, 1 128-byte with 32-byte atoms, 2 128-byte, 4 64-byte, 6 32-byte (3, 5, 7 invalid)
+//   with encode(x) = (x & 0x3FFFF) >> 4. CuTe's UMMA::SmemDescriptor fields are set directly and the word compared
+//   (make_umma_desc itself needs a shared-memory pointer, so it runs only on the device). CuTe declares 14-bit start and
+//   leading fields for sm_100 (15 for sm_107); PTX's encode() never sets bit 14 or 30, so the two agree.
 #include <cstdint>
 #include <cstdio>
 #include <utility>
@@ -50,6 +59,51 @@ static_assert(ptx_i8_shape_ok(2, 256, 256) && ptx_i8_shape_ok(2, 256, 128) && pt
               "a planned K4 tile is not a legal .kind::i8 shape");
 static_assert(!ptx_i8_shape_ok(2, 256, 48) && !ptx_i8_shape_ok(1, 256, 256) && !ptx_i8_shape_ok(1, 128, 40),
               "the shape rule accepts an illegal shape");
+
+constexpr uint64_t ptx_smem_desc(uint32_t start, uint32_t lbo, uint32_t sbo, uint32_t base_offset, uint32_t swizzle)
+{
+  const auto enc = [](uint32_t x) { return uint64_t((x & 0x3FFFFu) >> 4); };
+  return enc(start) | (enc(lbo) << 16) | (enc(sbo) << 32) | (uint64_t(1) << 46) | (uint64_t(base_offset & 7) << 49) |
+         (uint64_t(swizzle & 7) << 61);
+}
+
+// CuTe's swizzle codes must be PTX's
+static_assert(uint8_t(cute::UMMA::LayoutType::SWIZZLE_NONE) == 0 && uint8_t(cute::UMMA::LayoutType::SWIZZLE_128B_BASE32B) == 1 &&
+                  uint8_t(cute::UMMA::LayoutType::SWIZZLE_128B) == 2 && uint8_t(cute::UMMA::LayoutType::SWIZZLE_64B) == 4 &&
+                  uint8_t(cute::UMMA::LayoutType::SWIZZLE_32B) == 6,
+              "CuTe's UMMA::LayoutType values differ from PTX Table 49's swizzle codes");
+
+int check_smem_desc()
+{
+  using cute::UMMA::LayoutType;
+  const LayoutType kinds[] = {LayoutType::SWIZZLE_NONE, LayoutType::SWIZZLE_128B_BASE32B, LayoutType::SWIZZLE_128B,
+                              LayoutType::SWIZZLE_64B, LayoutType::SWIZZLE_32B};
+  // addresses: every 16-byte-aligned value of each field's range at a stride, plus the extremes of 228 KB of shared memory
+  const uint32_t addrs[] = {0, 16, 1024, 4096, 32768, 65536 + 48, 131072 + 1024, 227 * 1024, 228 * 1024 - 16};
+  int checked = 0, failed = 0;
+  for (LayoutType lt : kinds)
+    for (uint32_t start : addrs)
+      for (uint32_t lbo : {0u, 16u, 128u, 1024u, 8192u})
+        for (uint32_t sbo : {0u, 16u, 1024u, 4096u, 65536u - 16u})
+          for (uint32_t base : {0u, 1u, 7u}) {
+            cute::UMMA::SmemDescriptor d;
+            d.start_address_ = uint16_t(start >> 4);
+            d.leading_byte_offset_ = uint16_t(lbo >> 4);
+            d.stride_byte_offset_ = uint16_t(sbo >> 4);
+            d.version_ = 1;
+            d.base_offset_ = uint8_t(base);
+            d.lbo_mode_ = 0;
+            d.layout_type_ = uint8_t(lt);
+            const uint64_t want = ptx_smem_desc(start, lbo, sbo, base, uint32_t(lt));
+            ++checked;
+            if (uint64_t(d) != want && ++failed <= 10)
+              std::printf("MISMATCH smem desc start %u lbo %u sbo %u base %u swizzle %u: CuTe %016llx, PTX table %016llx\n", start, lbo,
+                          sbo, base, unsigned(lt), (unsigned long long)uint64_t(d), (unsigned long long)want);
+          }
+  std::printf("%s: %d shared-memory descriptors, CuTe fields vs PTX Table 49, %d mismatches\n", failed ? "FAIL" : "PASS", checked,
+              failed);
+  return failed ? 1 : 0;
+}
 
 int g_checked = 0, g_failed = 0;
 
@@ -108,5 +162,5 @@ int main()
   }
   std::printf("%s: %d .kind::i8 instruction descriptors, CuTe vs PTX Table 51, %d mismatches\n", g_failed ? "FAIL" : "PASS",
               g_checked, g_failed);
-  return g_failed ? 1 : 0;
+  return (g_failed ? 1 : 0) | check_smem_desc();
 }
