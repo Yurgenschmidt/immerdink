@@ -265,10 +265,8 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
       // The GEMM's own C row-major (acc[2].row; the lowering swaps A and B to make it so whenever C's
       // fastest index is one of A's, so only an empty I or J is left out): stage 1 runs a column-major
       // C as C^T, the own kernel does not, so the tile and narrow columns above are the own kernel's too.
-      const int64_t kmin = imd::detail::hw_route_kmin();
-      e.hw_route = kmin >= 0 && sm90 && e.hw.fully_affine() && e.hw.acc[2].row &&
-                   (e.hw_tile == imd::detail::kHw128x128 || e.hw_tile == imd::detail::kHw64x128) &&
-                   e.k >= kmin;
+      e.hw_route = imd::detail::hw_route_rule(e.hw.fully_affine(), e.hw.acc[2].row, sm90, e.hw_tile, e.k,
+                                              imd::detail::hw_route_kmin());
     }
     // A fully affine HWGEMM call reads no vectors (§6i.2: plan_data gives it no vec_count).
     const bool uses_vec = e.path != imd::detail::Path::kNoop &&

@@ -825,18 +825,26 @@ def plan_route(lib, A, B, Cd, tile):
 def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
     """Step 2 (§6i.7 routing, hook imd_test_set_hw_route): fully affine plans with row-major C on
     the 128x128 / 64x128 tiles and k >= kmin run through the own kernel (k8 on sm_90). Which plans
-    route: never by default, never on the 64x64 tile, with k < kmin or outside compute capability
-    9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
+    route: by default k >= 1024 (kHwRouteKmin, hw_rules.hpp; set_hw_route(-1) restores it, -2
+    turns routing off), never on the 64x64 tile, with k < kmin or outside compute capability 9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
     A's, so the GEMM's own C is row-major (index_map.cpp; only an empty I or J leaves it column-
     major). The routed calls are bit-identical to DIRECT (every layout of A, B and C, narrow
     columns, batches, alpha = 0 included), and with --shim launch the plan's count."""
     n = 0
-    A, B, Cd = gemm_case(300, 260, 64, 1, "r", "c", "r")
-    if plan_route(lib, A, B, Cd, 0) != 0:
-        raise Fail("route: a plan routes with the hook at its default")
+    sm90 = 1 if cc_major == 9 else 0
+    for (k_, want) in ((1008, 0), (1024, sm90)):
+        A, B, Cd = gemm_case(300, 260, k_, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != want:
+            raise Fail(f"route: k {k_} at the default threshold: {1 - want}, want {want}")
+    lib.lib.imd_test_set_hw_route(-2)
+    try:
+        A, B, Cd = gemm_case(300, 260, 1024, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != 0:
+            raise Fail("route: k 1024 routes with routing off (-2)")
+    finally:
+        lib.lib.imd_test_set_hw_route(-1)
     lib.lib.imd_test_set_hw_route(0)
     try:
-        sm90 = 1 if cc_major == 9 else 0
         for (la, lb, lc, tile, want) in (("r", "c", "r", 0, sm90), ("c", "r", "r", 1, sm90),
                                          ("r", "r", "c", 0, sm90), ("r", "c", "r", 2, 0)):
             A, B, Cd = gemm_case(300, 260, 64, 1, la, lb, lc)
