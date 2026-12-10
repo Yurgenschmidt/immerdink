@@ -22,6 +22,10 @@ set_tests_properties(calib_strings_too_long PROPERTIES PASS_REGULAR_EXPRESSION
   "too_long[.]calib:9:[ \n]+'notes'[ \n]+is[ \n]+128[ \n]+bytes.[ \n]+the[ \n]+calibration[ \n]+field[ \n]+holds[ \n]+127")
 # Issue 22 (docs/NOTES-22.md "Library integration (design)"): the Hopper K4 backend's host rules (device-class table, legality, the R2 tile /
 # scheduler table, the profitability floor), CUDA-free: runs on every machine, with the backend built in or not.
+# Issue 109 (gate G0): every per-card plan-time decision, printed for tools/decision_ident.sh; run here as a smoke test.
+add_executable(decision_dump decision_dump.cpp)
+target_link_libraries(decision_dump PRIVATE imd_host_internal imd_warnings)
+add_test(NAME decision_dump COMMAND decision_dump)
 add_executable(test_k4_wgmma_select test_k4_wgmma_select.cpp)
 target_link_libraries(test_k4_wgmma_select PRIVATE imd_host_internal imd_warnings)
 add_test(NAME k4_wgmma_select COMMAND test_k4_wgmma_select)

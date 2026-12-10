@@ -99,8 +99,8 @@ WgmmaDevice wgmma_probe(int device) {
     const K4WgmmaOps* ops = k4_wgmma_ops(0);
     const bool had_pending = cudaPeekAtLastError() != cudaSuccess;
     int clusters = 0, binary = 0;
-    // the sm_90a image must be the one the device runs (binaryVersion 90) and the persistent grid needs a cluster count
-    if (ops != nullptr && ops->setup(&clusters, &binary) == cudaSuccess && binary == 90 && clusters >= 1 && clusters <= 255)
+    // the sm_90a image must be the one the device runs (binaryVersion kK4WgmmaBinary) and the persistent grid needs a cluster count
+    if (ops != nullptr && ops->setup(&clusters, &binary) == cudaSuccess && binary == kK4WgmmaBinary && clusters >= 1 && clusters <= 255)
       d.ok = true, d.clusters = clusters;
     if (!d.ok) clear_own_error(had_pending);
   }
@@ -209,7 +209,7 @@ bool run_group(const K4Plan& k, const int8_t* RA, const int8_t* RB, uint8_t* W, 
       const K4WgmmaLaunch wl{k.m, L.nc, L.kc, L.zc, k.k_hat, k.n_hat, call.batch_a, call.batch_b, call.plane_w,
                              reinterpret_cast<uintptr_t>(call.A), reinterpret_cast<uintptr_t>(call.B),
                              reinterpret_cast<uintptr_t>(call.W), k.sms};
-      const K4WgmmaPick pick = k4_wgmma_pick(wl, force);
+      const K4WgmmaPick pick = k4_wgmma_pick(wl, force, k4_wgmma_table());
       const K4WgmmaOps* wops = pick.variant >= 0 ? k4_wgmma_ops(pick.variant) : nullptr;
       if (wops != nullptr) {
         const K4WgmmaArgs wa{static_cast<int>(k.m), static_cast<int>(L.nc), static_cast<int>(L.kc), static_cast<int>(L.zc),
@@ -288,7 +288,7 @@ bool k4_wgmma_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_h
   }
   const auto base = reinterpret_cast<uintptr_t>(buf);
   const K4WgmmaLaunch L{m, nc, kc, zc, k_hat, n_hat, batch_a, batch_b, m * n_hat, base, base, base, sms};
-  const K4WgmmaPick pick = k4_wgmma_pick(L, force);
+  const K4WgmmaPick pick = k4_wgmma_pick(L, force, k4_wgmma_table());
   out[0] = pick.variant, out[1] = pick.swizzle, out[2] = pick.raster, out[3] = out[4] = out[5] = out[6] = 0;
   bool ok = true;
   if (pick.variant >= 0) {
@@ -320,7 +320,7 @@ imd_status_t k4_prepare(const ExecPlan& p, int cfg, std::shared_ptr<const K4Plan
       const WgmmaDevice d = wgmma_probe(device);
       // Like the mma.sync setup below, the per-device function attributes (dynamic shared memory) are set on every plan creation
       int clusters = 0, binary = 0;
-      const bool again = d.ok && k4_wgmma_ops(0)->setup(&clusters, &binary) == cudaSuccess && binary == 90 && clusters == d.clusters;
+      const bool again = d.ok && k4_wgmma_ops(0)->setup(&clusters, &binary) == cudaSuccess && binary == kK4WgmmaBinary && clusters == d.clusters;
       if (d.ok && !again) clear_own_error(had_pending);
       if (again) k->backend = static_cast<uint8_t>(backend), k->wgmma_clusters = static_cast<uint8_t>(d.clusters);
     }
