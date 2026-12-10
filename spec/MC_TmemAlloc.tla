@@ -11,6 +11,9 @@ PairSmall == [cg |-> 2, cols |-> 512, smem |-> 16,  n |-> 1]
 PairBig   == [cg |-> 2, cols |-> 512, smem |-> 100, n |-> 1]
 PairHalf  == [cg |-> 2, cols |-> 256, smem |-> 16,  n |-> 1]
 OneSmall  == [cg |-> 1, cols |-> 512, smem |-> 16,  n |-> 2]
+\* Clusters of two cta_group::1 CTAs that wait on each other after allocating (TMA multicast of B).
+Ours1C    == [cg |-> 2, ag |-> 1, cols |-> 512, smem |-> 209, n |-> 2]
+C1Small   == [cg |-> 2, ag |-> 1, cols |-> 512, smem |-> 16,  n |-> 1]
 
 K_ours2_alone       == << Ours2 >>
 K_ours2_one_small   == << Ours2, OneSmall >>
@@ -19,4 +22,9 @@ K_ours2_pair_small  == << Ours2, PairSmall >>
 K_ours1_pair_small  == << Ours1, PairSmall >>
 K_half_pair_half    == << Ours2Half, PairHalf >>
 K_two_pair_small    == << PairSmall, PairSmall >>
+K_ours1c_alone      == << Ours1C >>
+K_ours1c_pair_small == << Ours1C, PairSmall >>
+K_ours1c_c1small    == << Ours1C, C1Small >>
+K_ours1c_one_small  == << Ours1C, OneSmall >>
+K_ours1_c1small     == << Ours1, C1Small >>
 =============================================================================

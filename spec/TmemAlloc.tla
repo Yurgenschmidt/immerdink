@@ -39,7 +39,12 @@
 (*          rasterize"; a hint, not documented semantics).                 *)
 (*                                                                         *)
 (* A kernel is [cg: CTAs per cluster (1 or 2), cols: columns per CTA,      *)
-(* smem: shared memory per CTA in KB, n: clusters].  CTA lifecycle:        *)
+(* smem: shared memory per CTA in KB, n: clusters], with an optional ag:   *)
+(* the allocation group (default cg).  ag = 1 with cg = 2 is a cluster of  *)
+(* two cta_group::1 CTAs that allocate alone and then wait on each other   *)
+(* (a TMA multicast cluster: each CTA must be ready before the other's     *)
+(* loads land): the same hold-and-wait shape as a split pair allocation,  *)
+(* whatever PairAlloc says, since no pair allocation is involved.  CTA lifecycle:        *)
 (* placed -> holds (columns taken) -> run (the pair's cluster barrier      *)
 (* after allocation passed) -> rel (relinquished, mainloop done) -> done   *)
 (* (columns freed collectively, CTA exited).  Time is ignored.             *)
@@ -63,6 +68,7 @@ Kern    == 1..Len(K)
 CTAs    == UNION {{<<k, j, r>> : j \in 1..K[k].n, r \in 1..K[k].cg} : k \in Kern}
 
 Peer(x) == <<x[1], x[2], 3 - x[3]>>
+AG(k)   == IF "ag" \in DOMAIN K[k] THEN K[k].ag ELSE K[k].cg
 Cl(x)   == {<<x[1], x[2], r>> : r \in 1..K[x[1]].cg}
 
 VARIABLES
@@ -111,13 +117,13 @@ Placements(k) ==
 \* blocking allocation: enabled only when the columns are free
 AllocOne(x) ==
   /\ st[x] = "placed"
-  /\ K[x[1]].cg = 1 \/ PairAlloc = "split"
+  /\ AG(x[1]) = 1 \/ PairAlloc = "split"
   /\ Gate = "tmem" \/ Free(sm[x]) >= K[x[1]].cols
   /\ st' = [st EXCEPT ![x] = "holds"]
   /\ UNCHANGED <<sm, nxt>>
 
 AllocPair(x) ==
-  /\ K[x[1]].cg = 2 /\ PairAlloc = "atomic" /\ x[3] = 1
+  /\ AG(x[1]) = 2 /\ PairAlloc = "atomic" /\ x[3] = 1
   /\ st[x] = "placed" /\ st[Peer(x)] = "placed"
   /\ Gate = "tmem" \/ (Free(sm[x]) >= K[x[1]].cols /\ Free(sm[Peer(x)]) >= K[x[1]].cols)
   /\ st' = [st EXCEPT ![x] = "holds", ![Peer(x)] = "holds"]
