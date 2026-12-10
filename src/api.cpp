@@ -261,6 +261,13 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
                     : ov == 1 ? imd::detail::hw_narrow_cols(gn, e.hw_tile)
                     : ov == 2 ? (imd::detail::hw_narrow_ok(gn, gn % 128) ? gn % 128 : 0)
                               : imd::detail::hw_plan_narrow(e.hw, e.m, e.n, e.b, e.hw_tile, e.sms);
+      // §6i.7 routing (step 2, hook hw_route_kmin): a fully affine call through the own kernel.
+      // Row-major C only: stage 1 runs a column-major C as C^T, the own kernel does not, so the
+      // tile and narrow columns above (chosen for stage 1's GEMM) are the own kernel's too.
+      const int64_t kmin = imd::detail::hw_route_kmin();
+      e.hw_route = kmin >= 0 && sm90 && e.hw.fully_affine() && e.hw.acc[2].row &&
+                   (e.hw_tile == imd::detail::kHw128x128 || e.hw_tile == imd::detail::kHw64x128) &&
+                   e.k >= kmin;
     }
     // A fully affine HWGEMM call reads no vectors (§6i.2: plan_data gives it no vec_count).
     const bool uses_vec = e.path != imd::detail::Path::kNoop &&

@@ -344,6 +344,10 @@ imd_status_t hwgemm_enqueue(const HwGemmCall& call, cudaStream_t stream) {
   return run(w);
 }
 
+int64_t& hw_route_kmin() {
+  static int64_t v = -1;
+  return v;
+}
 int& hw_own_override() {
   static int v = 0;
   return v;

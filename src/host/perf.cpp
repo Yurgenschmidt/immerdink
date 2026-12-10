@@ -554,7 +554,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
                           (en.hw_narrow > 0 ? 1 : 0));
   const bool gemm_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_GEMM) && cal.hw_family != 0;
   PerfPhase& g = add_phase(&P, IMD_PERF_PHASE_HW_GEMM, IMD_PERF_CLASS_HW_GEMM, S * chunks,
-                           {dbl(S * chunks), flop_time, idle, bytes, affine ? 0.0 : flop, 1}, bytes,
+                           {dbl(S * chunks), flop_time, idle, bytes, affine && !e.hw_route ? 0.0 : flop, 1}, bytes,
                            flop, 3);
   g.in_bytes = (pk[0] ? 0 : 8 * m * len_sum * nb[0]) +
                (pk[1] ? 0 : 8 * n * len_sum * nb[1]) +
