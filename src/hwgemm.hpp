@@ -47,7 +47,8 @@ struct HwGemmCall {
 };
 
 // The Sm90 kernels carry sm_90+ code (ptxVersion >= 90); without them every call runs the Sm80
-// family, which has the 64x64 tile only. Ask only on a device of compute capability 9 or later.
+// family, which has the 64x64 tile only. Ask only on a device of compute capability 9.x
+// (hw_sm90_class in src/host/hw_rules.hpp: other cards run the Sm80 family, PR #100).
 bool hw_sm90_usable();
 
 // Test / benchmark hook (imd_test_set_hw_tile, imd_prof_set_hw_tile): the tile of HWGEMM plans created afterwards,

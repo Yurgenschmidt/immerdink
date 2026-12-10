@@ -22,8 +22,15 @@ enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHwTileCoun
 // Both squared, times 2, with 10 fraction bits in x and y: integers only, so planner and device
 // agree. A tie keeps the larger tile. The weights are fitted to H100 and H200 runs (132 SMs,
 // 560 W, k >= 512; DESIGN §6i.7); how a partly empty tile counts rests on one measured shape.
-// sm90 = false (the Sm80 kernel family: sm_80 / sm_89, or a binary without usable Sm90 kernels):
-// always 64x64.
+// sm90 = false (the Sm80 kernel family: outside compute capability 9.x, hw_sm90_class, or a binary
+// without usable Sm90 kernels): always 64x64.
+// Whether a card of this compute capability takes the Sm90 kernel family (the 128x128 and 64x128
+// tiles, the k8 main loop): 9.x only. Their 128-row tiles need more shared memory per block than
+// sm_8x and sm_12x allow (on sm_120 the launch failed with cudaErrorInvalidValue, PR #100), and
+// sm_10x is untested. Every other card runs the Sm80 family's 64x64 tile.
+constexpr bool hw_sm90_class(int cc_major) { return cc_major == 9; }
+static_assert(hw_sm90_class(9) && !hw_sm90_class(8) && !hw_sm90_class(10) && !hw_sm90_class(12));
+
 struct HwTileShape {
   int32_t m, n, clock, power;
 };
@@ -57,6 +64,9 @@ static_assert(hw_tile_rule(589824, 64, 1, true, 132) == kHw64x64);
 static_assert(hw_tile_rule(1024, 1024, 16, true, 132) == kHw128x128);
 static_assert(hw_tile_rule(1, 1, INT64_MAX, true, 132) == kHw64x64);  // no overflow
 static_assert(hw_tile_rule(4096, 4096, 1, false, 132) == kHw64x64);
+// An RTX PRO 6000 Blackwell (compute capability 12.0, 188 SMs) gets 64x64 for every shape.
+static_assert(hw_tile_rule(8192, 8192, 1, hw_sm90_class(12), 188) == kHw64x64);
+static_assert(hw_tile_rule(8192, 8192, 1, hw_sm90_class(9), 132) == kHw128x128);
 
 // The narrow last columns (DESIGN §6i.7, issue 75 step 4). With a 128-wide tile and n = 128 q + r,
 // 0 < r <= 64, the last column of tiles is at most half full, yet each of its tiles takes a whole
