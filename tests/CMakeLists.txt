@@ -25,6 +25,10 @@ set_tests_properties(calib_strings_too_long PROPERTIES PASS_REGULAR_EXPRESSION
 add_executable(test_k4_wgmma_select test_k4_wgmma_select.cpp)
 target_link_libraries(test_k4_wgmma_select PRIVATE imd_host_internal imd_warnings)
 add_test(NAME k4_wgmma_select COMMAND test_k4_wgmma_select)
+# Issue 23 (DESIGN §6c.11): the H100 / H200 time model's phases against a walk through every launch. CPU only.
+add_executable(test_perf_sm90 test_perf_sm90.cpp)
+target_link_libraries(test_perf_sm90 PRIVATE imd_host_internal imd_warnings)
+add_test(NAME host_perf_sm90 COMMAND test_perf_sm90)
 # tools/test.sh's detection of a caller's ctest selection option (-R/-E/-L/...): any such
 # option must put the whole run under the GPU lock (CPU-only; no build, no GPU).
 add_test(NAME tools_test_sh_selftest
@@ -530,6 +534,18 @@ if(Python3_FOUND)
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
     set_tests_properties(packed_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim}")
+  endforeach()
+  # imd_pack runs the device class's instruction sequences, as plans do: every packed byte again under the baseline (0), E1 (1, the sm_89
+  # default) and the pack bits of the sm_90 default (57271), whatever GPU runs the tests.
+  foreach(seq 0 1 57271)
+    if(seq EQUAL 57271 AND NOT IMMERDINK_SEQ_TWINS)
+      continue()
+    endif()
+    add_test(NAME packed_packed_seq${seq}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite packed -v)
+    set_tests_properties(packed_packed_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                         ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
   endforeach()
 
   # DESIGN v1.19 §6g (NOTES-C1 §4.1, stage 0): precision phases on the GPU vs spec/oracle.py,
