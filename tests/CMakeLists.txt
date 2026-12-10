@@ -137,6 +137,8 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/bench/campaign/test_${t}.py")
   endforeach()
   add_test(NAME params_check COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/spec/params.py" --check)
+  # Issue 109 step 3: static occupancy per kernel and architecture from ptxas -v (tools/ptxas_occupancy.py). CPU only.
+  add_test(NAME ptxas_occupancy_selftest COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/tools/ptxas_occupancy.py" --selftest)
   # Issue 21 (docs/NOTES-21.md): the analysis of the bandwidth microbenchmark (names the limiter of the pack / CRT phases). CPU only.
   add_test(NAME bench_membw_selftest
            COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/bench/membw/test_analyze.py")
