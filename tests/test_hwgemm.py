@@ -78,6 +78,7 @@ def plan_narrow(lib, plan):
 
 
 STAGE_SEEN = []  # (case, the plan's batches per staged group, 0: direct store)
+LAUNCHES_SEEN = [0]  # HWGEMM calls whose kernel launches were checked against the plan (--shim)
 
 
 def plan_stage(lib, plan):
@@ -236,6 +237,7 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                     for plan, out, wsb, own_on in runs:
                         cuda.upload(dC, hC0)
                         lib.lib.imd_test_set_hw_own(own_on)
+                        launches0 = lib.launch_count()
                         try:
                             s = lib.contract(plan, alpha, off(dA, ba), off(dB, bb), beta,
                                              off(dC, bc), dW if wsb else None, wsb)
@@ -243,6 +245,15 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                             lib.lib.imd_test_set_hw_own(0)
                         if s != "SUCCESS":
                             raise Fail(f"{name}: contract {s} (alpha {alpha}, beta {beta})")
+                        # the plan's launch count (plan_launches, DESIGN §6i.6) is what the call
+                        # launches: checked with the LD_PRELOAD shim (--shim), alpha != 0
+                        if launches0 is not None and plan is ph and expect == "HWGEMM" and alpha != 0:
+                            seen, said = lib.launch_count() - launches0, lib.plan_kernels(ph)[1]
+                            LAUNCHES_SEEN[0] += 1
+                            if seen != said:
+                                raise Fail(f"{name} tile {TILES.get(got_tile, got_tile)}"
+                                           f"{' own' if own_on else ''}: imd_contract launched {seen} "
+                                           f"kernels, the plan says {said}")
                         cuda.sync()
                         cuda.download(out, dC)
                     bad = bit_mismatches(got, want, exact_zero=exact_zero or own)
@@ -1029,8 +1040,12 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--seed", type=int, default=75)
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--shim", help="tests/alloc_shim.c library, already in LD_PRELOAD: every HWGEMM "
+                    "call's kernel launches must equal the plan's count")
     args = ap.parse_args()
     lib = hz.Library(args.lib)
+    if args.shim:
+        lib.load_alloc_shim(args.shim)
     setup_hooks(lib)
     cuda = hz.Cuda()
     cc = device_cc(cuda)
@@ -1061,6 +1076,8 @@ def main():
     print(f"test_hwgemm: {'FAIL ' + ', '.join(failed) if failed else 'ok'} "
           f"(sm_{cc}x, {total} elements bit-identical to DIRECT up to the sign of zero; "
           f"{ZERO_SIGN['elements']} zero elements differ in sign)")
+    if args.shim:
+        print(f"launches: {LAUNCHES_SEEN[0]} HWGEMM calls launched the plan's kernel count")
     return 1 if failed else 0
 
 

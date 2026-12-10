@@ -6190,7 +6190,10 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
   takes the roofline max(bytes / peak DRAM, flops / peak) + launches × `direct.launch`, a
   LOWER bound. `imd_perf_t.uncalibrated_phases` and `imd_perf_candidate_t.uncalibrated_phases`
   (bit i: phase i) say so; such a phase's interval is [t, t]. A ranking that mixes them favours
-  HWGEMM: the caller must look at the bits.
+  HWGEMM: the caller must look at the bits. The shipped tables (`src/host/calib/h200_sm90.calib`
+  and the default) carry `hw_family` but no `hw_*` parameters, so every HWGEMM phase they predict
+  is such a lower bound, flagged in `uncalibrated_phases`; the launch counts (`plan_launches`) are
+  exact (`tests/test_hwgemm.py --shim` compares them with the launches of every call).
 - No power model for HWGEMM (no FP64 tensor-core energy key yet): `power_w` = 0, and SUSTAINED
   resolves to the top clock. Cache terms as for the other modes (the packs and the GEMM's
   affine operands read the inputs first).
