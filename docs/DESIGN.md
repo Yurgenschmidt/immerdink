@@ -6284,10 +6284,14 @@ packs.
 mma) in place of m16n8k4, 3 shared-memory buffers of 16 K values each filled by `cp.async`, the next group of
 fragments loaded before the current one is multiplied, and the same tile order, batch bases and epilogue as
 `hw_own.cuh`. The 64×64 tile and sm_8x keep `hw_own.cuh`. *Why:* half the mma instructions and fewer
-shared-memory loads per flop. On H200 (immerdink-eval `analysis/20261209-copyv2-job`, the same loop in a test
-harness) it ran 3-5 % faster than the m16n8k4 kernel of the same tile on random data (sq4096 47.1, sq8192
-47.4 TFLOPS against cuBLAS's 46.0 and 47.0), mostly through a higher clock under the power limit; m16n8k16
-lost (its shared-memory loads stall). *The bits:* each accumulator still adds A(i, h)·B(h, j) for h ascending,
+shared-memory loads per flop. In the library (immerdink-eval `analysis/20261209-k8`, H200 job 16890502 and H100
+job 16891921, loop on against off in one process, 560 W) it is 1-4 % faster: H200 sq8192 +1.8 %, sq4096 +3.5 %,
+sq1536 (64×128) +4.4 %, batchfast +3.1 %; H100 +0.9, +2.2, +4.3, +2.0 %. Per clock the two loops are equal (ncu
+sq8192: DMMA pipe 91.3 % against 92.1 %); the k8 loop issues 24 % fewer instructions, draws less power and so
+holds a higher clock under the power limit. The first build (25757b2) was 2-9 % slower: the operand base was
+recomputed at every step and put two calls of a 64-bit modulo into the loop (short-scoreboard stalls 8 % against
+1 %); each block now finds its batch offsets once (thread 0, into shared memory). m16n8k16 lost in the harness
+(its shared-memory loads stall). *The bits:* each accumulator still adds A(i, h)·B(h, j) for h ascending,
 one FMA each, out-of-range terms as +0, so the sums equal stage 1's and DIRECT's (step-5 gate 2 on H200;
 `tests/test_hwgemm.py` suites `own` and `k8` compare with stage 1 including zero signs). Operands are copied 16
 bytes at a time when the base is 16-byte aligned, ld and the batch stride are even and there is no λ table;
@@ -6296,7 +6300,8 @@ otherwise 8 bytes at a time. An F operand of A (rows fastest) has mma rows g and
 or two 64×128 blocks per SM. A CPU check runs the loop's own code with each GPU thread as a fiber and
 checks every copy and shared access (immerdink-eval `analysis/20261209-k8/emu_k8.cpp`). Hook:
 `imd_test_set_hw_k8` (1 default, 0 the CUTLASS mainloop; the same bits). Fully affine calls still run stage
-1's CUTLASS kernel (m16n8k4) unless `imd_test_set_hw_own` routes them here.
+1's CUTLASS kernel (m16n8k4) unless `imd_test_set_hw_own` routes them here (routing as a plan-time rule:
+issue 75 step 2, measured per class before it becomes a default).
 The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
 when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles
 along the rows, transposes them in shared memory and writes along K; when K is fastest,
