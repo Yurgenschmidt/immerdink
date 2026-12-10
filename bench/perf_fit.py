@@ -1165,7 +1165,8 @@ def user_table_keys(ok, gpu, sms, lib):
         sys.exit(f"--user-table: compute capability {cc[0]}.{cc[1]} is not supported")
     if cc == (9, 0):
         sys.exit("--user-table: compute capability 9.0 runs the sm90 kernels, whose class this "
-                 "fit does not make (DESIGN §6c.11); keep the shipped H100 / H200 tables")
+                 "fit does not make yet (DESIGN §6c.11, §6c.12; planned); keep the shipped H100 / "
+                 "H200 tables until then")
     commits = {r.get("commit") for r in ok if r.get("commit")}
     if len(commits) != 1:
         sys.exit(f"--user-table: the records need one commit, have {sorted(commits)}")

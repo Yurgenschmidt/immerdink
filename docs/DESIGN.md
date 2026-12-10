@@ -4751,8 +4751,9 @@ kernel number.
 - **Nothing half made is ever chosen**: the table is written under a temporary name that does not end in `.calib` and is
   linked to its final name only when every step, `--validate` included, has succeeded; an existing file is never
   replaced.
-- **What is refused before any GPU time:** compute capability 9.0 (its `sm90` class is not made by
-  `bench/perf_fit.py`, §6c.11; those cards keep the shipped H100 / H200 tables) or below 8.0, and a `--lib` (the host
+- **What is refused before any GPU time:** compute capability 9.0 **for now** (its `sm90` class is not made by
+  `bench/perf_fit.py` yet, §6c.11: the shipped H100 / H200 tables were fitted by hand; making them with this command
+  is planned, and until then those cards keep the shipped tables) or below 8.0, and a `--lib` (the host
   library that will load the table) whose kernel number for this card is not the tree's. After the fit, a table whose
   `gpu`, `cc`, `kernels` or `scope` is not this card's is not stored.
 - Needs the CUDA toolkit and CUTLASS (the bench build), Python with numpy (`IMMERDINK_PYTHON`, default

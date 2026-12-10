@@ -26,7 +26,8 @@ Needs: the CUDA toolkit and CUTLASS (the bench build, as tools/calibrate.sh), Py
 the fit (IMMERDINK_PYTHON, default $IMMERDINK_ENV/bin/python3), and an idle GPU: the sweeps wait
 for the quiet gate and take the shared GPU lock. GPU time on an RTX 4090: about 12 min for the
 calibration sweep, about 1 for the cache sweep, a few with --validate. Never changes clocks.
-Compute capability 9.0 is refused: its sm90 class is not made by bench/perf_fit.py.
+Compute capability 9.0 is refused for now: its sm90 class is not made by bench/perf_fit.py yet
+(planned; until then H100 / H200 keep the shipped tables).
 """
 import argparse
 import datetime
@@ -92,7 +93,8 @@ def main():
     name, cc = card()
     if cc == (9, 0):
         die(f"{name} (compute capability 9.0) runs the sm90 kernels, whose class "
-            "bench/perf_fit.py does not make (DESIGN §6c.11); it keeps the shipped H100 / H200 tables")
+            "bench/perf_fit.py does not make yet (DESIGN §6c.11, §6c.12; planned); until then it "
+            "keeps the shipped H100 / H200 tables")
     if cc < (8, 0):
         die(f"{name}: compute capability {cc[0]}.{cc[1]} is not supported (8.0 or newer)")
     want = tree_kernels(cc)
