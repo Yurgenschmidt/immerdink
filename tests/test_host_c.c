@@ -843,6 +843,17 @@ int main(void) {
       strcpy(card.name, "NVIDIA H100 PCIe");
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
             mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_CARD) && strcmp(hc.gpu, "NVIDIA H200") == 0);
+      /* compute capability 12.0: the RTX PRO 6000 Blackwell table, no sm90 class; OTHER_CARD for another 12.0 card */
+      card.cc_major = 12, card.sm_count = 188;
+      strcpy(card.name, "NVIDIA RTX PRO 6000 Blackwell Server Edition");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS && mk == 0 &&
+            strcmp(hc.gpu, "NVIDIA RTX PRO 6000 Blackwell Server Edition") == 0 && hc.sm_count == 188 &&
+            hc.sm90_kernels == 0);
+      card.sm_count = 170;
+      strcpy(card.name, "NVIDIA GeForce RTX 5090");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_OTHER_CARD &&
+            strcmp(hc.gpu, "NVIDIA RTX PRO 6000 Blackwell Server Edition") == 0);
+      card.cc_major = 9, card.sm_count = 132;
       strcpy(card.name, "NVIDIA H200");
       CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
       /* a caller built against host API 17 has no hardware GEMM fields: served, nothing written past its struct */
