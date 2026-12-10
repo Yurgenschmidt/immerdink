@@ -4701,12 +4701,13 @@ Rules, checked by the parser (`INCONSISTENT` or `MISSING_KEY`) and by every func
   `sm90.kernels` equals `kernels`. Without this rule a 9.0 table fitted by `bench/perf_fit.py` (no `sm90` class) would
   be predicted with the wrong kernels' model.
 
-The shipped tables have none of these keys and predict, format and mark exactly as before. A table that has `kernels`,
+The shipped tables have none of these keys and mark exactly as before (since §6c.13 they carry `l2_physical_bytes`,
+which adds a line to their text and raises the few predictions its floor binds). A table that has `kernels`,
 with a number other than `imd_perf_kernels_id` of its `cc`, is marked `OTHER_KERNELS` by `imd_perf_marks`, as the
 `sm90` class is.
 
 **Struct.** `imd_perf_calib_t` grows by a version-22 tail after `reserved16`: `int32_t kernels, cc_major, cc_minor,
-source; char library[48], scope[48];` (3760 to 3872 bytes). A smaller `struct_size` gets the calibration without the
+source; char library[48], scope[48];` and §6c.13's `double l2_physical_bytes` (3760 to 3880 bytes). A smaller `struct_size` gets the calibration without the
 tail, as with every earlier tail. `source` is not a key: the lookup below sets it, and every other function leaves it 0.
 
 **The lookup.** `imd_perf_calib_for_device_ex(device, user_dir, out, marks, source, on_skip, ctx)`:
@@ -4716,7 +4717,7 @@ tail, as with every earlier tail. `source` is not a key: the lookup below sets i
    did not name. The files read are those directly in the directory (not in its subdirectories) whose names end in
    `.calib` and that are regular files (through symbolic links). A file is a candidate when it parses as format 2, its
    `cc`, `gpu` and `sm_count` are the device's, its `kernels` is `imd_perf_kernels_id` of the device, and its `scope`
-   is `full`. Of the candidates, the one with the greatest `date` (byte order; `immerdink-calibrate` writes ISO UTC
+   is `full` or absent. Of the candidates, the one with the greatest `date` (byte order; `immerdink-calibrate` writes ISO UTC
    date-times such as `2026-12-10T21:16:33Z`) wins, ties to the greatest file name.
 2. Else **the shipped table for the device**, as `imd_perf_calib_for_device` (§6c.11).
 
@@ -4750,11 +4751,16 @@ kernel number.
   `<gpu>-sm<sm_count>-k<kernels>-<UTC time>.calib`.
 - **Nothing half made is ever chosen**: the table is written under a temporary name that does not end in `.calib` and is
   linked to its final name only when every step, `--validate` included, has succeeded; an existing file is never
-  replaced.
-- **What is refused before any GPU time:** compute capability below 8.0, and a `--lib` (the host library that will
-  load the table) whose kernel number for this card is not the tree's. After the fit, a table whose `gpu`, `cc`,
+  replaced. A hold-out that misses a §6c.5 accuracy target is a result, not a failed step: `bench/perf_validate.py`
+  exits 3 for it (1 for a crash), `tools/calibrate.sh` prints the miss and keeps the table with its bands.
+- **What is refused before any GPU time:** compute capability below 8.0; no `--peak-*` for a card whose name is not
+  that of a shipped table; an existing `-o FILE`; and a `--lib` (the host library that will load the table) whose
+  kernel number for this card is not the tree's. (A card named like a shipped table but with another SM count and no
+  `--peak-*` is still refused only by the fit.) After the fit, a table whose `gpu`, `cc`,
   `kernels` or `scope` is not this card's, or that lacks the `sm90` class on 9.0 (has it elsewhere), is not stored.
-- **H100 / H200 (compute capability 9.0).** `tools/calibrate.sh --sm90` (the command passes it on 9.0) also runs
+- **H100 / H200 (compute capability 9.0).** With `--sustained`, the power fit counts the `sm90` class's `wgmma` GEMM
+  as tensor-core work and its encodes' residues as ALU work, as the library's power model does (`perf_fit.power_ops`,
+  checked against the C model in `bench_perf_fit_sm90`). `tools/calibrate.sh --sm90` (the command passes it on 9.0) also runs
   `bench/sweep_calib_sm90.txt` after the standard sweep, and with `--validate` `bench/sweep_perf_validate_sm90.txt`
   after the standard hold-out. `bench/perf_fit.py`, given records of compute capability 9.0 only, seeds the fit with
   the shipped H100 / H200 table's `sm90` rates (they decide nothing in the features: which launches `wgmma` serves and
@@ -4819,7 +4825,10 @@ calibration may carry the card's physical L2 size, and with it every prediction 
 
 **Where it applies.** At call level, not per phase: `time_s = max(sum of the phases, F)` in every regime, cache state
 and clock (the clock model's call time is clamped the same way, so the time stays non-increasing in the clock),
-`time_lo_s = max(band low, F)`, and `time_hi_s` from the clamped time. Phase times, bounds and power are unchanged. The
+`time_lo_s = max(band low, F)`, and `time_hi_s = max(band high, time_lo_s)` from the clamped time (never an inverted
+interval, even with an edited band below 1). Phase times and bounds are unchanged. `power_w` is the call's energy
+over the floored time, so a binding floor lowers it; under SUSTAINED the clock solved against the power cap uses the
+floored time too. A format-1 calibration has no floor (the key is format 2). The
 fit (`bench/perf_fit.py`) never sees a floor: its seed has no key; it writes `l2_physical_bytes` (the records'
 device L2) into the output table only. `bench/perf_validate.py` compares the floored predictions, so the bands it
 writes describe what callers get.
@@ -4836,7 +4845,7 @@ to before). A struct view smaller than version 22 has neither field and predicts
 **Checked.** No measured call of the hold-out and calibration records is below its floor: RTX PRO 6000 648 calls (floor
 > 0 on 212, closest measured / floor 1.74), H100 job 16834940 128 calls (all > 0, closest 1.37, a direct call), RTX 4090
 393 calls (165 > 0, closest 6.37). The floor binds on none of them (none is bandwidth-bound), so their errors are
-unchanged. It binds on T103: H200 0.336 ms becomes 0.692 ms.
+unchanged. It binds on T103: H200 0.336 ms becomes 0.690 ms.
 
 **Limits.**
 - The peaks are the shipped tables' (data sheets). A peak below the card's real one makes the floor too high; the
@@ -7439,13 +7448,15 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Host API 20 and 21 are issue 75's (free index as a batch index, staged C) and are not in this library; a version of 22
   does not mean that 18's, 20's or 21's features exist.
 - The optional calibration keys `cc`, `kernels`, `library`, `scope`; `imd_perf_calib_t` grows by a version-22 tail
-  (`kernels`, `cc_major`, `cc_minor`, `source`, `library`, `scope`; 3760 to 3872 bytes). `IMD_PERF_KERNELS`,
+  (`kernels`, `cc_major`, `cc_minor`, `source`, `library`, `scope`, and §6c.13's `l2_physical_bytes`; 3760 to 3880
+  bytes). `IMD_PERF_KERNELS`,
   `imd_perf_kernels_id`, `imd_perf_calib_for_device_ex`, `IMD_PERF_SOURCE_*`, `IMD_PERF_SKIP_*`,
   `IMD_PERF_MARK_USER_TABLE`. Python: `Calibration.for_device_ex`, `Calibration.source`, `perf_kernels_id`,
   `PERF_SOURCES`, `PERF_SKIPS`.
 - `tools/immerdink-calibrate`; `tools/calibrate.sh --no-sustained` and `IMMERDINK_PYTHON`; `bench/perf_fit.py
   --user-table` and `--date`.
-- The shipped tables, `imd_perf_calib_for_device` and the marks of every calibration without the new keys are unchanged.
+- The shipped tables, `imd_perf_calib_for_device` and the marks of every calibration without the new keys are unchanged
+  by these keys (the shipped tables gain §6c.13's `l2_physical_bytes`, below).
 - Added later, without a new host API number: H100 / H200 tables made by users. `bench/perf_fit.py` fits the `sm90`
   class from records of compute capability 9.0; `bench/perf_validate.py` compares a Hopper call (two phases of one name
   added up) and writes `band.sm90`; `tools/calibrate.sh --sm90`; `bench/sweep_calib_sm90.txt`,

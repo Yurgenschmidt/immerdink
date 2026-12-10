@@ -2533,6 +2533,44 @@ def suite_perf_floor(cal):
     if p1.time_s != max(p0.time_s, want) or p1.time_lo_s < p1.floor_s or p1.time_hi_s < p1.time_s:
         raise Fail("time_s / band not clamped at the floor")
     count += 2
+    # a floor that binds (peak DRAM 0.4 TB/s): time = floor, band low = floor, band high from it
+    slow = host.Calibration.from_values(dict(cal.meta, peak_dram_bytes_per_s=0.4e12), cal.params,
+                                        extra=dict(ex, l2_physical_bytes=l2))
+    q0 = host.predict("ia,jb->iajb", ext, N=8, calib=nofl)
+    q1 = host.predict("ia,jb->iajb", ext, N=8, calib=slow)
+    wq = (max(0.0, inp - l2) + max(0.0, out - l2)) / 0.4e12
+    if abs(q1.floor_s - wq) > 1e-12 * wq or not q1.floor_s > q0.time_s * 1.5:
+        raise Fail("the binding case does not bind")
+    if q1.time_s != q1.floor_s or q1.time_lo_s != q1.floor_s or not q1.time_hi_s >= q1.time_s or \
+            abs(sum(p.time_s for p in q1.phases) - sum(p.time_s for p in q0.phases)) > 1e-15:
+        raise Fail("a binding floor: time / band not clamped, or the phases changed")
+    # an edited band below 1 (the parser allows it): the interval never inverts
+    bad = dict(slow.extra, **{k: (0.5, 0.9) for k in slow.extra if k.startswith("band.call")})
+    q2 = host.predict("ia,jb->iajb", ext, N=8, calib=host.Calibration.from_values(
+        slow.meta, slow.params, extra=bad))
+    if not (q2.time_lo_s <= q2.time_s <= q2.time_hi_s):
+        raise Fail("a band below 1 inverts the floored interval")
+    count += 3
+    # format 1 has no floor (the key is format 2): a format-1 struct with the field set predicts as
+    # its own format-1 text does
+    raw = host._PerfCalib.from_buffer_copy(bytes(fl._raw))
+    raw.format = 1
+    f1 = host.Calibration(raw, host.load())
+    if host.predict("ia,jb->iajb", ext, N=8, calib=f1).floor_s != 0:
+        raise Fail("a format-1 calibration predicts with the DRAM floor")
+    count += 1
+    # §6c.12 strings: what would not parse back is refused (a line break would inject a key)
+    # (set in the struct: from_values assembles text, where a line break is already a new line)
+    for kk, v in (("library", b"abc\nl2_physical_bytes = 1e30"), ("scope", b"my scope"),
+                  ("library", b" padded")):
+        raw = host._PerfCalib.from_buffer_copy(bytes(nofl._raw))
+        setattr(raw, kk, v)
+        try:
+            host.Calibration(raw, host.load()).format()
+            raise Fail(f"{kk} = {v!r} formatted")
+        except host.ImmerdinkError:
+            pass
+        count += 1
     # small and compute-bound calls: the floor does not bind; predictions identical to no key
     for spec, e in (("ik,jk->ij", {"i": 512, "j": 512, "k": 512}),
                     ("ik,jk->ij", {"i": 4096, "j": 4096, "k": 4096})):
@@ -2558,19 +2596,26 @@ def suite_perf_floor(cal):
     if abs(pb.floor_s - (max(0.0, inp + out - l2) + max(0.0, out - l2)) / peak) > 1e-12 * pb.floor_s:
         raise Fail("beta != 0: C's read is not in the floor")
     # alpha = 0 (the beta-only call, §3.7) reads neither A nor B
+    l2s = float(2**20)  # 1 MiB: below B (2 MiB) and C (4 MiB), so each byte counted shows
+    fls = host.Calibration.from_values(cal.meta, cal.params, extra=dict(ex, l2_physical_bytes=l2s))
     big = {"i": 8192, "a": 4096, "j": 64}
-    pz0 = host.predict("ia,ja->ij", big, N=8, alpha_zero=True, beta=True, calib=fl)
+    pz0 = host.predict("ia,ja->ij", big, N=8, alpha_zero=True, beta=True, calib=fls)
     cz = 8.0 * 8192 * 64
-    if pz0.floor_s != (max(0.0, cz - l2) + max(0.0, cz - l2)) / peak:
-        raise Fail("alpha = 0: A and B are counted in the floor")
+    wa = (max(0.0, cz - l2s) + max(0.0, cz - l2s)) / peak
+    if abs(pz0.floor_s - wa) > 1e-12 * wa:
+        raise Fail("alpha = 0: A or B counted, or C's read missing, in the floor")
     count += 2
     # a broadcast operand (stride 0) reads one element per broadcast row
     A = ((21, 978), (978, 0), (0, 1))
     B = ((21, 978), (978, 1), (2, 3))
     Cd = ((21, 978, 21, 978), (978 * 21 * 978, 21 * 978, 978, 1), (0, 1, 2, 3))
-    pz = host.predict((A, B, Cd), N=8, calib=fl)
+    l2b = 262144.0  # 256 KiB: above A's 21 distinct elements + B, below A counted in full + B
+    flb = host.Calibration.from_values(cal.meta, cal.params, extra=dict(ex, l2_physical_bytes=l2b))
+    pz = host.predict((A, B, Cd), N=8, calib=flb)
+    if pz.status != "SUCCESS":
+        raise Fail(f"broadcast operand: {pz.status}")
     if pz.status == "SUCCESS":
-        wz = (max(0.0, 8.0 * (21 + 21 * 978) - l2) + max(0.0, out - l2)) / peak
+        wz = (max(0.0, 8.0 * (21 + 21 * 978) - l2b) + max(0.0, out - l2b)) / peak
         if abs(pz.floor_s - wz) > 1e-12 * wz:
             raise Fail("a stride-0 label is counted in the floor")
         count += 1

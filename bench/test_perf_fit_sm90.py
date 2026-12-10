@@ -98,6 +98,30 @@ class Sm90Fit(unittest.TestCase):
         with self.assertRaises(SystemExit):
             pf.fit_sm90(rows, verbose=False)
 
+    def test_power_ops_match_call_power(self):
+        """The power fit's (tc, alu) of a Hopper call are call_power's: each read back from the C
+        model through a calibration whose only energy is 1 pJ per tensor-core op / ALU op."""
+        base = {"power.clock_eff_mhz": 1500.0, "power.clock_min_mhz": 1500.0, "power.cap_w": 1e9,
+                "power.idle_w": 0.0, "power.tc_pj": 0.0, "power.alu_pj": 0.0, "power.byte_pj": 0.0,
+                "power.byte_f_pj": 0.0, "power.gamma": 1.0, "power.clock_boost_mhz": 0.0,
+                "power.act_w": 0.0, "power.act_gap_us": 0.0, "power.dram_pj": 0.0}
+
+        def probe(key):
+            return host.Calibration.from_values(self.ship.meta, self.ship.params, LIB,
+                                                dict(self.ship.extra, **dict(base, **{key: 1.0})))
+        tcc, aluc = probe("power.tc_pj"), probe("power.alu_pj")
+        seen = set()
+        for ext in ({"i": 4096, "j": 4096, "k": 4096}, {"i": 512, "j": 512, "k": 8192}):
+            for N in (8, 14):
+                kw = dict(N=N, regime="BURST", cache="REPEAT", lib=LIB)
+                p0 = host.predict("ik,jk->ij", ext, calib=self.ship, **kw)
+                seen |= {q.cls for q in p0.phases}
+                tc, alu = pf.power_ops(p0)
+                for want, c in ((tc, tcc), (alu, aluc)):
+                    p = host.predict("ik,jk->ij", ext, calib=c, **kw)
+                    self.assertAlmostEqual(p.power_w * p.time_s * 1e12 / want, 1.0, places=9)
+        self.assertTrue({"sm90", "k4_64x128"} <= seen)  # both GEMM kinds and the sm90 encodes
+
     def test_hopper_records(self):
         self.assertTrue(pf.hopper_records([{"device_cc": 90}, {"device_cc": 90}]))
         self.assertFalse(pf.hopper_records([{"device_cc": 90}, {"device_cc": 89}]))

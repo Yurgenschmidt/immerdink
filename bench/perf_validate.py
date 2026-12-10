@@ -326,7 +326,9 @@ def main(argv=None):
                   f"{100 * max(errs):.1f} % over {len(errs)} windows")
     print(f"calibration: {calib.meta['gpu']} ({calib.meta['date']}, {calib.meta['version']}, "
           f"format {calib.file_format})")
-    sys.exit(0 if ok else 1)
+    # 3: every step ran but a §6c.5 target was missed (the bands, if asked, are written); a crash
+    # exits 1. tools/calibrate.sh keeps the table on 3.
+    sys.exit(0 if ok else 3)
 
 
 if __name__ == "__main__":

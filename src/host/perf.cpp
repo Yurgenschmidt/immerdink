@@ -341,6 +341,7 @@ void to_format1_params(imd_perf_calib_t* cal) {
   cal->param[kKlDropIdx] = 0;  // v1.19
   for (int j = 0; j < kSm90Params; ++j) cal->param[kSm90 + j] = 0;  // host API 17
   cal->sm90_kernels = 0;
+  cal->l2_physical_bytes = 0;  // v22 (§6c.13): a format-2 key, so format 1 has no DRAM floor
 }
 
 // ---- features -----------------------------------------------------------------------------
@@ -1097,6 +1098,13 @@ bool calib_valid(const imd_perf_calib_t& c) {
     return false;
   if (memchr(c.library, '\0', sizeof c.library) == nullptr ||
       memchr(c.scope, '\0', sizeof c.scope) == nullptr || !user_keys_consistent(c))
+    return false;
+  // the parser's grammar (so format then parse gives the struct back): scope a word, library
+  // without the blanks the parser trims
+  if (std::strpbrk(c.scope, " \t#=\n\r") != nullptr) return false;
+  if (const size_t ll = std::strlen(c.library);
+      ll > 0 && (c.library[0] == ' ' || c.library[0] == '\t' || c.library[ll - 1] == ' ' ||
+                 c.library[ll - 1] == '\t'))
     return false;
   if (c.clock_boost_mhz > 0 && !(c.clock_boost_mhz >= c.clock_eff_mhz)) return false;
   if (c.power_cap_w > 0 && !(c.clock_eff_mhz > 0 && c.clock_min_mhz > 0 &&
@@ -2164,7 +2172,7 @@ void fill_prediction(const imd_perf_calib_t& cal, const PerfPhases& P, const Req
   r->eps_fraction = 0;
   r->tflops_eq = t > 0 ? r->flops_eq / t * 1e-12 : 0;
   const double* bc = cal.band_call[band_class_of(t)];
-  lo = std::max(t * bc[0], P.floor_s), hi = t * bc[1];
+  lo = std::max(t * bc[0], P.floor_s), hi = std::max(t * bc[1], lo);  // §6c.13: never inverted
   r->time_lo_s = lo, r->time_hi_s = hi;
   r->regime = regime;
   r->cache = q.cache;
@@ -2448,7 +2456,9 @@ imd_status_t imd_perf_calib_format(const imd_perf_calib_t* calib, char* buf, siz
                                {c.date, sizeof c.date},
                                {c.version, sizeof c.version},
                                {c.clocks, sizeof c.clocks},
-                               {c.notes, sizeof c.notes}}) {
+                               {c.notes, sizeof c.notes},
+                               {c.library, sizeof c.library},  // v22 (§6c.12)
+                               {c.scope, sizeof c.scope}}) {
     const size_t len = strnlen(p, cap);
     if (len == cap || std::memchr(p, '\n', len) != nullptr || std::memchr(p, '\r', len) != nullptr)
       return IMD_STATUS_INVALID_VALUE;  // unterminated, or not one line

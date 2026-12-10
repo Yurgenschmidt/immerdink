@@ -781,10 +781,26 @@ def power_probe(cal, gap_us, lib=None):
     return busy, dram
 
 
+def power_ops(p):
+    """(tensor-core ops, ALU ops) of a prediction, selected as perf.cpp call_power does: the ops of
+    every tensor-core phase (the K4 classes and, with an H100 / H200 table, the sm90 class's wgmma
+    "K4 gemm"), x[2] of KF / KL / PACK / K5 / DIRECT and x[3] (the residues in whole waves) of the
+    other sm90 phases (the encodes). imd_perf_phase_t has no peak field, hence the name test."""
+    tc = alu = 0.0
+    for q in p.phases:
+        if q.cls.startswith("k4_") or (q.cls == "sm90" and q.name == "K4 gemm"):
+            tc += q.ops
+        elif q.cls in ("kf", "kl", "pack", "k5", "direct"):
+            alu += q.x[2]
+        elif q.cls == "sm90":
+            alu += q.x[3]
+    return tc, alu
+
+
 def sustained_rows(records, cal, lib=None, gap_us=1.0):
     """Per method-sustained record: (case, N, measured s per call, mean power W, mean SM clock,
     tensor-core ops, ALU ops, DRAM bytes, power limit W, label). The op and byte counts come
-    from the C model's phases (perf.cpp call_power uses the same selection). v1.18: the mode
+    from the C model's phases (power_ops: perf.cpp call_power's selection). v1.18: the mode
     (DIRECT windows: " mode=direct" in the variant), whether the window touched the cap, and
     from the C model the busy share b at the launch gap gap_us and the DRAM-energy bytes."""
     out = []
@@ -800,8 +816,7 @@ def sustained_rows(records, cal, lib=None, gap_us=1.0):
         p = host.predict(r["spec"], ext, regime="BURST", cache="REPEAT", calib=cal, **kw)
         if p.status != "SUCCESS":
             continue
-        tc = sum(q.ops for q in p.phases if q.cls.startswith("k4_"))
-        alu = sum(q.x[2] for q in p.phases if q.cls in ("kf", "kl", "pack", "k5", "direct"))
+        tc, alu = power_ops(p)
         D = sum(q.bytes for q in p.phases)
         pb = host.predict(r["spec"], ext, regime="BURST", cache="COLD", calib=busy_cal, **kw)
         pd = host.predict(r["spec"], ext, regime="BURST", cache="COLD", calib=dram_cal, **kw)

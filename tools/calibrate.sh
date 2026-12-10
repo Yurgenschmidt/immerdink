@@ -108,6 +108,13 @@ if [ "$validate" = 1 ]; then
   fi
   # v1.10: the prediction bands come from the hold-out residuals and are written into the
   # calibration (format 2); the coverage printed is 2-fold cross-validated over the cases.
+  # exit 3: a §6c.5 target missed; the table and its bands are kept (the errors are printed above)
   "$py" "$root/bench/perf_validate.py" "$vdata" ${hvdata:+"$hvdata"} --calib "$out" --lib "$hostlib" --phases \
-    --bands "$out" ${sdata:+--sustained "$sdata"} || exit $?
+    --bands "$out" ${sdata:+--sustained "$sdata"}
+  rc=$?
+  if [ "$rc" -eq 3 ]; then
+    echo "calibrate.sh: the hold-out missed a DESIGN 6c.5 accuracy target (see above); table kept" >&2
+  elif [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
 fi

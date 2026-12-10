@@ -45,6 +45,17 @@ def die(msg, code=2):
     sys.exit(code)
 
 
+def shipped_gpus():
+    """The gpu names of this source tree's shipped tables (src/host/calib/*.calib)."""
+    d = os.path.join(ROOT, "src/host/calib")
+    out = set()
+    for f in sorted(os.listdir(d)):
+        if f.endswith(".calib"):
+            with open(os.path.join(d, f)) as fh:
+                out |= {ln.split("=", 1)[1].strip() for ln in fh if ln.startswith("gpu =")}
+    return out
+
+
 def card():
     """(name, (cc_major, cc_minor)) of the first visible GPU, from nvidia-smi (no CUDA context)."""
     gid = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip() or "0"
@@ -90,10 +101,17 @@ def main():
     if any(p is not None for p in peaks) and not all(p is not None for p in peaks):
         die("give all three of --peak-dram, --peak-int8 and --peak-fp64, or none")
 
-    # Everything that can be refused is refused before any GPU time is spent.
+    # What can be refused is refused before any GPU time is spent: the card, the peaks, the kernel
+    # number of --lib, an existing -o FILE. (perf_fit still refuses after the sweeps a card whose
+    # name matches a shipped table but whose SM count does not, if no --peak-* were given.)
     name, cc = card()
     if cc < (8, 0):
         die(f"{name}: compute capability {cc[0]}.{cc[1]} is not supported (8.0 or newer)")
+    if peaks[0] is None and name not in shipped_gpus():
+        die(f"{name} has no shipped table to take the peaks from: give --peak-dram, --peak-int8 "
+            f"and --peak-fp64 (from the card's data sheet)")
+    if a.out is not None and os.path.exists(os.path.abspath(a.out)):
+        die(f"{os.path.abspath(a.out)} exists; not replaced")
     want = tree_kernels(cc)
     sys.path.insert(0, os.path.join(ROOT, "python"))
     from immerdink import host  # noqa: E402 (this tree's wrapper)

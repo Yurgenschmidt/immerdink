@@ -753,7 +753,7 @@ enum { IMD_PERF_SKIP_UNREADABLE = 1,    /* the directory or the file cannot be r
        IMD_PERF_SKIP_NO_KEYS = 3,       /* format 1, or no cc and kernels: an older file      */
        IMD_PERF_SKIP_OTHER_CARD = 4,    /* cc, gpu or sm_count is not the device's            */
        IMD_PERF_SKIP_OTHER_KERNELS = 5, /* kernels is not imd_perf_kernels_id of the device   */
-       IMD_PERF_SKIP_SCOPE = 6,         /* scope is not "full"                                */
+       IMD_PERF_SKIP_SCOPE = 6,         /* scope is set and is not "full"                     */
        IMD_PERF_SKIP_SUPERSEDED = 7     /* a candidate, but a newer one was chosen            */ };
 typedef void (*imd_perf_skip_fn)(void* ctx, const char* path, int32_t reason);
 /* The table for a card, a user's first (DESIGN §6c.12): the newest table in the user directory
@@ -761,7 +761,8 @@ typedef void (*imd_perf_skip_fn)(void* ctx, const char* path, int32_t reason);
  * there is no default directory) whose cc, gpu, sm_count and kernels are the device's and the
  * library's; else imd_perf_calib_for_device's table. *source (may be NULL) and out->source =
  * IMD_PERF_SOURCE_*; *marks (may be NULL) = the table's IMD_PERF_MARK_* bits (USER_TABLE for a
- * user's table). Every file of the directory not chosen, and a directory that cannot be read, is
+ * user's table). Every .calib entry of the directory not chosen (other names and subdirectories are
+ * ignored), and a directory that cannot be read, is
  * reported to on_skip (may be NULL) with an IMD_PERF_SKIP_* reason; neither is an error. Reads the
  * directory on every call: call it once per device. Statuses as imd_perf_calib_for_device, and
  * INVALID_VALUE for an out whose struct_size is below host API 22's. */
