@@ -14,7 +14,8 @@ build/
 .claude/
 bench/accuracy/__pycache__/
 
-# Benchmark output stays local; comparison campaigns live in the evaluation workspace
+# Benchmark output stays local (results go into PR descriptions); comparison campaigns live in the evaluation workspace
+/results/
 bench/results/
 bench/accuracy/results/
 __pycache__/
