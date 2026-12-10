@@ -116,7 +116,7 @@ def main():
     ap.add_argument("--selftest", action="store_true", help="check the occupancy rule and the parser on hand-derived cases")
     ap.add_argument("--threads", type=int, default=256, help="threads per block (default 256, contract.cu's kThreads)")
     ap.add_argument("--dyn", type=int, default=0, help="dynamic shared memory per block in bytes, added to every kernel")
-    ap.add_argument("--match", default="", help="only kernels whose demangled name matches this regex")
+    ap.add_argument("--match", default="", help="only kernels whose printed name (namespaces and parameters dropped) matches this regex")
     ap.add_argument("--arch", action="append", help="architectures to show, in order (default: all in the file)")
     a = ap.parse_args()
     if a.selftest:
@@ -131,7 +131,7 @@ def main():
     archs = a.arch or list(collections.OrderedDict.fromkeys(r["arch"] for r in recs))
     table = collections.defaultdict(dict)
     for r in recs:
-        if r["arch"] in archs and re.search(a.match, dem[r["name"]]):
+        if r["arch"] in archs and re.search(a.match, short(dem[r["name"]])):
             table[short(dem[r["name"]])][r["arch"]] = r
     print(f"threads per block {a.threads}, dynamic shared memory {a.dyn} B; cell = registers / blocks per SM (limiter)"
           " [spill store+load B]")
