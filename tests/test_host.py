@@ -2348,6 +2348,16 @@ def suite_perf_sm90(cal):
         raise Fail(f"for_device(H100): {marks}")
     if text100 == text:
         raise Fail("the H100 and H200 tables are the same text")
+    # the RTX PRO 6000 Blackwell table: canonical text, round trip, no sm90 class, no marks on its own card
+    bw, marks = host.Calibration.for_device((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition")
+    with open(os.path.join(ROOT, "src/host/calib/rtxpro6000_sm120.calib")) as f:
+        textbw = f.read()
+    if bw.format() != textbw or bytes(host.Calibration.parse(textbw)._raw) != bytes(bw._raw):
+        raise Fail("the RTX PRO 6000 table is not its canonical text, or does not round trip")
+    if marks != set() or bw.has_sm90 or bw.meta["gpu"] != "NVIDIA RTX PRO 6000 Blackwell Server Edition":
+        raise Fail(f"for_device(RTX PRO 6000): {marks}")
+    if textbw == cal.format():
+        raise Fail("the RTX PRO 6000 table is the default table's text")
     # (1) which table a card gets
     for cc, sms, name, table, want in (
             ((9, 0), 132, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE"}),
@@ -2359,7 +2369,10 @@ def suite_perf_sm90(cal):
             ((8, 9), 128, "NVIDIA GeForce RTX 4090", cal.format(), set()),
             ((8, 9), 80, "NVIDIA GeForce RTX 4080", cal.format(), {"OTHER_CARD"}),
             ((8, 9), 132, "NVIDIA H100 80GB HBM3", cal.format(), {"OTHER_CARD"}),
-            ((12, 0), 170, "NVIDIA GeForce RTX 5090", cal.format(), {"OTHER_CARD"})):
+            ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition", textbw, set()),
+            ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", textbw, {"OTHER_CARD"}),
+            ((12, 0), 170, "NVIDIA GeForce RTX 5090", textbw, {"OTHER_CARD"}),
+            ((8, 9), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition", cal.format(), {"OTHER_CARD"})):
         c, mk = host.Calibration.for_device(cc, sms, name)
         if mk != want or c.format() != table:
             raise Fail(f"for_device({cc}, {sms}, {name}): {mk}")

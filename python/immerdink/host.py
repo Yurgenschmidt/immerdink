@@ -845,7 +845,7 @@ class Calibration:
     def for_device(cls, cc, sm_count, name, lib=None):
         """Host API 17: (calibration, marks), the shipped table for a card (imd_perf_calib_for_device,
         CUDA-free): for compute capability (9, 0) the H100 table if name is "NVIDIA H100 80GB HBM3",
-        else the H200 table; any other card the default one. marks: a
+        else the H200 table; for (12, 0) the RTX PRO 6000 Blackwell table; any other card the default one. marks: a
         frozenset of PERF_MARKS names ("APPROXIMATE", "OTHER_CARD", "OTHER_KERNELS")."""
         h = load(lib) if not isinstance(lib, HostLibrary) else lib
         d = _DeviceClass(C.sizeof(_DeviceClass), int(cc[0]), int(cc[1]), int(sm_count), 0, 0, 0,

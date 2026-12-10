@@ -4580,7 +4580,7 @@ hold it.
 **API (host API 17).**
 - `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: with compute capability
   9.0 the table whose `gpu` is the card's name (the H100 table for "NVIDIA H100 80GB HBM3"), the H200 table for every
-  other 9.0 card; else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
+  other 9.0 card; with 12.0 the RTX PRO 6000 Blackwell table (below); else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
   calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
@@ -4623,6 +4623,27 @@ worst 27.9 %, predictions 9 % short on average. The target for a first table is 
 - The GEMM of the rings and the large dimer QZ read takes 1.25 to 1.5 times its prediction in both layouts; the cause is
   not known (the clock was only recorded as a median over the whole call). Call times of these long calls also vary
   between repetitions (up to 84 % of the median on the contiguous dimer TZ ring), so their errors per call are uncertain.
+
+**The RTX PRO 6000 Blackwell table** (`src/host/calib/rtxpro6000_sm120.calib`, for "NVIDIA RTX PRO 6000 Blackwell Server
+Edition", compute capability 12.0, 188 SMs). The RTX PRO 6000 is a Blackwell card. An sm_120 build runs the same kernels
+as the RTX 4090 (sequence set 0, `mma.sync` K4, no `sm90` class), so this table has the 4090 table's form. It was made
+with the standard recalibration (§6c.2), not the Hopper-only fit above: the calibration and cache sweeps
+(`bench/sweep_calib.txt`, `bench/sweep_cache.txt`) on one card, fitted by `bench/perf_fit.py`; bands from the hold-out
+sweep (`bench/sweep_perf_validate.txt`, `bench/perf_validate.py --bands`). There is no power model (no sustained sweep),
+so SUSTAINED predicts as BURST. `peak_dram_bytes_per_s` is the data sheet's 1.597 TB/s; the INT8 and FP64 peaks are
+derived (the 4090's rates per SM and clock, times 188 SMs and 2430 MHz) and enter only the lower bounds. Hold-out,
+198 calls the fit has not seen, REPEAT:
+
+| measured call | calls | median \|err\| | 90th percentile | target (§6c.5) | the 4090 table on the same calls |
+|---|---|---|---|---|---|
+| ≥ 1 ms | 64 | 1.7 % | 6.2 % | 5 % / 15 % | 30.9 % / 38.4 % |
+| 100 µs – 1 ms | 65 | 3.5 % | 10.1 % | 10 % / 20 % | 25.6 % / 39.1 % |
+| < 100 µs | 70 | 7.1 % | 23.2 % | 15 % / 30 % | 8.7 % / 19.4 % |
+
+The 4090 table predicted the calls of 1 ms or more 1.31 times too long (median; 1.19 to 1.55). Every other 12.0 card
+(an RTX 5090, the Workstation Edition) gets this table too, marked `OTHER_CARD`. They run the same kernels, but they were
+not measured, so it is not known whether this table or the 4090 table predicts them better. Known limits: the clock was not
+locked (the card settled near 2360 MHz); the bands' cross-validated coverage at the 5 / 95 % quantiles is 81 %.
 
 **Tests.** `host_perf` checks the encode and GEMM phases against a transcription of this section on random shapes (both
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
@@ -6980,5 +7001,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Added later, without a new host API number: the shipped H100 table `src/host/calib/h100_sm90.calib` (approximate).
   `imd_perf_calib_for_device` returns it for a 9.0 card named "NVIDIA H100 80GB HBM3" (marked `OTHER_CARD`
   as before if the SM count is not the table's 132); every other 9.0 card still gets the H200 table. No function, struct or format changes.
+- Added later, without a new host API number: the shipped RTX PRO 6000 Blackwell table `src/host/calib/rtxpro6000_sm120.calib`
+  (§6c.11). `imd_perf_calib_for_device` returns it for every 12.0 card, marked `OTHER_CARD` unless the card's name and
+  SM count are the table's; 12.0 cards got the default table before. No function, struct or format changes.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
