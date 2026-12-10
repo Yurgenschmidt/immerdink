@@ -250,6 +250,11 @@ add_executable(test_tc05_desc test_tc05_desc.cu)
 target_link_libraries(test_tc05_desc PRIVATE imd_cutlass)
 target_compile_options(test_tc05_desc PRIVATE --expt-relaxed-constexpr)
 add_test(NAME tc05_desc COMMAND test_tc05_desc)
+# Issue 109 step 4: the tcgen05 accumulator's TMEM layout and the .32x32b load (CuTe vs PTX figures). CPU only.
+add_executable(test_tc05_tmem test_tc05_tmem.cu)
+target_link_libraries(test_tc05_tmem PRIVATE imd_cutlass)
+target_compile_options(test_tc05_tmem PRIVATE --expt-relaxed-constexpr)
+add_test(NAME tc05_tmem COMMAND test_tc05_tmem)
 
 # PLAN M1: exhaustive CPU check of the §3.5 / §3.6 modular reductions (the kernels' code).
 find_package(Threads REQUIRED)
