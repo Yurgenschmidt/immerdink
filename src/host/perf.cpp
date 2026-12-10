@@ -40,6 +40,7 @@ namespace c = imd::constants;
 #include "perf_calib_default.inc"
 #include "perf_calib_h200.inc"
 #include "perf_calib_h100.inc"
+#include "perf_calib_rtxpro6000.inc"
 #pragma GCC diagnostic pop
 
 constexpr int kP = IMD_PERF_MAX_PARAMS;
@@ -1383,7 +1384,7 @@ const Shipped& shipped() {
       parse_shipped(std::string_view(kPerfCalibDefault, sizeof kPerfCalibDefault - 1));
   return kShipped;
 }
-// Host API 17 (§6c.11): the H200 and H100 tables, returned by imd_perf_calib_for_device only.
+// Host API 17 (§6c.11): the H200, H100 and RTX PRO 6000 tables, returned by imd_perf_calib_for_device only.
 const Shipped& shipped_h200() {
   static const Shipped kShipped =
       parse_shipped(std::string_view(kPerfCalibH200, sizeof kPerfCalibH200 - 1));
@@ -1392,6 +1393,11 @@ const Shipped& shipped_h200() {
 const Shipped& shipped_h100() {
   static const Shipped kShipped =
       parse_shipped(std::string_view(kPerfCalibH100, sizeof kPerfCalibH100 - 1));
+  return kShipped;
+}
+const Shipped& shipped_rtxpro6000() {
+  static const Shipped kShipped =
+      parse_shipped(std::string_view(kPerfCalibRtxPro6000, sizeof kPerfCalibRtxPro6000 - 1));
   return kShipped;
 }
 const imd_perf_calib_t* shipped_calib() { return &shipped().cal; }
@@ -1456,8 +1462,8 @@ imd_status_t calib_default(imd_perf_calib_t* out, CalibErr* e) {
 }
 
 // Host API 17 (§6c.11): the shipped table for a card. compute capability 9.0: the H100 table if its gpu
-// is the card's name, else the H200 table; every other card: the 4090 table (the default). The marks
-// say what does not fit.
+// is the card's name, else the H200 table; 12.0: the RTX PRO 6000 Blackwell table; every other card:
+// the 4090 table (the default). The marks say what does not fit.
 imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out, int32_t* marks) {
   if (marks != nullptr) *marks = 0;
   if (d == nullptr || out == nullptr || out->struct_size < sizeof(imd_perf_calib_t))
@@ -1468,10 +1474,15 @@ imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out
   if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
   if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
   const bool hopper = d->cc_major == 9 && d->cc_minor == 0;
-  // sm_90: by the card's full name; every other sm_90 card keeps the H200 table it had before
+  const bool sm120 = d->cc_major == 12 && d->cc_minor == 0;
+  // sm_90: by the card's full name; every other sm_90 card keeps the H200 table it had before.
+  // sm_120: the RTX PRO 6000 table for every 12.0 card (the same kernels; marked OTHER_CARD below
+  // unless it is the card the table was measured on).
   const Shipped& sh =
-      !hopper ? shipped()
-              : std::strcmp(d->name, shipped_h100().cal.gpu) == 0 ? shipped_h100() : shipped_h200();
+      sm120    ? shipped_rtxpro6000()
+      : !hopper ? shipped()
+      : std::strcmp(d->name, shipped_h100().cal.gpu) == 0 ? shipped_h100()
+                                                          : shipped_h200();
   if (sh.cal.format == 0) return IMD_STATUS_INVALID_VALUE;
   const uint32_t size = out->struct_size;
   std::memcpy(out, &sh.cal, sizeof sh.cal);

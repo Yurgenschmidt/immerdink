@@ -635,8 +635,8 @@ enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wide
                                            or beta, whose rates come from another card (K0's few
                                            microseconds do not set it)                          */ };
 /* The shipped table for a card: with compute capability 9.0 the H100 table for the card it was
- * measured on (name "NVIDIA H100 80GB HBM3"), the H200 table for every other one; else the
- * default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
+ * measured on (name "NVIDIA H100 80GB HBM3"), the H200 table for every other one; with 12.0 the
+ * RTX PRO 6000 Blackwell table; else the default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the result to the imd_perf_*
  * functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or
  * for an out whose struct_size is below host API 17's. */
 struct imd_device_class_s;
