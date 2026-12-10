@@ -2068,6 +2068,167 @@ def suite_perf_v120(cal):
     return count
 
 
+
+def suite_perf_user_tables(cal):
+    """DESIGN §6c.12 (host API 22): time tables made by users. The keys cc / kernels / library /
+    scope (grammar, the sm90 rule, round trip, marks), imd_perf_kernels_id and the lookup
+    imd_perf_calib_for_device_ex on temporary directories. Returns the number of checks."""
+    count = 0
+
+    def refused(text, reason):
+        try:
+            host.Calibration.parse(text)
+        except host.CalibrationError as e:
+            if e.reason != reason:
+                raise Fail(f"refused with {e.reason}, want {reason}: {e}")
+            return
+        raise Fail(f"accepted, want {reason}")
+
+    bw_name, h100_name, rtx = ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA H100 80GB HBM3",
+                               "NVIDIA GeForce RTX 4090")
+    bw, _ = host.Calibration.for_device((12, 0), 188, bw_name)
+    h100, _ = host.Calibration.for_device((9, 0), 132, h100_name)
+    # (1) kernel numbers by table set
+    for cc, want in (((8, 0), 1), ((8, 6), 1), ((8, 9), 1), ((12, 0), 1), ((9, 0), 1), ((7, 5), 0),
+                     ((10, 0), 1)):
+        if host.perf_kernels_id(cc) != want:
+            raise Fail(f"perf_kernels_id({cc}) = {host.perf_kernels_id(cc)}, want {want}")
+        count += 1
+
+    def user(base, date="2026-12-10T21:00:00Z", **keys):
+        ex = dict(base.extra, **keys)
+        return host.Calibration.from_values(dict(base.meta, date=date), base.params, None, ex)
+
+    # (2) grammar and round trip
+    u = user(bw, cc="12.0", kernels=1, library="d7017b1", scope="full")
+    t = u.format()
+    for line in ("cc = 12.0\n", "kernels = 1\n", "library = d7017b1\n", "scope = full\n"):
+        if line not in t:
+            raise Fail(f"format lacks {line!r}")
+        count += 1
+    if host.Calibration.parse(t).format() != t or bytes(host.Calibration.parse(t)._raw) != bytes(u._raw):
+        raise Fail("a user table does not round trip")
+    if u.extra["cc"] != "12.0" or u.extra["kernels"] != 1 or u.source is not None:
+        raise Fail(f"extra / source of a parsed user table: {u.extra.get('cc')} {u.source}")
+    if bw.format() == t or "kernels =" in bw.format() or "cc =" in cal.format():
+        raise Fail("a shipped table gained a user key")
+    count += 3
+    refused(t.replace("kernels = 1\n", ""), "MISSING_KEY")
+    refused(t.replace("cc = 12.0\n", ""), "MISSING_KEY")
+    for bad in ("12", "12.10", "0.0", "100.0", "a.b", "12.0.1"):
+        refused(t.replace("cc = 12.0", f"cc = {bad}"), "VALUE")
+    for bad in ("0", "-1", "1000001", "1.5"):
+        refused(t.replace("kernels = 1\n", f"kernels = {bad}\n"), "VALUE")
+    refused(t.replace("library = d7017b1", "library = " + "x" * 48), "TOO_LONG")
+    refused(t.replace("library = d7017b1", "library ="), "VALUE")
+    refused(t.replace("scope = full", "scope = two words"), "VALUE")
+    refused(t.replace("format = 2", "format = 1"), "FORMAT2_KEY")
+    host.Calibration.parse(t.replace("scope = full", "scope = quick:ehrenfest"))  # kept, skipped later
+    count += 16
+    # the sm90 rule: a 9.0 table has the sm90 class with the same number; no other card's has it
+    hu = user(h100, cc="9.0", kernels=1, scope="full")
+    if not hu.has_sm90 or host.Calibration.parse(hu.format()).format() != hu.format():
+        raise Fail("an H100 user table")
+    refused(hu.format().replace("\nkernels = 1\n", "\nkernels = 2\n"), "INCONSISTENT")  # not sm90.kernels
+    refused(hu.format().replace("cc = 9.0", "cc = 12.0"), "INCONSISTENT")
+    refused(t.replace("cc = 12.0", "cc = 9.0"), "INCONSISTENT")
+    count += 4
+    # marks: a number of another build is OTHER_KERNELS; the keys alone mark nothing
+    if host.perf_marks(calib=u) != frozenset():
+        raise Fail(f"marks of a user table read from text: {host.perf_marks(calib=u)}")
+    if host.perf_marks(calib=host.Calibration.parse(t.replace("kernels = 1\n", "kernels = 7\n"))) != {"OTHER_KERNELS"}:
+        raise Fail("a table of other kernels is not marked")
+    count += 2
+
+    # (3) the lookup
+    def lookup(d, name=bw_name, cc=(12, 0), sms=188):
+        c, m, src, sk = host.Calibration.for_device_ex(cc, sms, name, d)
+        return c, m, src, {os.path.basename(p): r for p, r in sk}
+
+    old_env = os.environ.pop("IMMERDINK_CALIB_DIR", None)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, text):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            put("a.calib", t)
+            put("b-older.calib", user(bw, date="2026-12-09T08:00:00Z", cc="12.0", kernels=1).format())
+            put("noke.calib", bw.format())
+            put("bad.calib", "nonsense\n")
+            put("k2.calib", t.replace("kernels = 1\n", "kernels = 2\n"))
+            put("sm170.calib", t.replace("sm_count = 188", "sm_count = 170"))
+            put("other.calib", t.replace(bw_name, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"))
+            put("quick.calib", t.replace("scope = full", "scope = quick:ehrenfest"))
+            put("ignored.txt", t)
+            os.mkdir(os.path.join(d, "dir.calib"))
+            fifo = hasattr(os, "mkfifo")
+            if fifo:
+                os.mkfifo(os.path.join(d, "fifo.calib"))  # never opened: the lookup cannot block
+            c, m, src, sk = lookup(d)
+            want = {"b-older.calib": "SUPERSEDED", "noke.calib": "NO_KEYS", "bad.calib": "INVALID",
+                    "k2.calib": "OTHER_KERNELS", "sm170.calib": "OTHER_CARD", "other.calib": "OTHER_CARD",
+                    "quick.calib": "SCOPE"}
+            if fifo:
+                want["fifo.calib"] = "UNREADABLE"
+            if src != "USER" or m != {"USER_TABLE"} or c.meta["date"] != "2026-12-10T21:00:00Z" or \
+                    c.source != "USER" or sk != want:
+                raise Fail(f"lookup: {src} {m} {c.meta['date']} {sk}")
+            if host.perf_marks(calib=c) != {"USER_TABLE"} or c.format() != t:
+                raise Fail("the chosen table's marks or text")
+            count += 3
+            # a tie on the date goes to the greater file name; a newer date wins over the name
+            put("z-same.calib", t.replace("library = d7017b1", "library = zzz"))
+            c, _, _, sk = lookup(d)
+            if c.extra["library"] != "zzz" or sk.get("a.calib") != "SUPERSEDED":
+                raise Fail(f"tie: {c.extra['library']} {sk.get('a.calib')}")
+            put("0-newest.calib", user(bw, date="2026-12-11T00:00:00Z", cc="12.0", kernels=1).format())
+            c, _, _, sk = lookup(d)
+            if c.meta["date"] != "2026-12-11T00:00:00Z" or sk.get("z-same.calib") != "SUPERSEDED":
+                raise Fail("the newest date does not win")
+            count += 2
+            # another card: nothing of its own here, its shipped table; the 5090 a stand-in
+            c, m, src, sk = lookup(d, rtx, (8, 9), 128)
+            if src != "SHIPPED_CARD" or m != frozenset() or c.format() != cal.format() or \
+                    set(sk.values()) - {"OTHER_CARD", "INVALID", "NO_KEYS", "UNREADABLE"}:
+                raise Fail(f"4090 with a Blackwell directory: {src} {m} {sk}")
+            c, m, src, _ = lookup(d, "NVIDIA GeForce RTX 5090", (12, 0), 170)
+            if src != "DEFAULT" or m != {"OTHER_CARD"} or c.format() != bw.format():
+                raise Fail(f"5090: {src} {m}")
+            count += 2
+            # "" = no directory; None = the environment variable, unset = none
+            _, _, src, sk = lookup("")
+            _, _, src2, sk2 = lookup(None)
+            os.environ["IMMERDINK_CALIB_DIR"] = d
+            _, m3, src3, _ = lookup(None)
+            os.environ["IMMERDINK_CALIB_DIR"] = ""
+            _, _, src4, _ = lookup(None)
+            del os.environ["IMMERDINK_CALIB_DIR"]
+            if (src, sk, src2, sk2, src3, m3, src4) != ("SHIPPED_CARD", {}, "SHIPPED_CARD", {}, "USER",
+                                                        {"USER_TABLE"}, "SHIPPED_CARD"):
+                raise Fail(f"directory choice: {src} {src2} {src3} {src4}")
+            count += 4
+        # a directory that does not exist: reported, not an error
+        _, _, src, sk = lookup("/nonexistent/immerdink-calib")
+        if src != "SHIPPED_CARD" or list(sk.values()) != ["UNREADABLE"]:
+            raise Fail(f"missing directory: {src} {sk}")
+        # an H100 user table is chosen for the H100, with the sm90 class's own mark
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "h100.calib"), "w") as f:
+                f.write(hu.format())
+            c, m, src, sk = lookup(d, h100_name, (9, 0), 132)
+            if src != "USER" or m != {"USER_TABLE", "APPROXIMATE"} or not c.has_sm90 or sk:
+                raise Fail(f"H100 user table: {src} {m} {sk}")
+            _, _, src, sk = lookup(d, "NVIDIA H200", (9, 0), 132)
+            if src != "SHIPPED_CARD" or sk != {"h100.calib": "OTHER_CARD"}:
+                raise Fail(f"H200 with an H100 user table: {src} {sk}")
+        count += 3
+    finally:
+        if old_env is None:
+            os.environ.pop("IMMERDINK_CALIB_DIR", None)
+        else:
+            os.environ["IMMERDINK_CALIB_DIR"] = old_env
+    return count
+
 def suite_perf_v119(cal):
     """DESIGN v1.19 §6c.9 (host API 13, no struct growth): the optional key warm.kl_drop, the
     share of the REPEAT / WARM saving that KL reads do not get (stored in the last parameter
@@ -2898,6 +3059,9 @@ def suite_perf(args):
     n_sm90 = suite_perf_sm90(cal)  # DESIGN §6c.11 (host API 17, the H100 / H200 time model)
     if args.verbose:
         print(f"  ok  sm90 class and H200 table: {n_sm90} checks")
+    n_user = suite_perf_user_tables(cal)  # DESIGN §6c.12 (host API 22, tables made by users)
+    if args.verbose:
+        print(f"  ok  user tables: {n_user} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
     n_v120 = suite_perf_v120(cal)  # DESIGN v1.20 §6c.10 (kl.chain)
     if args.verbose:

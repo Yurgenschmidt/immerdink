@@ -1151,6 +1151,32 @@ def fit_kl_drop(samples, cal0, names, fref=0.0, grid=None, verbose=True):
     return best[1]
 
 
+def user_table_keys(ok, gpu, sms, lib):
+    """Host API 22 (DESIGN §6c.12): the keys of a table made by a user, from the records: cc
+    (device_cc), kernels (this host library's number for that cc), library (the records'
+    commit), scope full; and "_peaks", the peaks of the shipped table measured on this card
+    ({} if there is none). Exits for compute capability 9.0: this fit has no sm90 class."""
+    ccs = {int(r["device_cc"]) for r in ok if r.get("device_cc")}
+    if len(ccs) != 1:
+        sys.exit(f"--user-table: the records need one device_cc, have {sorted(ccs)}")
+    cc = divmod(ccs.pop(), 10)
+    kern = host.perf_kernels_id(cc, lib)
+    if kern == 0:
+        sys.exit(f"--user-table: compute capability {cc[0]}.{cc[1]} is not supported")
+    if cc == (9, 0):
+        sys.exit("--user-table: compute capability 9.0 runs the sm90 kernels, whose class this "
+                 "fit does not make (DESIGN §6c.11); keep the shipped H100 / H200 tables")
+    commits = {r.get("commit") for r in ok if r.get("commit")}
+    if len(commits) != 1:
+        sys.exit(f"--user-table: the records need one commit, have {sorted(commits)}")
+    shipped, marks = host.Calibration.for_device(cc, sms, gpu, lib)
+    peaks = {} if "OTHER_CARD" in marks else {
+        k: shipped.meta[k] for k in ("peak_dram_bytes_per_s", "peak_int8_ops_per_s",
+                                     "peak_fp64_flops_per_s")}
+    return {"cc": f"{cc[0]}.{cc[1]}", "kernels": kern, "library": commits.pop()[:47],
+            "scope": "full", "_peaks": peaks}
+
+
 def main(argv=None):
     global USE_RECORD_CLOCK
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1167,6 +1193,12 @@ def main(argv=None):
                     help="notes string (default or \"\": the fit's sample counts, cut to fit)")
     ap.add_argument("--worst", type=int, default=0, help="print the N worst phases per class")
     ap.add_argument("--sm-count", type=int, default=None, help="override the records' sm_count")
+    # host API 22 (DESIGN §6c.12): a table made by a user
+    ap.add_argument("--user-table", action="store_true",
+                    help="write the keys cc, kernels, library and scope (from the records' "
+                         "device_cc and commit, the kernel number from --lib); peaks not "
+                         "given come from the shipped table measured on this card")
+    ap.add_argument("--date", default=None, help="the date key (default: today, ISO)")
     ap.add_argument("--l2-bytes", type=float, default=None,
                     help="override the records' l2_bytes (needed for records without it; "
                          "an RTX 4090 defaults to 72 MiB)")
@@ -1297,13 +1329,20 @@ def main(argv=None):
         l2 = 72 * 2**20
     peaks = {"peak_dram_bytes_per_s": a.peak_dram, "peak_int8_ops_per_s": a.peak_int8,
              "peak_fp64_flops_per_s": a.peak_fp64}
+    user = user_table_keys(ok, gpu, sms, a.lib) if a.user_table else None
+    if user is not None:
+        if a.format1:
+            ap.error("--user-table needs calibration format 2")
+        for k, v in user.pop("_peaks").items():
+            if peaks[k] is None:
+                peaks[k] = v
     for k, v in zip(peaks, (1008e9, 660.6e12, 1.29e12)):  # RTX 4090 datasheet
         if peaks[k] is None:
             if not is4090:
                 sys.exit(f"{gpu}: pass --peak-dram, --peak-int8 and --peak-fp64 (datasheet)")
             peaks[k] = v
     commit = next((r.get("commit") for r in ok if r.get("commit")), "unknown")
-    meta = {"gpu": gpu, "sm_count": sms, "date": datetime.date.today().isoformat(),
+    meta = {"gpu": gpu, "sm_count": sms, "date": a.date or datetime.date.today().isoformat(),
             "version": a.version or fit_text(f"immerdink {commit}, host API {host.API_VERSION}",
                                              "version"),
             "clocks": fit_text(clock_summary(records), "clocks"), **peaks, "l2_bytes": l2}
@@ -1451,6 +1490,8 @@ def main(argv=None):
         f"fit on {len(samples)} calls ({len(ok)} records) by bench/perf_fit.py", "notes")
     if probs := check_meta(meta):  # a caller's --notes is never cut silently
         sys.exit("calibration metadata cannot be written (DESIGN §6c.3):\n  " + "\n  ".join(probs))
+    if user is not None:
+        extra.update(user)
     cal = host.Calibration.from_values(meta, params, a.lib, extra)
     text = cal.format()
     with open(a.out, "w") as f:

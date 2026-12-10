@@ -4663,6 +4663,112 @@ layouts, batches, residue groups, K chunks, a packed operand), the grammar, the 
 `host_perf_sm90` walks through every launch of random plans as `gemm_k4.cu` does and compares all features, bytes and
 counts.
 
+### 6c.12 Time tables made by users **[host API 22, issue 23]**
+
+**What and why.** A *time table* (a calibration, §6c.2) is the file of rates the time model uses to predict how long a
+contraction takes on one card. immerdink ships four (RTX 4090, H200, H100, RTX PRO 6000; §6c.11). A user with another
+card, or one who wants a table measured on their own machine, can make one with `tools/immerdink-calibrate`, keep it in
+a directory of their choice, and have `imd_perf_calib_for_device_ex` prefer it to the shipped tables. The promise: **a
+table is only chosen for the kernels it was measured with, on the card it was measured on.** Tables made this way are
+not shipped and not checked by immerdink's tests; the hold-out check (`--validate`) is the user's evidence.
+
+**Which kernels a table describes.** A kernel change that changes speed makes every table measured before it wrong.
+The kernels a card runs follow its *table set*, the `IMD_TABLE_*` that `imd_device_select` gives it (§6h), and each
+table set has a number, raised with every such change:
+- `IMD_PERF_KERNELS`: the kernels of `IMD_TABLE_SM89`, which every supported card but compute capability 9.0 gets
+  today (sm_80 to sm_89, sm_120; the `mma.sync` kernels), with the hardware GEMM kernels (§6i) on those cards. Starts
+  at 1.
+- `IMD_PERF_SM90_KERNELS` (host API 17): the kernels of `IMD_TABLE_SM90` (compute capability 9.0). Unchanged.
+
+`imd_perf_kernels_id(cc_major, cc_minor)` returns the number for a card (0 if it is not supported). **Raise the number
+of a set with every change that changes the speed of its kernels, including a kernel it shares with another set** (K0,
+K1 + K2, KF, K5, beta and DIRECT run on every card): then users' tables for that set stop being chosen, and the users make
+new ones. **A new table set gets its own number**; the library does not compile until it has one (a `static_assert` on
+`IMD_TABLE_COUNT`).
+
+**New optional keys (format 2).**
+
+| key | value | field |
+|---|---|---|
+| `cc` | the card's compute capability, e.g. `12.0` | `cc_major`, `cc_minor` |
+| `kernels` | the number of the card's table set (above) | `kernels` |
+| `library` | the commit that measured the table, at most 47 bytes; information only, never compared | `library` |
+| `scope` | a word: `full` when every class was fitted. Other words (quick tables, which fit only some classes) are not made yet; the lookup skips them | `scope` |
+
+Rules, checked by the parser (`INCONSISTENT` or `MISSING_KEY`) and by every function that takes a calibration:
+- `cc` and `kernels` come together or not at all: a number means nothing without its set.
+- A table with `kernels` has the `sm90` class (§6c.11) exactly when its `cc`'s table set is `IMD_TABLE_SM90`, and then
+  `sm90.kernels` equals `kernels`. Without this rule a 9.0 table fitted by `bench/perf_fit.py` (no `sm90` class) would
+  be predicted with the wrong kernels' model.
+
+The shipped tables have none of these keys and predict, format and mark exactly as before. A table that has `kernels`,
+with a number other than `imd_perf_kernels_id` of its `cc`, is marked `OTHER_KERNELS` by `imd_perf_marks`, as the
+`sm90` class is.
+
+**Struct.** `imd_perf_calib_t` grows by a version-22 tail after `reserved16`: `int32_t kernels, cc_major, cc_minor,
+source; char library[48], scope[48];` (3760 to 3872 bytes). A smaller `struct_size` gets the calibration without the
+tail, as with every earlier tail. `source` is not a key: the lookup below sets it, and every other function leaves it 0.
+
+**The lookup.** `imd_perf_calib_for_device_ex(device, user_dir, out, marks, source, on_skip, ctx)`:
+1. **A user table**, if there is a user directory: `user_dir` if not NULL (`""`: none), else the environment variable
+   `IMMERDINK_CALIB_DIR` if set and not empty (read with `getenv` on every call: do not change it while another
+   thread calls the lookup), else none. **There is no default directory**: the library never reads a place its caller
+   did not name. The files read are those directly in the directory (not in its subdirectories) whose names end in
+   `.calib` and that are regular files (through symbolic links). A file is a candidate when it parses as format 2, its
+   `cc`, `gpu` and `sm_count` are the device's, its `kernels` is `imd_perf_kernels_id` of the device, and its `scope`
+   is `full`. Of the candidates, the one with the greatest `date` (byte order; `immerdink-calibrate` writes ISO UTC
+   date-times such as `2026-12-10T21:16:33Z`) wins, ties to the greatest file name.
+2. Else **the shipped table for the device**, as `imd_perf_calib_for_device` (§6c.11).
+
+`*source` and `out->source` say which: `IMD_PERF_SOURCE_USER` (1), `IMD_PERF_SOURCE_SHIPPED_CARD` (2: the shipped
+table measured on this card, without `OTHER_CARD`) or `IMD_PERF_SOURCE_DEFAULT` (3: no table for this card; a shipped
+table of another card stands in, marked `OTHER_CARD`). `*marks` is the result's marks; for a user table they include
+the new bit `IMD_PERF_MARK_USER_TABLE` (16) and never `OTHER_CARD` or `OTHER_KERNELS`. `imd_perf_marks` of the table,
+and of every prediction made with it, includes the bit too.
+
+Every `.calib` file of the directory that was not chosen is reported to `on_skip(ctx, path, reason)` (may be NULL;
+`path` is valid only during the call), with the reason `IMD_PERF_SKIP_UNREADABLE` (the directory or the file cannot be
+read, or is not a regular file: a FIFO is never opened), `_INVALID` (does not parse; `imd_perf_calib_load_ex` names the
+line), `_NO_KEYS` (format 1, or no `cc` and `kernels`: an older file), `_OTHER_CARD`, `_OTHER_KERNELS`, `_SCOPE` or
+`_SUPERSEDED` (a candidate, but another one won). A user directory that cannot be read is reported the same way and
+is not an error: the lookup goes on to step 2. Statuses as `imd_perf_calib_for_device`, plus `INVALID_VALUE` for an
+`out` whose `struct_size` is below version 22's.
+
+The lookup reads the directory and parses every `.calib` file in it on every call (each at most 1 MiB): a planner calls
+it once per device and keeps the table. `imd_perf_calib_for_device` is unchanged (step 2 alone). Python:
+`host.Calibration.for_device_ex(cc, sm_count, name, user_dir=None)` returns `(calibration, marks, source, skipped)`,
+`skipped` a list of `(path, reason)`; `host.perf_kernels_id(cc)`; `Calibration.source`.
+
+**Making a table: `tools/immerdink-calibrate`.** A command, not a library function: the measurements need the per-phase
+timing hooks, which only a profiling build of the library has (`IMMERDINK_PROFILE=ON`, §6c.2), and the fit is in Python.
+The project has no install step, so the command runs from an immerdink source tree, and that tree must be the commit of
+the library that will use the table: it builds the profiling bench from the tree and runs `tools/calibrate.sh`, whose
+fit (`bench/perf_fit.py --user-table`) writes the new keys from the records (`device_cc`, `commit`) and the tree's
+kernel number.
+- `tools/immerdink-calibrate [--store DIR | -o FILE] [--validate] [--sustained] [--lib LIB] [--peak-dram B --peak-int8 OPS
+  --peak-fp64 FLOPS]`. `--store` defaults to `$IMMERDINK_CALIB_DIR` (one of the two is needed); the file is named
+  `<gpu>-sm<sm_count>-k<kernels>-<UTC time>.calib`.
+- **Nothing half made is ever chosen**: the table is written under a temporary name that does not end in `.calib` and is
+  linked to its final name only when every step, `--validate` included, has succeeded; an existing file is never
+  replaced.
+- **What is refused before any GPU time:** compute capability 9.0 (its `sm90` class is not made by
+  `bench/perf_fit.py`, §6c.11; those cards keep the shipped H100 / H200 tables) or below 8.0, and a `--lib` (the host
+  library that will load the table) whose kernel number for this card is not the tree's. After the fit, a table whose
+  `gpu`, `cc`, `kernels` or `scope` is not this card's is not stored.
+- Needs the CUDA toolkit and CUTLASS (the bench build), Python with numpy (`IMMERDINK_PYTHON`, default
+  `$IMMERDINK_ENV/bin/python3`) and an idle GPU (the quiet gate and the shared GPU lock of `tools/run_bench.sh`). It
+  never changes clocks. GPU time on an RTX 4090: about 12 minutes for the calibration sweep and about 1 for the cache
+  sweep; `--validate` adds the hold-out sweep (a few minutes) and writes the prediction bands (else they are 1);
+  `--sustained` adds the sustained sweep (4 to 17 minutes) and the power model (else SUSTAINED predicts as BURST, as
+  for the RTX PRO 6000 table).
+- **Peaks** enter only the lower bounds (§6c.1), not the predictions. Without `--peak-*` they are those of the shipped
+  table measured on this card; a card without one must give them (from the data sheet). Measuring them is not offered.
+
+**Tests.** `host_perf` and `host_c_api`: the keys' grammar (both or neither, the `sm90` rule, values, too long), the
+round trip, the marks, `imd_perf_kernels_id`, and the lookup on temporary directories (chosen, each skip reason, dates,
+`""`, NULL with and without the environment variable, a missing directory, a FIFO, a smaller struct). The command's
+storing, refusals and clean-up were checked by hand with a stub `calibrate.sh` (`IMMERDINK_CALIBRATE_SH`).
+
 ## 6e. Hot-path planner queries from Python [v1.11]
 
 Eric (2026-10-05): **"Planner calls will be very many one at a time calls on a hot path"**
@@ -7245,3 +7351,16 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   SM count are the table's; 12.0 cards got the default table before. No function, struct or format changes.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
+
+## v1.23 (§6c.12 time tables made by users; host API 22, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
+
+- Host API 20 and 21 are issue 75's (free index as a batch index, staged C) and are not in this library; a version of 22
+  does not mean that 18's, 20's or 21's features exist.
+- The optional calibration keys `cc`, `kernels`, `library`, `scope`; `imd_perf_calib_t` grows by a version-22 tail
+  (`kernels`, `cc_major`, `cc_minor`, `source`, `library`, `scope`; 3760 to 3872 bytes). `IMD_PERF_KERNELS`,
+  `imd_perf_kernels_id`, `imd_perf_calib_for_device_ex`, `IMD_PERF_SOURCE_*`, `IMD_PERF_SKIP_*`,
+  `IMD_PERF_MARK_USER_TABLE`. Python: `Calibration.for_device_ex`, `Calibration.source`, `perf_kernels_id`,
+  `PERF_SOURCES`, `PERF_SKIPS`.
+- `tools/immerdink-calibrate`; `tools/calibrate.sh --no-sustained` and `IMMERDINK_PYTHON`; `bench/perf_fit.py
+  --user-table` and `--date`.
+- The shipped tables, `imd_perf_calib_for_device` and the marks of every calibration without the new keys are unchanged.

@@ -13,9 +13,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -116,6 +119,10 @@ constexpr int kKlL2Byte = IMD_PERF_CLASS_KL * kP + 3;  // its rate
 constexpr const char* kSm90Prefix = "sm90";
 constexpr const char* kSm90KernelsKey = "sm90.kernels";
 constexpr int32_t kSm90KernelsMax = 1000000;
+// Host API 22 (§6c.12): the user-table keys, optional, format 2 only.
+constexpr const char* kUserKeys[4] = {"cc", "kernels", "library", "scope"};
+constexpr int32_t kKernelsMax = 1000000;
+constexpr const char* kScopeFull = "full";
 constexpr const char* kSm90BandKey = "band.sm90";
 static_assert(IMD_PERF_CLASS_COUNT <= IMD_PERF_CLASS_SM90 && IMD_PERF_CLASS_SM90 < IMD_PERF_CLASS_CAPACITY,
               "sm90 is past the classes every calibration has");
@@ -169,7 +176,8 @@ constexpr uint32_t kCalibV7Size = offsetof(imd_perf_calib_t, energy_byte_f_pj); 
 constexpr uint32_t kCalibV11Size = offsetof(imd_perf_calib_t, pack_l2_hit_bytes);
 constexpr uint32_t kCalibV12Size = offsetof(imd_perf_calib_t, clock_boost_mhz);
 constexpr uint32_t kCalibV13Size = offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s);
-constexpr uint32_t kCalibV16Size = sizeof(imd_perf_calib_t);
+constexpr uint32_t kCalibV16Size = offsetof(imd_perf_calib_t, kernels);
+constexpr uint32_t kCalibV22Size = sizeof(imd_perf_calib_t);
 constexpr uint32_t kRequestV1Size = offsetof(imd_perf_request_t, regime);
 constexpr uint32_t kPerfV1Size = offsetof(imd_perf_t, regime);
 constexpr uint32_t kRankRequestV1Size = offsetof(imd_perf_rank_request_t, regime);
@@ -203,6 +211,8 @@ static_assert(kPerfV8Size == kPerfV7Size + 24, "v8 prediction");
 static_assert(kCandidateV8Size == 192, "v8 candidate");
 // v16 (DESIGN §6i.5): appended HWGEMM fields only.
 static_assert(kCalibV16Size == kCalibV13Size + 16, "v16 calib");
+// v22 (DESIGN §6c.12): appended the user-table keys and the source only.
+static_assert(kCalibV16Size == 3760 && kCalibV22Size == kCalibV16Size + 16 + 96, "v22 calib");
 static_assert(sizeof(imd_perf_t) == kPerfV8Size + 24, "v16 prediction");
 static_assert(sizeof(imd_perf_candidate_t) == kCandidateV8Size + 40, "v16 candidate");
 static_assert(kRankRequestV16Size == kRankRequestV8Size + 24, "v16 rank request");
@@ -1016,6 +1026,36 @@ struct StrField {
 
 bool finite_nonneg(double v) { return std::isfinite(v) && v >= 0; }
 
+// Host API 22 (§6c.12): the kernel set's number for a compute capability.
+// The number follows the table set imd_device_select gives the card (the kernels a set runs);
+// -1 below 8.0. A new table set needs its own number.
+int32_t table_set(int32_t cc_major, int32_t cc_minor) {
+  imd_device_class_t d;
+  std::memset(&d, 0, sizeof d);
+  d.struct_size = sizeof d, d.cc_major = cc_major, d.cc_minor = cc_minor, d.sm_count = 1;
+  imd_device_selection_t sel;
+  std::memset(&sel, 0, sizeof sel);
+  sel.struct_size = sizeof sel;
+  if (cc_major < 0 || cc_minor < 0 || imd_device_select(&d, &sel) != IMD_STATUS_SUCCESS ||
+      sel.match == IMD_MATCH_UNSUPPORTED || sel.table_id < 0 || sel.table_id >= IMD_TABLE_COUNT)
+    return -1;
+  return sel.table_id;
+}
+int32_t kernels_id(int32_t cc_major, int32_t cc_minor) {
+  static_assert(IMD_TABLE_COUNT == 2, "a new table set needs its own kernel number (DESIGN §6c.12)");
+  constexpr int32_t kIds[IMD_TABLE_COUNT] = {IMD_PERF_KERNELS, IMD_PERF_SM90_KERNELS};
+  const int32_t t = table_set(cc_major, cc_minor);
+  return t < 0 ? 0 : kIds[t];
+}
+// v22 (§6c.12): a table that records its kernel set describes the kernels of that set: the sm90
+// class exactly when the set is IMD_TABLE_SM90, with the same number in sm90.kernels.
+bool user_keys_consistent(const imd_perf_calib_t& c) {
+  if (c.kernels == 0) return true;
+  const int32_t t = table_set(c.cc_major, c.cc_minor);
+  if (t < 0 || has_sm90(c) != (t == IMD_TABLE_SM90)) return false;
+  return !has_sm90(c) || c.sm90_kernels == c.kernels;
+}
+
 bool calib_valid(const imd_perf_calib_t& c) {
   if ((c.format != 1 && c.format != 2) || c.sm_count < 1) return false;
   for (const double pk : {c.peak_dram_bytes_per_s, c.peak_int8_ops_per_s, c.peak_fp64_flops_per_s,
@@ -1048,6 +1088,14 @@ bool calib_valid(const imd_perf_calib_t& c) {
   if (!finite_nonneg(c.peak_fp64_tc_flops_per_s)) return false;     // v16
   if (c.hw_family != 0 && c.hw_family != 80 && c.hw_family != 90) return false;
   if (c.reserved16 != 0) return false;
+  // v22 (§6c.12): cc and kernels both or neither; NUL-terminated strings; a known source
+  if ((c.kernels != 0) != (c.cc_major != 0) || c.kernels < 0 || c.kernels > kKernelsMax ||
+      c.cc_major < 0 || c.cc_major > 99 || c.cc_minor < 0 || c.cc_minor > 9 ||
+      (c.cc_major == 0 && c.cc_minor != 0) || c.source < 0 || c.source > IMD_PERF_SOURCE_DEFAULT)
+    return false;
+  if (memchr(c.library, '\0', sizeof c.library) == nullptr ||
+      memchr(c.scope, '\0', sizeof c.scope) == nullptr || !user_keys_consistent(c))
+    return false;
   if (c.clock_boost_mhz > 0 && !(c.clock_boost_mhz >= c.clock_eff_mhz)) return false;
   if (c.power_cap_w > 0 && !(c.clock_eff_mhz > 0 && c.clock_min_mhz > 0 &&
                              c.clock_min_mhz <= c.clock_eff_mhz))
@@ -1172,7 +1220,8 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
   constexpr int kRetiredSlot = kOptSlot + kOptKeyCount;           // the retired op_eps keys
   constexpr int kHwSlot = kRetiredSlot + kRetiredKeyCount;  // v16: peak_fp64_tc, hw_family
   constexpr int kSm90BandSlot = kHwSlot + 2;  // band.sm90, sm90.kernels
-  constexpr int kSeen = kSm90BandSlot + 2;
+  constexpr int kUserSlot = kSm90BandSlot + 2;  // v22: cc, kernels, library, scope
+  constexpr int kSeen = kUserSlot + 4;
   int32_t seen[kSeen] = {};   // the line of each key seen (0: not seen)
   int32_t first_v2_line = 0;  // the first line of a format-2-only key
   std::string first_v2_key;
@@ -1192,6 +1241,7 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       return std::string(kSm90Prefix) + "." + kSm90Names[slot - kFixed - kSm90];
     if (slot == kSm90BandSlot) return kSm90BandKey;
     if (slot == kSm90BandSlot + 1) return kSm90KernelsKey;
+    if (slot >= kUserSlot) return kUserKeys[slot - kUserSlot];
     if (slot < kKernelSlot) {
       const int cl = (slot - kFixed) / kP, j = (slot - kFixed) % kP;
       return std::string(kClassNames[cl]) + "." + kParamNames[cl][j];
@@ -1252,6 +1302,33 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       int64_t f = 0;
       if (!parse_int(val, &f) || (f != 0 && f != 80 && f != 90)) return bad("0, 80 or 90");
       r.hw_family = static_cast<int32_t>(f), slot = kHwSlot + 1, v2 = true;
+    } else if (key == "cc") {  // v22 (§6c.12): "major.minor"
+      const size_t dot = val.find('.');
+      int64_t mj = 0, mn = 0;
+      if (dot == std::string_view::npos || !parse_int(val.substr(0, dot), &mj) ||
+          !parse_int(val.substr(dot + 1), &mn) || mj < 1 || mj > 99 || mn < 0 || mn > 9)
+        return bad("'major.minor', major in [1, 99], minor in [0, 9]");
+      r.cc_major = static_cast<int32_t>(mj), r.cc_minor = static_cast<int32_t>(mn);
+      slot = kUserSlot, v2 = true;
+    } else if (key == "kernels") {
+      int64_t v = 0;
+      if (!parse_int(val, &v) || v < 1 || v > kKernelsMax) return bad("an integer in [1, 1000000]");
+      r.kernels = static_cast<int32_t>(v), slot = kUserSlot + 1, v2 = true;
+    } else if (key == "library" || key == "scope") {
+      const bool lib = key == "library";
+      char* dst = lib ? r.library : r.scope;
+      const size_t cap = lib ? sizeof r.library : sizeof r.scope;
+      // scope: a token ("full"; other scopes are kept and skipped by the lookup, §6c.12)
+      if (!lib && (val.empty() || val.find_first_of(" \t#=") != std::string_view::npos))
+        return bad("a word such as full");
+      if (val.empty()) return bad("a commit, not empty");
+      if (val.size() >= cap)
+        return calib_fail(err, line, IMD_PERF_CALIB_ERR_TOO_LONG, key,
+                          "value is " + std::to_string(val.size()) +
+                              " bytes, the field holds " + std::to_string(cap - 1));
+      std::memcpy(dst, val.data(), val.size());
+      dst[val.size()] = '\0';
+      slot = kUserSlot + (lib ? 2 : 3), v2 = true;
     } else if (key.substr(0, 7) == "kernel.") {
       const std::string_view nm = key.substr(7);
       for (int k = 0; k < IMD_PERF_KERNEL_COUNT && slot < 0; ++k) {
@@ -1401,6 +1478,9 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       return calib_fail(err, 0, IMD_PERF_CALIB_ERR_INCONSISTENT, "power.clock_boost_mhz",
                         "must be 0 or >= power.clock_eff_mhz");
     for (int k = IMD_PERF_KERNEL_COUNT; k < IMD_PERF_KERNEL_CAPACITY; ++k) r.kernel[k] = {};
+    // v22 (§6c.12): cc and kernels, both or neither (a kernel number means nothing without its set)
+    if ((seen[kUserSlot] != 0) != (seen[kUserSlot + 1] != 0))
+      return missing(seen[kUserSlot] != 0 ? kUserSlot + 1 : kUserSlot);
     // host API 17 (§6c.11): the sm90 keys, all or none
     int sm90_keys = 0;
     for (int j = 0; j < kSm90Params; ++j) sm90_keys += seen[kFixed + kSm90 + j] != 0;
@@ -1420,6 +1500,10 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       if (cl != IMD_PERF_CLASS_SM90 || sm90_keys == 0)
         r.band_class[cl][0] = r.band_class[cl][1] = 1;
     hw_defaults(&r);
+    if (!user_keys_consistent(r))  // v22 (§6c.12)
+      return calib_fail(err, seen[kUserSlot + 1], IMD_PERF_CALIB_ERR_INCONSISTENT, "kernels",
+                        "a table for compute capability 9.0 needs the sm90 class with sm90.kernels "
+                        "equal to kernels; any other card's table must not have it");
   } else {
     migrate_v7_fields(&r);
   }
@@ -1475,6 +1559,12 @@ std::string format_calib(const imd_perf_calib_t& c) {
     s += '\n';
   }
   if (f2 && c.hw_family != 0) s += "hw_family = " + std::to_string(c.hw_family) + "\n";
+  if (f2 && c.kernels != 0) {  // v22 (§6c.12): only when set (old texts unchanged)
+    s += "cc = " + std::to_string(c.cc_major) + "." + std::to_string(c.cc_minor) + "\n";
+    s += "kernels = " + std::to_string(c.kernels) + "\n";
+  }
+  if (f2 && c.library[0] != '\0') str("library", c.library, sizeof c.library);
+  if (f2 && c.scope[0] != '\0') str("scope", c.scope, sizeof c.scope);
   for (int cl = 0; cl < IMD_PERF_CLASS_COUNT; ++cl)
     for (int j = 0; j < kP; ++j) {
       if (kParamNames[cl][j] == nullptr || (!f2 && kFormat2Param[cl][j])) continue;
@@ -1597,10 +1687,17 @@ const imd_perf_calib_t* shipped_calib() { return &shipped().cal; }
 
 // Host API 17 (§6c.11): what a calibration says about itself: provisional constants, and whether it
 // was measured with this library's kernels.
+
 int32_t calib_marks(const imd_perf_calib_t& cal) {
-  if (!has_sm90(cal)) return 0;
-  return IMD_PERF_MARK_APPROXIMATE |
+  int32_t m = 0;
+  if (has_sm90(cal))
+    m |= IMD_PERF_MARK_APPROXIMATE |
          (cal.sm90_kernels != IMD_PERF_SM90_KERNELS ? IMD_PERF_MARK_OTHER_KERNELS : 0);
+  // v22 (§6c.12): a table that records its kernel set, measured with another one
+  if (cal.kernels != 0 && cal.kernels != kernels_id(cal.cc_major, cal.cc_minor))
+    m |= IMD_PERF_MARK_OTHER_KERNELS;
+  if (cal.source == IMD_PERF_SOURCE_USER) m |= IMD_PERF_MARK_USER_TABLE;
+  return m;
 }
 
 // The calibration a function uses: the shipped one (NULL; no copy), or the caller's,
@@ -1655,6 +1752,18 @@ imd_status_t calib_default(imd_perf_calib_t* out, CalibErr* e) {
   return IMD_STATUS_SUCCESS;
 }
 
+// The shipped table for a supported card (§6c.11). sm_90: by the card's full name; every other
+// sm_90 card keeps the H200 table it had before. sm_120: the RTX PRO 6000 table for every 12.0
+// card (the same kernels; marked OTHER_CARD unless it is the card the table was measured on).
+const Shipped& shipped_for(const imd_device_class_t& d) {
+  const bool hopper = d.cc_major == 9 && d.cc_minor == 0;
+  const bool sm120 = d.cc_major == 12 && d.cc_minor == 0;
+  return sm120     ? shipped_rtxpro6000()
+         : !hopper ? shipped()
+         : std::strcmp(d.name, shipped_h100().cal.gpu) == 0 ? shipped_h100()
+                                                            : shipped_h200();
+}
+
 // Host API 17 (§6c.11): the shipped table for a card. compute capability 9.0: the H100 table if its gpu
 // is the card's name, else the H200 table; 12.0: the RTX PRO 6000 Blackwell table; every other card:
 // the 4090 table (the default). The marks say what does not fit.
@@ -1667,16 +1776,7 @@ imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out
   sel.struct_size = sizeof sel;
   if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
   if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
-  const bool hopper = d->cc_major == 9 && d->cc_minor == 0;
-  const bool sm120 = d->cc_major == 12 && d->cc_minor == 0;
-  // sm_90: by the card's full name; every other sm_90 card keeps the H200 table it had before.
-  // sm_120: the RTX PRO 6000 table for every 12.0 card (the same kernels; marked OTHER_CARD below
-  // unless it is the card the table was measured on).
-  const Shipped& sh =
-      sm120    ? shipped_rtxpro6000()
-      : !hopper ? shipped()
-      : std::strcmp(d->name, shipped_h100().cal.gpu) == 0 ? shipped_h100()
-                                                          : shipped_h200();
+  const Shipped& sh = shipped_for(*d);
   if (sh.cal.format == 0) return IMD_STATUS_INVALID_VALUE;
   const uint32_t size = out->struct_size;
   std::memcpy(out, &sh.cal, std::min<size_t>(size, sizeof sh.cal));
@@ -1718,6 +1818,109 @@ imd_status_t calib_load(const char* path, imd_perf_calib_t* out, CalibErr* e) {
     return calib_fail(e, 0, IMD_PERF_CALIB_ERR_FILE, "",
                       "'" + printable(path, 120) + "' is 1 MiB or larger");
   return parse_calib(text, out, e);
+}
+
+// Host API 22 (§6c.12): the table for a card, a user's first. A user directory that cannot be
+// read, and every file in it that is not chosen, goes to on_skip; neither is an error.
+imd_status_t calib_for_device_ex(const imd_device_class_t* d, const char* user_dir,
+                                 imd_perf_calib_t* out, int32_t* marks, int32_t* source,
+                                 imd_perf_skip_fn on_skip, void* ctx) {
+  namespace fs = std::filesystem;
+  if (marks != nullptr) *marks = 0;
+  if (source != nullptr) *source = 0;
+  if (d == nullptr || out == nullptr || out->struct_size < kCalibV22Size) return IMD_STATUS_INVALID_VALUE;
+  imd_device_selection_t sel;
+  std::memset(&sel, 0, sizeof sel);
+  sel.struct_size = sizeof sel;
+  if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
+  if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
+  const auto skip = [&](const std::string& path, int32_t reason) {
+    if (on_skip != nullptr) on_skip(ctx, path.c_str(), reason);
+  };
+  // The user directory: the caller's ("" = none), else IMMERDINK_CALIB_DIR; no default.
+  std::string dir;
+  if (user_dir != nullptr) {
+    dir = user_dir;
+  } else if (const char* env = std::getenv("IMMERDINK_CALIB_DIR"); env != nullptr) {
+    dir = env;
+  }
+  const int32_t want_kernels = kernels_id(d->cc_major, d->cc_minor);
+  if (!dir.empty()) {
+    std::error_code ec;
+    std::vector<std::string> files;  // *.calib in the directory, not its subdirectories
+    fs::directory_iterator it(fs::path(dir), ec), end;
+    const bool open_failed = static_cast<bool>(ec);
+    if (open_failed) skip(dir, IMD_PERF_SKIP_UNREADABLE);
+    for (; !ec && it != end; it.increment(ec)) {
+      const fs::path& p = it->path();
+      if (p.extension() != ".calib") continue;
+      // regular files, through links; a directory is not a table, anything else (a FIFO, a
+      // device, a broken link) is never opened, so the lookup cannot block on it
+      std::error_code ec2;
+      const fs::file_status fst = it->status(ec2);
+      if (fs::is_directory(fst)) continue;
+      if (ec2 || !fs::is_regular_file(fst)) {
+        skip(p.string(), IMD_PERF_SKIP_UNREADABLE);
+        continue;
+      }
+      files.push_back(p.string());
+    }
+    if (ec && !open_failed) skip(dir, IMD_PERF_SKIP_UNREADABLE);  // stopped part-way
+    std::sort(files.begin(), files.end());
+    auto best = std::make_unique<imd_perf_calib_t>();
+    auto cand = std::make_unique<imd_perf_calib_t>();
+    std::string best_path;
+    std::vector<std::string> superseded;
+    for (const std::string& f : files) {
+      std::memset(cand.get(), 0, sizeof *cand);
+      cand->struct_size = sizeof *cand;
+      CalibErr e;
+      if (calib_load(f.c_str(), cand.get(), &e) != IMD_STATUS_SUCCESS) {
+        skip(f, e.reason == IMD_PERF_CALIB_ERR_FILE ? IMD_PERF_SKIP_UNREADABLE : IMD_PERF_SKIP_INVALID);
+        continue;
+      }
+      const imd_perf_calib_t& c = *cand;
+      int32_t why = 0;
+      if (c.format != 2 || c.kernels == 0) why = IMD_PERF_SKIP_NO_KEYS;
+      else if (c.cc_major != d->cc_major || c.cc_minor != d->cc_minor ||
+               std::strcmp(c.gpu, d->name) != 0 || c.sm_count != d->sm_count)
+        why = IMD_PERF_SKIP_OTHER_CARD;
+      else if (c.kernels != want_kernels) why = IMD_PERF_SKIP_OTHER_KERNELS;
+      else if (c.scope[0] != '\0' && std::strcmp(c.scope, kScopeFull) != 0) why = IMD_PERF_SKIP_SCOPE;
+      if (why != 0) {
+        skip(f, why);
+        continue;
+      }
+      // the greatest date wins; ties go to the later file (files are in name order)
+      if (best_path.empty() || std::strcmp(c.date, best->date) >= 0) {
+        if (!best_path.empty()) superseded.push_back(best_path);
+        std::swap(best, cand);
+        best_path = f;
+      } else {
+        superseded.push_back(f);
+      }
+    }
+    for (const std::string& f : superseded) skip(f, IMD_PERF_SKIP_SUPERSEDED);
+    if (!best_path.empty()) {
+      best->source = IMD_PERF_SOURCE_USER;
+      const uint32_t size = out->struct_size;
+      std::memcpy(out, best.get(), std::min<size_t>(size, sizeof *best));
+      out->struct_size = size;
+      if (marks != nullptr) *marks = calib_marks(*best);
+      if (source != nullptr) *source = IMD_PERF_SOURCE_USER;
+      return IMD_STATUS_SUCCESS;
+    }
+  }
+  int32_t m = 0;
+  const imd_status_t st = calib_for_device(d, out, &m);
+  if (st != IMD_STATUS_SUCCESS) return st;
+  // the shipped table measured on this card, or a stand-in from another card
+  const int32_t src = (m & IMD_PERF_MARK_OTHER_CARD) != 0 ? IMD_PERF_SOURCE_DEFAULT
+                                                          : IMD_PERF_SOURCE_SHIPPED_CARD;
+  out->source = src;
+  if (marks != nullptr) *marks = m;
+  if (source != nullptr) *source = src;
+  return IMD_STATUS_SUCCESS;
 }
 
 // The functions without _ex: the status and error line of f's CalibErr (unchanged results).
@@ -2088,6 +2291,18 @@ imd_status_t imd_perf_calib_default_ex(imd_perf_calib_t* out, imd_perf_calib_err
 imd_status_t imd_perf_calib_for_device(const imd_device_class_t* device, imd_perf_calib_t* out,
                                        int32_t* marks) {
   return imd::detail::guarded([&] { return imd::detail::calib_for_device(device, out, marks); });
+}
+
+int32_t imd_perf_kernels_id(int32_t cc_major, int32_t cc_minor) {
+  return imd::detail::kernels_id(cc_major, cc_minor);
+}
+
+imd_status_t imd_perf_calib_for_device_ex(const imd_device_class_t* device, const char* user_dir,
+                                          imd_perf_calib_t* out, int32_t* marks, int32_t* source,
+                                          imd_perf_skip_fn on_skip, void* ctx) {
+  return imd::detail::guarded([&] {
+    return imd::detail::calib_for_device_ex(device, user_dir, out, marks, source, on_skip, ctx);
+  });
 }
 
 imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* prediction,
