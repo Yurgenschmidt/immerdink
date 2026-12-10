@@ -40,6 +40,7 @@ namespace c = imd::constants;
 #pragma GCC diagnostic ignored "-Woverlength-strings"
 #include "perf_calib_default.inc"
 #include "perf_calib_h200.inc"
+#include "perf_calib_h100.inc"
 #pragma GCC diagnostic pop
 
 constexpr int kP = IMD_PERF_MAX_PARAMS;
@@ -103,10 +104,14 @@ constexpr const char* kKlDropKey = "warm.kl_drop";
 // Issue 23 (§6c.11, host API 17): the optional class of the H100 / H200 kernels, sm90. It is not one
 // of the IMD_PERF_CLASS_COUNT classes every calibration has: its five keys (and band.sm90,
 // sm90.kernels) are all there or all absent, and a calibration without them predicts exactly as
-// before. Its sixth slot is warm.kl_drop's, so nothing here may touch more than kSm90Params slots.
+// before. Its sixth slot is warm.kl_drop's, so nothing here may touch more than kSm90Params slots. The
+// sixth feature of an encode phase (bytes of a directly loaded operand that are read again) is therefore
+// priced with kl.l2byte, the KL class's rate for the same thing, which has no other use with sm90.
 constexpr int kSm90 = IMD_PERF_CLASS_SM90 * kP;
 enum { kSm90Wave = 0, kSm90WaveK = 1, kSm90Slot = 2, kSm90SlotMod = 3, kSm90Reread = 4, kSm90Params = 5 };
 const char* const kSm90Names[kSm90Params] = {"wave", "wave_k", "slot", "slot_mod", "reread"};
+constexpr int kSm90DirectBytes = 5;  // the feature
+constexpr int kKlL2Byte = IMD_PERF_CLASS_KL * kP + 3;  // its rate
 constexpr const char* kSm90Prefix = "sm90";
 constexpr const char* kSm90KernelsKey = "sm90.kernels";
 constexpr int32_t kSm90KernelsMax = 1000000;
@@ -545,9 +550,9 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
 // Issue 23 (§6c.11): one operand encoded by KL on H100 / H200. The kernel works on blocks of 4096
 // values (th rows x tk of k); a partly filled block, and a partly filled wave of blocks, takes as
 // long as a full one. So the work is counted in value slots of whole waves: waves x blocks per wave
-// x 4096 x nc (nc = blocks per row). Per slot a fixed part and a part per modulus; an operand whose
-// K indices are not one run of stride 1 is gathered element by element, which costs extra only where
-// the middle chunks of a row are read again (nc > 2).
+// x 4096 x nc (nc = blocks per row). Per slot a fixed part and a part per modulus. The middle chunks of
+// a row (nc > 2) are read again: at one rate per slot for an operand gathered element by element, at
+// another, per byte, for one whose K indices are one run of stride 1 (loaded directly).
 void add_kl_sm90(PerfPhases* P, const imd_perf_calib_t& cal, int32_t phase, const ExecPlan& e, int x,
                  double rows, double pad, double g, int32_t lg_rows, int64_t rows_b) {
   const KlLaunch L = kl_launch(e.pack_along_rows[x], lg_rows, e.k_hat, e.b, rows_b, e.pack_radix[x]);
@@ -560,10 +565,11 @@ void add_kl_sm90(PerfPhases* P, const imd_perf_calib_t& cal, int32_t phase, cons
   // launch_kl's test for the direct loads (contract.cu), less the operand's 16-byte alignment
   const KAffine ka = k_affine_of(e.vec_desc, x);
   const bool direct = !e.pack_along_rows[x] && ka.affine && ka.stride == 1;
-  const double reread = direct ? 0.0 : slots * std::max(nc - 2, 0.0) / nc;
+  const double reread = slots * std::max(nc - 2, 0.0) / nc;
   const double k = dbl(e.k), bytes = 8 * rows * k + g * pad * dbl(e.k_hat) + 3 * rows;
-  add_phase(P, phase, IMD_PERF_CLASS_SM90, 1, {0, 0, slots, slots * g, reread}, bytes).in_bytes =
-      8 * rows * k;
+  add_phase(P, phase, IMD_PERF_CLASS_SM90, 1, {0, 0, slots, slots * g, direct ? 0.0 : reread, direct ? 8 * reread : 0.0},
+            bytes)
+      .in_bytes = 8 * rows * k;
 }
 
 // A split of `total` into parts of `per`: the full parts and the rest (k4_for_each_launch's sizes
@@ -918,6 +924,7 @@ double perf_phase_seconds(const imd_perf_calib_t& cal, const PerfPhase& p, doubl
   if (p.cls == IMD_PERF_CLASS_SM90) {  // host API 17 (§6c.11): no clock term
     double ns = 0;
     for (int j = 0; j < kSm90Params; ++j) ns += th[j] * p.x[j];
+    ns += cal.param[kKlL2Byte] * p.x[kSm90DirectBytes];
     return ns * 1e-9;
   }
   const bool* cb = kClockBound[p.cls];
@@ -1569,10 +1576,15 @@ const Shipped& shipped() {
       parse_shipped(std::string_view(kPerfCalibDefault, sizeof kPerfCalibDefault - 1));
   return kShipped;
 }
-// Host API 17 (§6c.11): the H200 table, returned by imd_perf_calib_for_device only.
+// Host API 17 (§6c.11): the H200 and H100 tables, returned by imd_perf_calib_for_device only.
 const Shipped& shipped_h200() {
   static const Shipped kShipped =
       parse_shipped(std::string_view(kPerfCalibH200, sizeof kPerfCalibH200 - 1));
+  return kShipped;
+}
+const Shipped& shipped_h100() {
+  static const Shipped kShipped =
+      parse_shipped(std::string_view(kPerfCalibH100, sizeof kPerfCalibH100 - 1));
   return kShipped;
 }
 const imd_perf_calib_t* shipped_calib() { return &shipped().cal; }
@@ -1637,8 +1649,9 @@ imd_status_t calib_default(imd_perf_calib_t* out, CalibErr* e) {
   return IMD_STATUS_SUCCESS;
 }
 
-// Host API 17 (§6c.11): the shipped table for a card. compute capability 9.0: the H200 table; every
-// other card: the 4090 table (the default). The marks say what does not fit.
+// Host API 17 (§6c.11): the shipped table for a card. compute capability 9.0: the H100 table if its gpu
+// is the card's name, else the H200 table; every other card: the 4090 table (the default). The marks
+// say what does not fit.
 imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out, int32_t* marks) {
   if (marks != nullptr) *marks = 0;
   if (d == nullptr || out == nullptr || out->struct_size < kCalibV13Size)  // host API 17's size
@@ -1649,7 +1662,10 @@ imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out
   if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
   if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
   const bool hopper = d->cc_major == 9 && d->cc_minor == 0;
-  const Shipped& sh = hopper ? shipped_h200() : shipped();
+  // sm_90: by the card's full name; every other sm_90 card keeps the H200 table it had before
+  const Shipped& sh =
+      !hopper ? shipped()
+              : std::strcmp(d->name, shipped_h100().cal.gpu) == 0 ? shipped_h100() : shipped_h200();
   if (sh.cal.format == 0) return IMD_STATUS_INVALID_VALUE;
   const uint32_t size = out->struct_size;
   std::memcpy(out, &sh.cal, std::min<size_t>(size, sizeof sh.cal));

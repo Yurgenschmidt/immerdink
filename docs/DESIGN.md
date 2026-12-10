@@ -2308,7 +2308,10 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
                                  void* ws, size_t ws_bytes, cudaStream_t);
 ```
 - `imd_pack_create`: `imd_pack_layout`'s statuses, ALLOC_FAILED (the host object). The
-  handle copies the descriptor (O(rank)); no device work.
+  handle copies the descriptor (O(rank)); no device work. The GPU that is current at this call
+  selects the kernels `imd_pack` runs (the instruction-sequence set of its device class, as
+  `imd_plan_create` does for a plan). This affects speed only, the packed bytes are the same
+  under every set, so create the handle on the GPU that will pack.
 - `imd_pack` checks, in order: null pointers (X and packed when `pack_bytes > 0`, ws when
   `pack_ws_bytes > 0`) → INVALID_VALUE; `pack_bytes = 0` → SUCCESS, nothing touched;
   ALIASING (packed ∩ X; ws ∩ X or packed); MISALIGNED (X 8, packed and ws 256 bytes);
@@ -4553,16 +4556,21 @@ takes as long as a full one):
 
 | phase | time |
 |---|---|
-| encode of one operand (KL, `imd_pack`) | `slots · (slot + slot_mod · g + reread · r)` |
+| encode of one operand (KL, `imd_pack`) | `slots · (slot + slot_mod · g + reread · r)`; loaded directly: `8 · kl.l2byte` for `reread` |
 | GEMM launch served by `wgmma` | `waves · (wave + wave_k · k_c)` |
 
 - **Slots.** KL works on blocks of 4096 values, th rows × tk of k (§4 KL). A row takes `nc = ceil(k_hat / tk)` blocks.
   `slots = W · S · o · 4096 · nc`, with `W = ceil(tiles / (S · o))` waves, `tiles` from `kl_launch` and o = 2 blocks per
   SM for nc ≤ 2, else 1 (the occupancy entries `kl8`, `kl4`).
-- **Re-read.** r = 0 if the kernel loads the operand directly: its contracted indices form one run of stride 1
-  (`k_affine_of`, the test `launch_kl` uses). Otherwise every value is gathered on its own and `r = max(nc − 2, 0) / nc`,
-  the share of the row that is read again. The kernel also needs a 16-byte aligned operand for direct loads; the model
-  assumes it.
+- **Re-read.** `r = max(nc − 2, 0) / nc` is the share of a row that is read a second time. Its price depends on how the
+  kernel loads the operand. If the contracted indices form one run of stride 1 (`k_affine_of`, the test `launch_kl`
+  uses), it loads whole vectors directly, and the rate is `8 · kl.l2byte` (ns per byte, 8 bytes per value). Otherwise it
+  gathers every value on its own, and the rate is `reread`. The kernel also needs a 16-byte aligned operand for direct
+  loads; the model assumes it.
+- **Why `kl.l2byte`.** The class `sm90` has no free parameter slot. `kl.l2byte` already means "a byte read again" in the
+  4090's KL formula, which a table with `sm90` keys does not use. It is 0 in the H200 table, whose predictions are
+  therefore unchanged. An offline fit gives about 2.5 ps per value on the H100 and 0.6 ps on the H200, so an H100 table
+  needs it. A file that takes its `kl` keys from the 4090 table must set this one to 0 or to its own rate.
 - **GEMM waves.** `ceil(T / S)` with `T = 2 ceil(ceil(m / 128) / 2) · ceil(n_c / 256) · z_c`: output tiles of 128 × 256,
   rows rounded to pairs, over the launch's columns n_c and batches z_c. k_c is the length of its K chunk.
 - **Which GEMM kernel.** `k4_wgmma_pick` decides per launch, as in `gemm_k4.cu`. Launches it does not serve use the
@@ -4581,8 +4589,9 @@ GEMM kernels that changes their speed.** `imd_perf_calib_parse` refuses such a f
 hold it.
 
 **API (host API 17).**
-- `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: the H200 table for compute
-  capability 9.0, else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
+- `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: with compute capability
+  9.0 the table whose `gpu` is the card's name (the H100 table for "NVIDIA H100 80GB HBM3"), the H200 table for every
+  other 9.0 card; else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
   calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
@@ -4602,11 +4611,31 @@ The native FP64 mode (§6i) has no rates yet: the table gives only its tile rule
 Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median error 3.3 %, 90th percentile 6.3 %, worst
 8.2 %. The target for a first table is 10 % and 25 %. Known limits:
 - Some of these calls have the same shapes as the fit cases, and the block and tile rules were added after looking at the
-  data, so this is not a blind test. H100 has not been measured; it gets the H200 table, marked `OTHER_CARD`.
+  data, so this is not a blind test. The H100 has its own table (below); other 9.0 cards get this one, marked `OTHER_CARD`.
 - Predictions tend to be too short: 2 % on these calls, 9 % on 40 calls measured with an older library. The call band
   covers both sets. Encodes of some ring contractions are up to 25 % short.
 - Calls below 1 ms have no measured error; their bands are a placeholder of 0.5 to 2. A gathered operand with one or two
   blocks per row was not measured.
+
+**The H100 table** (`src/host/calib/h100_sm90.calib`, approximate, for "NVIDIA H100 80GB HBM3"). Encode, GEMM and short
+rows (`kf.byte`) are fitted to one H100 job with the library before PRs 85 and 86, in the form of the re-read term above
+(`kl.l2byte`); `peak_dram_bytes_per_s` is the H100's 3.35 TB/s and enters only the lower bounds. CRT is the H200
+table's fit; on the blind calls below its phase comes out at 0.68 to 1.08 of the measured time (median 0.92). The rates
+that were not measured (K0, K1 + K2, DIRECT, beta) are the H200 table's too, scaled to the H200's 4.8 TB/s, about 1.4x
+the H100's 3.35 TB/s; of these only K0 is not marked `NOT_MEASURED`. Blind test on another H100 job with the library after both
+PRs, 37 calls of 1 ms or more from ehrenfest2 shapes the fit has not seen: median error 8.6 %, 90th percentile 19.4 %,
+worst 27.9 %, predictions 9 % short on average. The target for a first table is 10 % and 25 %. Known limits:
+- The H200 table does about as well on the same calls (median 7.2 %, 90th percentile 20.8 %).
+- A gathered (split) operand is predicted too fast on the H100: split reads and split rings come out at 0.72 to 0.90 of the
+  measured time, contiguous calls mostly within 10 %. Against the contiguous twin of the same call, the extra time is
+  mostly the encode of each gathered operand, 1.4 to 1.9 times its prediction (one gather with runs of 8 has no
+  predicted extra at all); in a sweep of one gathered operand the
+  measured cost per value outgrows the model's as rows get longer (1.01, 1.12, 1.17 times at k = 16384, 49152, 196608).
+  The GEMM changes little with the layout (split / contiguous 0.92 to 1.11 per phase; a few per cent slower on most calls
+  with a gathered operand, up to 42 % of the extra phase time on the dimer TZ ring). Both tables share this.
+- The GEMM of the rings and the large dimer QZ read takes 1.25 to 1.5 times its prediction in both layouts; the cause is
+  not known (the clock was only recorded as a median over the whole call). Call times of these long calls also vary
+  between repetitions (up to 84 % of the median on the contiguous dimer TZ ring), so their errors per call are uncertain.
 
 **Tests.** `host_perf` checks the encode and GEMM phases against a transcription of this section on random shapes (both
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
@@ -5933,12 +5962,16 @@ own device is not used.
 its table set. `spec/devices.py` is the reference; `tests/test_devices.py` compares the two on 63 756 synthetic
 cards, injected registries, and kills eight mutants of the rule.
 
-**6h.3 Kernel code kind.** For every kernel of the library (the 99 with an `IMD_PERF_KERNEL_*` id and 11 more:
-the K1 kernels and the large-mode instantiations; `tests/check_kernel_sites.py` fails if a launch site is not
-listed) `imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
+**6h.3 Kernel code kind.** For every kernel on a fixed list (the 90 `IMD_PERF_KERNEL_*` ids, and
+`kExtraKernels` = 16 without an id: the K1 kernels, the instantiations for many index modes, and one instance of
+each later kernel twin; `tests/check_kernel_sites.py` fails if the kernel name of a launch site is not listed)
+`imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
 (`imd_kernel_code_kind`, version = 10 major + minor): call failed `UNUSABLE`; `binary == ptx == device` `NATIVE`;
 `binary == ptx < device` with the same major `COMPATIBLE`; `binary != ptx`, `binary == device`, `ptx < device`
 `RECOMPILED` (the driver compiled PTX; measured: binary 89, ptx 80); anything else `UNUSABLE`.
+`kernels_checked` is 115, not 106: the five pack kernels are checked for two and for three pack words, and
+each of the four K4 configurations for its store-mod and its add-mod kernel. `failing_kernel` is the
+`IMD_PERF_KERNEL_*` id, or `IMD_PERF_KERNEL_COUNT` + i for kernel i without an id (`extra_kernel_versions`).
 
 **6h.4 Plan status** `imd_plan_status_of(match, worst code kind)`: `UNSUPPORTED` if the match is `UNSUPPORTED` or
 the code `UNUSABLE`; else `RECOMPILED` if the code is; else `APPROXIMATE` if the match is not `EXACT` or the code
@@ -7181,5 +7214,10 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - The optional calibration class `sm90`, `imd_perf_calib_t.sm90_kernels` (was `reserved`), `IMD_PERF_SM90_KERNELS`,
   `imd_perf_calib_for_device`, `imd_perf_marks`, `IMD_PERF_MARK_*`. No struct grows. Python: `Calibration.for_device`,
   `perf_marks`, `PERF_MARKS`.
+- Added later, without a new host API number: the second read of long rows that the kernel loads directly, feature x[5] of
+  an encode phase, priced with `kl.l2byte` (§6c.11 "Re-read"). The H200 table has 0 there and predicts as before.
+- Added later, without a new host API number: the shipped H100 table `src/host/calib/h100_sm90.calib` (approximate).
+  `imd_perf_calib_for_device` returns it for a 9.0 card named "NVIDIA H100 80GB HBM3" (marked `OTHER_CARD`
+  as before if the SM count is not the table's 132); every other 9.0 card still gets the H200 table. No function, struct or format changes.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.

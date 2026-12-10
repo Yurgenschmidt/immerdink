@@ -834,6 +834,16 @@ int main(void) {
             mk == IMD_PERF_MARK_APPROXIMATE && hc.sm90_kernels == IMD_PERF_SM90_KERNELS &&
             hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0 &&
             hc.param[IMD_PERF_PARAM_KL_DROP_SLOT] == 0);
+      CHECK(strcmp(hc.gpu, "NVIDIA H200") == 0);
+      /* the H100 table: picked by the card's full name, no OTHER_CARD; another sm_90 name keeps the H200 table */
+      strcpy(card.name, "NVIDIA H100 80GB HBM3");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
+            mk == IMD_PERF_MARK_APPROXIMATE && strcmp(hc.gpu, "NVIDIA H100 80GB HBM3") == 0 &&
+            hc.sm90_kernels == IMD_PERF_SM90_KERNELS && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0);
+      strcpy(card.name, "NVIDIA H100 PCIe");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
+            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_CARD) && strcmp(hc.gpu, "NVIDIA H200") == 0);
+      strcpy(card.name, "NVIDIA H200");
       CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
       /* a caller built against host API 17 has no hardware GEMM fields: served, nothing written past its struct */
       {
