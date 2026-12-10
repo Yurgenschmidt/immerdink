@@ -6991,10 +6991,13 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 
 ## v1.23 (§6c.11 the predicted B200 table; host API 22, issue 109; calibration format 2 unchanged; no semantic, layout, launch, pack-format or TLA+ change)
 
-- Host API 18 to 21 are kept for the hardware GEMM mode (issue 75).
+- Host API 18 to 21 are taken by unmerged work (18: packing in pieces, issue 82; 19 to 21: the hardware GEMM mode,
+  issue 75); 22 does not mean that their functions exist.
 - `IMD_PERF_MARK_PREDICTED` (16): a table whose version text starts with `predicted`. No struct grows.
 - The `sm90` class may have the encode form alone: `sm90.wave = sm90.wave_k = 0` with `sm90.slot > 0`. KL is then priced
   with the encode terms and K4 with the `k4_*` classes under the reference rules. Python: `Calibration.has_sm90_encode`.
+  `NOT_MEASURED` is set with the encode form too. A file with `sm90.wave_k = 0` and `sm90.wave > 0` is still refused, now
+  as `INCONSISTENT` at line 0 (before: `VALUE` at the `sm90.wave_k` line).
 - The shipped predicted table `src/host/calib/b200_sm100_predicted.calib`; `imd_perf_calib_for_device` returns it for
   compute capability 10.0. Every other card's table and every prediction made with it are bit for bit as before
   (`tools/decision_ident.sh`: only the synthetic B200's lines change).

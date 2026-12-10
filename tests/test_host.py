@@ -2351,6 +2351,8 @@ def suite_perf_b200(cal):
         cls = {q.name: q.cls for q in p.phases}
         if cls.get("KL A") != "sm90" or not cls.get("K4 gemm", "").startswith("k4_"):
             raise Fail(f"B200 phases {ext}: {cls}")
+        if host.perf_marks(p, calib=b200) != {"APPROXIMATE", "PREDICTED", "NOT_MEASURED"}:  # a k4_* phase
+            raise Fail(f"B200 prediction marks {ext}")
         # same K4 configuration as the default (reference) table at the same SM count
         ref = host.Calibration.from_values({**cal.meta, "sm_count": 148}, cal.params, extra=cal.extra)
         if p.k4_config != host.predict(spec, ext, N=14, calib=ref).k4_config:

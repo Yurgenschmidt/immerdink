@@ -1489,14 +1489,14 @@ imd_status_t calib_default(imd_perf_calib_t* out, CalibErr* e) {
 // A new table set adds its case here (the assert makes that a compile error, not a silent default).
 static_assert(IMD_TABLE_COUNT == 2, "a new IMD_TABLE_* needs its case in shipped_for");
 const Shipped& shipped_for(const imd_device_class_t& d, int32_t table_id) {
+  // host API 22: B200 takes its predicted table whatever set the registry gives it (it has no row, so the
+  // reference set today); B300 (10.3) and every other card go by the set
+  if (d.cc_major == 10 && d.cc_minor == 0) return shipped_b200();
   switch (table_id) {
     case IMD_TABLE_SM90:
       if (d.cc_major != 9 || d.cc_minor != 0) return shipped();
       return std::strcmp(d.name, shipped_h100().cal.gpu) == 0 ? shipped_h100() : shipped_h200();
     default:
-      // host API 22: B200 (no registry row, so the reference set) takes its predicted table; B300 (10.3)
-      // and every other card the default one
-      if (d.cc_major == 10 && d.cc_minor == 0) return shipped_b200();
       return shipped();
   }
 }
@@ -1924,7 +1924,7 @@ imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* pre
         st != IMD_STATUS_SUCCESS)
       return st;
     int32_t m = imd::detail::calib_marks(*cal);
-    if (prediction != nullptr && imd::detail::has_sm90(*cal))
+    if (prediction != nullptr && imd::detail::has_sm90_encode(*cal))  // host API 22: the encode form alone too
       for (int i = 0; i < prediction->num_phases; ++i) {
         const int32_t c = prediction->phase[i].cls;
         if (c == IMD_PERF_CLASS_PACK || c == IMD_PERF_CLASS_DIRECT || c == IMD_PERF_CLASS_BETA ||

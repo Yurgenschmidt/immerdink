@@ -71,7 +71,9 @@ extern "C" {
                                       band.sm90), imd_perf_calib_t sm90_kernels (was reserved),
                                       imd_perf_calib_for_device, imd_perf_marks,
                                       IMD_PERF_MARK_*;
-                                  18-21: reserved for the hardware GEMM mode (issue 75);
+                                  18-21: taken by unmerged work (18: packing in pieces, issue 82;
+                                      19-21: the hardware GEMM mode, issue 75); 22 does not mean
+                                      that their functions exist;
                                   22: the predicted B200 table (issue 109, §6c.11):
                                       IMD_PERF_MARK_PREDICTED, the sm90 encode form alone
                                       (sm90.wave = sm90.wave_k = 0), compute capability 10.0
@@ -636,7 +638,7 @@ IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
 enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
        IMD_PERF_MARK_OTHER_CARD = 2,    /* the table was measured on another card               */
        IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
-       IMD_PERF_MARK_NOT_MEASURED = 8,  /* with the sm90 class: a phase of class pack, k4_*, direct
+       IMD_PERF_MARK_NOT_MEASURED = 8,  /* with the sm90 class (host API 22: or its encode form alone): a phase of class pack, k4_*, direct
                                            or beta, whose rates come from another card (K0's few
                                            microseconds do not set it)                          */
        IMD_PERF_MARK_PREDICTED = 16     /* host API 22: derived from other cards' tables and a model,
