@@ -3,9 +3,10 @@
 what ptxas says (registers, stack, spills) and which tensor-core instructions the SASS holds, and compares it with a
 committed table. A change must be intended: it shows up here, offline, before a cluster run depends on it.
 
-    archgate.py check  --build-dir DIR [--archs sm_89,sm_90a,sm_120a] [--table FILE] [--jobs 3]
+    archgate.py check  --build-dir DIR [--archs sm_89,sm_90a,sm_100a,sm_120a] [--table FILE] [--jobs 3]
     archgate.py update --build-dir DIR [...]        rewrite the table (after an intended change)
-    archgate.py facts                               the toolchain facts the design relies on (wgmma needs sm_90a)
+    archgate.py facts                               the toolchain facts the design relies on (wgmma needs sm_90a,
+                                                    tcgen05 kind::i8 needs sm_100a: issue 109)
 
 DIR is a configured immerdink build directory (its compile_commands.json supplies the exact flags of each source). Each
 source is re-compiled with only the target architecture swapped (-cubin, -Xptxas -v). Checks against the table: a kernel's
@@ -28,9 +29,34 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_TABLE = os.path.join(HERE, "arch_table.json")
-DEFAULT_ARCHS = ("sm_89", "sm_90a", "sm_120a")
-FAMILIES = ("IMMA", "HMMA", "HGMMA", "IGMMA", "QGMMA", "UTMALDG", "UTMASTG", "UTMACMDFLUSH", "SYNCS", "LDGSTS", "LDSM")
+DEFAULT_ARCHS = ("sm_89", "sm_90a", "sm_100a", "sm_120a")
+# Issue 109: the Blackwell datacenter (sm_100a) tcgen05 families (UTC*MMA = tcgen05.mma; LDTM / STTM = tcgen05.ld / st of tensor
+# memory) and BPT, the trap: CUTLASS compiles an MMA atom that the target lacks into BPT.TRAP without a diagnostic (the S8 tcgen05
+# atom for sm_103a / sm_100f), so a trap in library code is an error on every architecture.
+FAMILIES = ("IMMA", "HMMA", "HGMMA", "IGMMA", "QGMMA", "UTMALDG", "UTMASTG", "UTMACMDFLUSH", "SYNCS", "LDGSTS", "LDSM",
+            "UTCIMMA", "UTCHMMA", "UTCQMMA", "UTCOMMA", "LDTM", "STTM", "BPT")
+# The mangled name of a kernel in an anonymous namespace carries a per-translation-unit hash (_GLOBAL__N__<8 hex>_<len><file>_<8 hex>)
+# that changes between builds; the table keys on the name with that hash removed (issue 109: the committed table had gone stale on it).
+ANON_RE = re.compile(r"_GLOBAL__N__[0-9a-f]{8}_\d+\w*?_[0-9a-f]{8}")
+
+
+def kernel_key(mangled):
+    return ANON_RE.sub("_GLOBAL__N_", mangled)
+
+
 SASS_RE = re.compile(r"/\*[0-9a-f]{4,}\*/\s+(?:@!?U?P\w+\s+)?([A-Z][A-Z0-9_]*)")
+
+
+# Sources of the architecture-specific object libraries (CMakeLists.txt: imd_k4_hopper is built as 90a-real only), compiled here
+# only for their own architecture: on any other one they are never built, and compiling them there gives trap stubs (issue 109).
+OBJECT_ARCHS = {"src/k4/hopper/": ("sm_90a",), "src/k4/sm100/": ("sm_100a",)}
+
+
+def built_for(rel, arch):
+    for prefix, archs in OBJECT_ARCHS.items():
+        if rel.startswith(prefix):
+            return arch in archs
+    return True
 
 
 def gencode(arch):
@@ -93,7 +119,7 @@ def compile_one(rel, words_dir, arch, tmp, nvcc_wrap):
     for line in r.stderr.splitlines():
         m = re.search(r"Compiling entry function '([^']+)' for", line)
         if m:
-            cur = m.group(1)
+            cur = kernel_key(m.group(1))
             kernels[cur] = {}
             continue
         if cur is None:
@@ -127,7 +153,8 @@ def collect(build_dir, archs, jobs):
         nvcc_wrap.append(memcap)
     table, errors = {a: {} for a in archs}, []
     with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(max_workers=jobs) as ex:
-        futs = [ex.submit(compile_one, rel, wd, a, tmp, nvcc_wrap) for rel, wd in sorted(srcs.items()) for a in archs]
+        futs = [ex.submit(compile_one, rel, wd, a, tmp, nvcc_wrap) for rel, wd in sorted(srcs.items()) for a in archs
+                if built_for(rel, a)]
         for f in futs:
             rel, arch, data, err = f.result()
             if err:
@@ -141,8 +168,12 @@ DEFAULT_RULES = {
     # family -> {arch -> [source globs that must / must not contain it]}; extended when a wgmma source exists
     "must_contain": {"sm_89": {"src/k4/k4_cfg0.cu": ["IMMA"], "bench/ceiling/int8_ceiling.cu": ["IMMA"]},
                      "sm_90a": {"src/k4/k4_cfg0.cu": ["IMMA"], "bench/ceiling/int8_ceiling.cu": ["IGMMA", "UTMALDG", "IMMA"]},
+                     "sm_100a": {"src/k4/k4_cfg0.cu": ["IMMA"], "bench/ceiling/int8_ceiling.cu": ["IMMA"]},
                      "sm_120a": {"src/k4/k4_cfg0.cu": ["IMMA"], "bench/ceiling/int8_ceiling.cu": ["IMMA"]}},
-    "must_not_contain": {"sm_89": ["HGMMA", "IGMMA", "QGMMA", "UTMALDG"], "sm_120a": ["HGMMA", "IGMMA", "QGMMA"]},
+    "must_not_contain": {"sm_89": ["HGMMA", "IGMMA", "QGMMA", "UTMALDG", "UTCIMMA", "LDTM", "BPT"],
+                         "sm_90a": ["UTCIMMA", "LDTM", "BPT"],
+                         "sm_100a": ["HGMMA", "IGMMA", "QGMMA", "BPT"],
+                         "sm_120a": ["HGMMA", "IGMMA", "QGMMA", "UTCIMMA", "LDTM", "BPT"]},
 }
 
 
@@ -187,22 +218,46 @@ def compare(new, old, rules):
     return diffs
 
 
+# Issue 109: one tcgen05.mma kind::i8 (INT8 x INT8 -> INT32 in tensor memory). PTX ISA: kind::i8 is an sm_100a / sm_101a / sm_110a
+# feature, in neither the family target sm_100f nor the B300's sm_103a; sm_120a has no tcgen05 at all. Our own probe; nothing runs.
+TC05_I8 = (
+    'extern "C" __global__ void k(unsigned long long da, unsigned long long db, unsigned idesc, unsigned* o) {\n'
+    '  __shared__ unsigned t;\n'
+    '  if (threadIdx.x < 32) asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 32;"\n'
+    '                                     :: "r"((unsigned)__cvta_generic_to_shared(&t)));\n'
+    '  __syncthreads();\n'
+    '  if (threadIdx.x == 0) asm volatile("{ .reg .pred p; setp.ne.b32 p, %3, 0;\\n"\n'
+    '                                     "tcgen05.mma.cta_group::1.kind::i8 [%0], %1, %2, %3, p; }"\n'
+    '                                     :: "r"(t), "l"(da), "l"(db), "r"(idesc));\n'
+    '  __syncthreads();\n'
+    '  if (threadIdx.x < 32) { asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");\n'
+    '                          asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 32;" :: "r"(t)); }\n'
+    '  o[threadIdx.x] = t;\n'
+    '}\n')
+FACTS = (
+    ("wgmma.fence", 'extern "C" __global__ void k(int* o) { asm volatile("wgmma.fence.sync.aligned;" ::: "memory"); o[threadIdx.x] = 1; }\n',
+     {"sm_89": False, "sm_90": False, "sm_90a": True, "sm_100a": False, "sm_120": False, "sm_120a": False}),
+    ("tcgen05.mma kind::i8", TC05_I8,
+     {"sm_90a": False, "sm_100": False, "sm_100a": True, "sm_100f": False, "sm_103a": False, "sm_120a": False}),
+)
+
+
 def facts():
-    """Toolchain facts the design relies on, checked by assembling a one-instruction kernel. Returns (ok, lines)."""
-    expect = {"sm_89": False, "sm_90": False, "sm_90a": True, "sm_100a": False, "sm_120": False, "sm_120a": False}
+    """Toolchain facts the design relies on, checked by assembling a small kernel per target. Returns (ok, lines)."""
     nvcc = shutil.which("nvcc")
     if not nvcc:
         return False, ["no nvcc on PATH"]
     lines, ok = [], True
     with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, "w.cu")
-        with open(src, "w") as f:
-            f.write('extern "C" __global__ void k(int* o) { asm volatile("wgmma.fence.sync.aligned;" ::: "memory"); o[threadIdx.x] = 1; }\n')
-        for arch, want in expect.items():
-            r = subprocess.run([nvcc, "-cubin", f"-arch={arch}", "-o", os.path.join(tmp, "w.cubin"), src], capture_output=True, text=True)
-            got = r.returncode == 0
-            lines.append(f"wgmma.fence assembles for {arch}: {got} (expected {want})" + ("" if got == want else "   <-- DIFFERENT"))
-            ok &= got == want
+        for name, text, expect in FACTS:
+            src = os.path.join(tmp, "w.cu")
+            with open(src, "w") as f:
+                f.write(text)
+            for arch, want in expect.items():
+                r = subprocess.run([nvcc, "-cubin", f"-arch={arch}", "-o", os.path.join(tmp, "w.cubin"), src], capture_output=True, text=True)
+                got = r.returncode == 0
+                lines.append(f"{name} assembles for {arch}: {got} (expected {want})" + ("" if got == want else "   <-- DIFFERENT"))
+                ok &= got == want
     return ok, lines
 
 

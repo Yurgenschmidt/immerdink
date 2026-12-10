@@ -5,7 +5,8 @@ cmake_minimum_required(VERSION 3.28)
 # only), else 89, the RTX 4090 the library is tuned on (DESIGN §4). With IMMERDINK_EMBED_PTX=OFF an entry
 # without a suffix means SASS only: a GPU the build has no SASS for then fails at plan creation
 # (NOT_SUPPORTED) instead of running recompiled code. The release recipe, every shipped card native:
-#   -DIMMERDINK_CUDA_ARCHS="80-real;89;90-real;120-real"   (sm_80 SASS also runs on sm_86 cards)
+#   -DIMMERDINK_CUDA_ARCHS="80-real;89;90-real;100-real;120-real"   (sm_80 SASS also runs on sm_86 cards; 100-real: the B200,
+#   issue 109, needs nvcc >= 12.8. Plain 100 like plain 90: an arch-specific backend builds its own 100a-real / 90a-real object)
 set(IMMERDINK_CUDA_ARCHS "" CACHE STRING "CUDA architectures (CMake list); empty: 89")
 option(IMMERDINK_EMBED_PTX "Embed PTX for the architectures given without -real / -virtual" ON)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
