@@ -4606,8 +4606,9 @@ not the 4090's at 128 SMs, so the library ships a table derived from the H200 ta
   power and cache models are off. Four inputs come from public B200 measurements (gathered and cross-checked on
   2026-12-10): the legacy `mma.sync` INT8 rate per SM and clock is about 0.8 of Hopper's (0.77-0.84); long tensor-heavy
   runs hold 1.35-1.55 GHz (the clock range's low end; 1.86 GHz stays central for this quarter-rate path); streaming HBM
-  reaches 6.6-6.9 TB/s (the bandwidth range's high end; 5.6 TB/s stays central); `l2_bytes` is the 132,644,864 bytes a
-  B200 reports. The bands are plan-v2's spread over these ranges, widened by the fit's residuals: calls 0.74-1.61.
+  reaches 6.6-6.9 TB/s (the range is 5.6, central, to 6.9 TB/s; an older 4.14 TB/s STREAM figure looked like a setup
+  artifact and was dropped); `l2_bytes` is the 132,644,864 bytes a B200 reports. The bands are the model's spread over
+  these ranges (model v3, 2026-12-11), widened by the fit's residuals: calls 0.74-1.59.
 - **Marks.** The version text starts with `predicted`, which sets `IMD_PERF_MARK_PREDICTED` (32) on the table and every
   prediction made with it, beside `APPROXIMATE`. Another 10.0 card (a GB200, say) gets the same table marked `OTHER_CARD`;
   B300 (10.3) gets the default table. The first B200 measurement replaces the whole table.
