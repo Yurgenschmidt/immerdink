@@ -73,6 +73,8 @@ struct HwOwn {
     int k_iters;
     int64_t z0;                        // lambda of blockIdx.z = 0
     int64_t c_lam0;                    // an affine C's batch offset is (lambda - c_lam0) c_bs
+    int i0;                            // this launch's first row (m: the end of its rows)
+    int c_i0;                          // an affine C's row i is at (i - c_i0) c_si
     int j0;                            // this launch's first column
     int tiles_n, lg_strip;             // its column tiles; HwTileOrder's strip width (log2)
     double alpha, beta;
@@ -91,7 +93,7 @@ struct HwOwn {
     const int warp_idx = __shfl_sync(0xffffffffu, tid / 32, 0);
     const int lane = tid % 32;
     const int64_t lam = p.z0 + blockIdx.z;
-    const int m0 = tile.m() * TB::kM;
+    const int m0 = p.i0 + tile.m() * TB::kM;
     const int n0 = p.j0 + tile.n() * TB::kN;
 
     const double* A = p.A + (p.a_bat ? p.a_bat[lam] : (p.a_shared ? lam % p.a_shared : lam) * p.a_bs);
@@ -114,7 +116,7 @@ struct HwOwn {
       for (int h = 0; h < kE / 2; ++h) {
         const int i = m0 + warp_m * Warp::kM + mi * Inst::kM + h * 8 + g;
         if (i >= p.m) continue;
-        const int64_t ci = cb + (p.c_row ? p.c_row[i] : i * p.c_si);
+        const int64_t ci = cb + (p.c_row ? p.c_row[i] : int64_t{i - p.c_i0} * p.c_si);
         CUTLASS_PRAGMA_UNROLL
         for (int nj = 0; nj < kNj; ++nj) {
           const int j = n0 + warp_n * Warp::kN + nj * 8 + 2 * t;  // even; the pair is (j, j + 1)
@@ -205,13 +207,14 @@ imd_status_t HwOwn<Arch, TB, Warp, Inst, S, LA, LB>::launch(const imd::detail::H
   p.a_bs = c.A.bstride, p.b_bs = c.B.bstride, p.a_bat = c.A.bat, p.b_bat = c.B.bat;
   p.a_shared = c.A.shared, p.b_shared = c.B.shared;
   p.C = c.C, p.c_si = c.c_si, p.c_sj = c.c_sj, p.c_bs = c.c_bstride, p.c_lam0 = c.c_lam0;
+  p.i0 = static_cast<int>(c.i_begin), p.c_i0 = static_cast<int>(c.c_i0);
   p.c_row = c.c_row, p.c_col = c.c_col, p.c_bat = c.c_bat;
   p.m = static_cast<int>(c.m), p.k = static_cast<int>(c.k);  // p.n: per chunk, below
   p.k_iters = static_cast<int>((c.k + TB::kK - 1) / TB::kK);
   p.alpha = c.alpha, p.beta = c.beta;
   p.vec2 = c.c_pair && imd::detail::hw_own_vec2();
   constexpr int64_t kMaxGrid = 65535;
-  const int64_t tiles_m = (c.m + TB::kM - 1) / TB::kM;
+  const int64_t tiles_m = (c.m - c.i_begin + TB::kM - 1) / TB::kM;  // rows [i_begin, m)
   if (tiles_m > INT32_MAX / kHwStrip) return IMD_STATUS_INVALID_VALUE;  // grid.x; unreachable (§6i.6)
   // As stage 1: at most 65535 tiles of any width. Not a multiple of 128: the chunk's last
   // 128-wide tile is partial, and p.n (the chunk's end) keeps it out of the next chunk's columns.

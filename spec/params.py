@@ -2730,18 +2730,19 @@ def cert_design_text():
     return f"log2P OK; kappa/2 slack < 2^-20 at N=8 only for k <= {k_ok} (~2^{math.log2(k_ok):.1f})"
 
 
-def hw_workspace_regions(m, n, k, b, vec, pa, pb, slab=0, ba=None, bb=None, stage=0):
+def hw_workspace_regions(m, n, k, b, vec, pa, pb, slab=0, ba=None, bb=None, stage=0, stage_rows=None):
     """DESIGN §6i.2 / §6i.3: the IMD_HWGEMM workspace of a lowered m, n, k, b: [(name, offset,
     end)] and the total. vec: the scatter vectors are in the workspace (needed and not
     plan-resident); pa / pb: the GEMM's A / B is packed. slab: k_slab (0: none); the packs hold
     one slab of L = min(ceil16(slab), k) columns rounded up to 16 (k-hat of one slab). ba / bb: the
     distinct batches of A / B, which a pack holds (default: all b). stage: the batches per group of
-    the staged C (§6i.2, host API 21; PC = 8 stage m n, independent of the slab), 0: none."""
+    the staged C (§6i.2, host API 21; PC = 8 stage stage_rows n, independent of the slab), 0: none;
+    stage_rows: the rows per group (default m)."""
     L = k if slab <= 0 else min(align_up(slab, 16), k)
     sizes = [("vec", 8 * (2 * m + 2 * n + 2 * k + 3 * b) if vec else 0),
              ("PA", 8 * (ba or b) * m * align_up(L, 16) if pa else 0),
              ("PB", 8 * (bb or b) * n * align_up(L, 16) if pb else 0),
-             ("PC", 8 * stage * m * n)]
+             ("PC", 8 * stage * (m if stage_rows is None else stage_rows) * n)]
     regs, off = [], 0
     for name, nb in sizes:
         if nb:
@@ -2796,10 +2797,10 @@ def cert_hw_workspace():
               ((5, 6, 100, 1, True, True, False, 32), 3328, [("vec", 0, 1800), ("PA", 2048, 3328)]),
               ((40, 30, 500, 2, False, True, True, 64), 71680,
                [("PA", 0, 40960), ("PB", 40960, 71680)]),
-              # staged C (host API 21): (1024, 1024, 1024, b 16), vectors, G 4: vec 8 (6144 + 48) =
-              #  49536 -> 49664; PC 8*4*1024*1024 = 33554432 at 49664; total 33604096
-              ((1024, 1024, 1024, 16, True, False, False, 0, None, None, 4), 33604096,
-               [("vec", 0, 49536), ("PC", 49664, 33604096)])]
+              # staged C (host API 21): (1024, 1024, 1024, b 16), vectors, 16 batches x all rows: vec 8 (6144
+              #  + 48) = 49536 -> 49664; PC 8*16*1024*1024 = 134217728 at 49664; total 134267392
+              ((1024, 1024, 1024, 16, True, False, False, 0, None, None, 16, 1024), 134267392,
+               [("vec", 0, 49536), ("PC", 49664, 134267392)])]
     for args, want, regs_want in worked:
         regs, tot = hw_workspace_regions(*args)
         need(tot == want and regs == regs_want, f"hw worked example {args}: {regs} {tot}")
