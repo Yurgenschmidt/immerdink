@@ -2324,6 +2324,55 @@ def sm90_expect(th, descs, ext, N, g, pack_b=False, l2byte=0.0):
     return out, mma
 
 
+def suite_perf_b200(cal):
+    """Issue 109 (DESIGN §6c.11, host API 23): the predicted B200 table. Its canonical text and round trip,
+    its marks, the encode form alone (sm90.wave = sm90.wave_k = 0: KL priced by the sm90 encode terms, K4 by
+    the mma.sync k4_* classes and the reference rules), and PREDICTED from the version text only."""
+    count = 0
+    b200, marks = host.Calibration.for_device((10, 0), 148, "NVIDIA B200")
+    with open(os.path.join(ROOT, "src/host/calib/b200_sm100_predicted.calib")) as f:
+        text = f.read()
+    if b200.format() != text or bytes(host.Calibration.parse(text)._raw) != bytes(b200._raw):
+        raise Fail("the B200 table is not its canonical text, or does not round trip")
+    if host.Calibration.from_values(b200.meta, b200.params, extra=b200.extra).format() != text:
+        raise Fail("from_values of the B200 table")
+    if marks != {"APPROXIMATE", "PREDICTED"} or b200.meta["gpu"] != "NVIDIA B200" or b200.meta["sm_count"] != 148:
+        raise Fail(f"for_device(B200): {b200.meta['gpu']} {marks}")
+    if b200.has_sm90 or not b200.has_sm90_encode or b200.params["sm90.wave"] != 0:
+        raise Fail("the B200 table must have the encode form alone")
+    if host.perf_marks(calib=b200) != {"APPROXIMATE", "PREDICTED"}:
+        raise Fail("perf_marks of the B200 table")
+    count += 5
+    # the encode form alone: KL phases of class sm90, K4 of an mma.sync class, the reference table set's K4 rule
+    h200, _ = host.Calibration.for_device((9, 0), 132, "NVIDIA H200")
+    for spec, ext in (("ik,jk->ij", {"i": 4096, "j": 4096, "k": 4096}), ("ik,jk->ij", {"i": 2048, "j": 2048, "k": 32768}),
+                      ("ik,jk->ij", {"i": 1000, "j": 64, "k": 50000})):
+        p = host.predict(spec, ext, N=14, calib=b200)
+        cls = {q.name: q.cls for q in p.phases}
+        if cls.get("KL A") != "sm90" or not cls.get("K4 gemm", "").startswith("k4_"):
+            raise Fail(f"B200 phases {ext}: {cls}")
+        if host.perf_marks(p, calib=b200) != {"APPROXIMATE", "PREDICTED", "NOT_MEASURED"}:  # a k4_* phase
+            raise Fail(f"B200 prediction marks {ext}")
+        # same K4 configuration as the default (reference) table at the same SM count
+        ref = host.Calibration.from_values({**cal.meta, "sm_count": 148}, cal.params, extra=cal.extra)
+        if p.k4_config != host.predict(spec, ext, N=14, calib=ref).k4_config:
+            raise Fail(f"B200 K4 configuration {ext}: not the reference rule")
+        # the encode phase is the H200 form: the same features as with the H200 table at 148 SMs
+        h148 = host.Calibration.from_values({**h200.meta, "sm_count": 148}, h200.params, extra=h200.extra)
+        q = host.predict(spec, ext, N=14, calib=h148)
+        if [x.x for x in p.phases if x.name == "KL A"] != [x.x for x in q.phases if x.name == "KL A"]:
+            raise Fail(f"B200 encode features {ext}")
+        count += 3
+    # PREDICTED comes from the version text alone; a measured H200 table renamed is not predicted
+    pv = host.Calibration.from_values({**h200.meta, "version": "predicted, a test"}, h200.params, extra=h200.extra)
+    if host.perf_marks(calib=pv) != {"APPROXIMATE", "PREDICTED"} or host.perf_marks(calib=h200) != {"APPROXIMATE"}:
+        raise Fail("PREDICTED from the version text")
+    d4 = host.Calibration.from_values({**cal.meta, "version": "predicted 4090"}, cal.params, extra=cal.extra)
+    if host.perf_marks(calib=d4) != {"PREDICTED"}:
+        raise Fail("PREDICTED on a table without the sm90 class")
+    return count + 2
+
+
 def suite_perf_sm90(cal):
     """Issue 23 (DESIGN §6c.11, host API 17): the optional sm90 class, the H200 table, its choice by
     card, the encode and GEMM terms against sm90_expect, and the marks."""
@@ -2348,6 +2397,8 @@ def suite_perf_sm90(cal):
         raise Fail(f"for_device(H100): {marks}")
     if text100 == text:
         raise Fail("the H100 and H200 tables are the same text")
+    with open(os.path.join(ROOT, "src/host/calib/b200_sm100_predicted.calib")) as f:
+        b200_text = f.read()
     # (1) which table a card gets
     for cc, sms, name, table, want in (
             ((9, 0), 132, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE"}),
@@ -2360,8 +2411,9 @@ def suite_perf_sm90(cal):
             ((8, 9), 80, "NVIDIA GeForce RTX 4080", cal.format(), {"OTHER_CARD"}),
             ((8, 9), 132, "NVIDIA H100 80GB HBM3", cal.format(), {"OTHER_CARD"}),
             ((12, 0), 170, "NVIDIA GeForce RTX 5090", cal.format(), {"OTHER_CARD"}),
-            # issue 109: no B200 / B300 table yet: the default table, like any card without one
-            ((10, 0), 148, "NVIDIA B200", cal.format(), {"OTHER_CARD"}),
+            # issue 109 (host API 23): B200 the predicted table (another 10.0 name: OTHER_CARD); B300 none
+            ((10, 0), 148, "NVIDIA B200", b200_text, {"APPROXIMATE", "PREDICTED"}),
+            ((10, 0), 152, "NVIDIA GB200", b200_text, {"APPROXIMATE", "PREDICTED", "OTHER_CARD"}),
             ((10, 3), 148, "NVIDIA B300", cal.format(), {"OTHER_CARD"})):
         c, mk = host.Calibration.for_device(cc, sms, name)
         if mk != want or c.format() != table:
@@ -2385,8 +2437,10 @@ def suite_perf_sm90(cal):
         wrong = [("".join(ln for ln in lines if ln != line), "MISSING_KEY"), (text + line, "REPEATED_KEY"),
                  (text.replace(line, f"{key} = -1\n"), "VALUE"),
                  (cal.format() + line, "MISSING_KEY")]
-        if key in ("sm90.wave_k", "sm90.slot"):
+        if key == "sm90.slot":
             wrong.append((text.replace(line, f"{key} = 0\n"), "VALUE"))
+        if key == "sm90.wave_k":  # host API 23: 0 is the encode form alone, with sm90.wave = 0 only
+            wrong.append((text.replace(line, f"{key} = 0\n"), "INCONSISTENT"))
         for t, reason in wrong:
             try:
                 host.Calibration.parse(t)
@@ -2872,6 +2926,9 @@ def suite_perf(args):
     n_sm90 = suite_perf_sm90(cal)  # DESIGN §6c.11 (host API 17, the H100 / H200 time model)
     if args.verbose:
         print(f"  ok  sm90 class and H200 table: {n_sm90} checks")
+    n_b200 = suite_perf_b200(cal)  # DESIGN §6c.11 (host API 23, issue 109: the predicted B200 table)
+    if args.verbose:
+        print(f"  ok  predicted B200 table: {n_b200} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
     n_v120 = suite_perf_v120(cal)  # DESIGN v1.20 §6c.10 (kl.chain)
     if args.verbose:
