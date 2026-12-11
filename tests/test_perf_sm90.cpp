@@ -146,6 +146,7 @@ int main() {
     const imd_tensor_t A{4, ea, st[0], la}, B{4, eb, st[1], lb}, C{3, ec, sc, lc};
     imd_options_t o;
     std::memset(&o, 0, sizeof o);
+    o.struct_size = sizeof o;
     o.num_moduli = static_cast<int32_t>(U(2, 20)), o.residue_group = static_cast<int32_t>(U(0, o.num_moduli));
     const int packs = static_cast<int>(r() % 4);
     imd_pack_desc_t pd[2];

@@ -203,6 +203,10 @@
 (*  neg_hwgemm_kappa    KappaScope;  neg_hwgemm_limit_nok  GemmDimsFit    *)
 (*  neg_hwgemm_ws_pad_n WorkspaceExact (PadQ = 4)                         *)
 (*  neg_hwgemm_witness_mixed  HwGemmNotMixed: a mixed call is reachable.   *)
+(*  pos_hwgemm_order    the operand's row order (HwOrders): up to three     *)
+(*                  labels in A and C, dense, in every label order.        *)
+(*  neg_hwgemm_order_stale / _k      EinsumPreserved / HwOrderExact        *)
+(*  neg_hwgemm_witness_order_i / _j  the rule fires for I and for J.       *)
 (***************************************************************************)
 EXTENDS IndexMap
 
@@ -862,6 +866,23 @@ ASSUME "pk_order" \in MustCover =>
 \* scatter-vector cells: 104 bytes, 112 aligned) plus PB = 4 * HwElemBytes.
 ASSUME "hwmix" \in MustCover /\ PadQ = 2 /\ AlignWS = 16 =>
          WsSizeDesign(WMix, "HWGEMM") = 112 + AlignUp(4 * HwElemBytes)
+
+\* Row orders (DESIGN §6i.2), the J rule's boundary: C[1,2,4] = sum_3 A[1,2,3]
+\* B[3,4], A dense with label 1 fastest, C with label 2 fastest (swapped:
+\* post-swap B = the caller's A, J = {1, 2}, I = {4}, m = e, k = 2). In the
+\* operand's order C's neighbours are p = 2 columns apart: 3 m p <= 32 k up to
+\* m = 10 (in place, C scattered), not at 11 (packed, C affine).
+WOrdJ(e) == D(T(0, <<1, 2, 3>>, <<2, 2, 2>>, <<1, 2, 4>>), T(0, <<3, 4>>, <<2, e>>, <<1, 2>>),
+              T(100, <<1, 2, 4>>, <<2, 2, e>>, <<2, 1, 4>>))
+\* Three J labels, C in the order (1, 3, 2), the operand (1, 2, 3): label 1 stays
+\* first, p = 1, so the operand's order is taken for any m, and columns pair.
+WOrdP == D(T(0, <<1, 2, 3, 4>>, <<2, 2, 2, 2>>, <<1, 2, 4, 8>>), T(0, <<4, 5>>, <<2, 24>>, <<1, 2>>),
+           T(100, <<1, 2, 3, 5>>, <<2, 2, 2, 24>>, <<1, 4, 2, 8>>))
+ASSUME Drop = "none" =>
+         LET h(e) == LowerTop(WOrdJ(e), "HWGEMM").hw
+             L == LowerTop(WOrdP, "HWGEMM")
+         IN  /\ h(10).B.aff /\ ~h(10).C.aff /\ ~h(11).B.aff /\ h(11).C.aff
+             /\ L.hw.B.aff /\ ~L.hw.C.aff /\ L.hwPair
 
 -----------------------------------------------------------------------------
 (* IMD_HWGEMM negative models: each Drop's failure pinned to its witness   *)

@@ -331,4 +331,102 @@ void build_scatter_vectors(const Lowered& lw, int64_t* out) {
   radix_vec(L, kC, lw.b, out);
 }
 
+namespace {
+
+struct HwMode {
+  int64_t extent = 0, stride = 0;
+};
+
+// spec HwFm: group g's order, fused over tensor X's strides alone.
+std::vector<HwMode> hw_fused(const Lowered& lw, int X, int g) {
+  std::vector<HwMode> f;
+  for (const int32_t label : lw.order[g]) {
+    const LabelInfo* li = find_label(lw, label);
+    const int64_t e = li->extent, s = li->stride[X];
+    int64_t next = 0;
+    if (!f.empty() && mul_i64(f.back().stride, f.back().extent, &next) && next == s)
+      f.back().extent *= e;  // a factor of the group size: no overflow
+    else
+      f.push_back({e, s});
+  }
+  return f;
+}
+
+// spec HwAcc: X's 2-D view with first index in group rg and second in group cg.
+HwAccess hw_access(const Lowered& lw, int X, int rg, int cg) {
+  const std::vector<HwMode> fr = hw_fused(lw, X, rg), fc = hw_fused(lw, X, cg);
+  const int64_t sr = fr.empty() ? 0 : fr.front().stride;
+  const int64_t sc = fc.empty() ? 0 : fc.front().stride;
+  const bool one = fr.size() <= 1 && fc.size() <= 1;
+  const bool unit = fr.empty() || fc.empty() || sr == 1 || sc == 1;
+  HwAccess a;
+  a.row = fc.empty() || sc == 1 ? true : fr.empty() || sr == 1 ? false : sr > sc;
+  a.ld = a.row ? sr : sc;
+  a.affine = one && sr >= 0 && sc >= 0 && unit;
+  return a;
+}
+
+// spec HwPair: C's columns j and j + 1 (j even) are neighbours in memory.
+bool hw_pairs(const Lowered& lw) {
+  const std::vector<HwMode> f = hw_fused(lw, kC, static_cast<int>(LabelClass::J));
+  return !f.empty() && f.front().stride == 1 && (f.size() == 1 || f.front().extent % 2 == 0);
+}
+
+// spec HwColumnsOK: whether J's order in lw (the operand's) is worth what it does to C's stores.
+// `fastest`: the label of J with C's smallest stride; p: the columns between neighbours of C. A
+// tile stores 64 or 128 neighbouring columns, so for p > 1 a share min(p, 64) / 64 of the stores
+// writes one element of a 32-byte sector: about 6 times the cost of a packed element (estimated
+// from H100 and H200 runs, not measured alone), on b m n elements against a pack of b n k.
+bool hw_columns_ok(const Lowered& lw, int32_t fastest) {
+  if (abs_u64(find_label(lw, fastest)->stride[kC]) != 1) return true;  // no neighbours to lose
+  int64_t p = 1;
+  for (const int32_t label : lw.order[static_cast<int>(LabelClass::J)]) {
+    if (label == fastest) break;
+    p *= find_label(lw, label)->extent;  // a factor of n
+  }
+  if (p == 1) return true;
+  const int64_t pm = std::min<int64_t>(p, 64) * lw.m;  // m <= kHwMaxMN: no overflow
+  return lw.k >= (3 * pm + 31) / 32;                   // 3 m min(p, 64) <= 32 k
+}
+
+}  // namespace
+
+void hw_orders(Lowered* lw) {
+  constexpr int K = static_cast<int>(LabelClass::K);
+  for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
+    const int g = kRowClass[X];
+    if (hw_access(*lw, X, g, K).affine) continue;
+    const std::vector<int32_t> canonical = lw->order[g];
+    std::vector<int32_t> own = canonical;
+    const auto key = [&](int32_t label) -> std::array<uint64_t, 3> {
+      const LabelInfo* l = find_label(*lw, label);
+      return {abs_u64(l->stride[X]), abs_u64(l->stride[kC]), static_cast<uint64_t>(l->first_pos)};
+    };
+    std::sort(own.begin(), own.end(), [&](int32_t x, int32_t y) { return key(x) < key(y); });
+    if (own == canonical) continue;
+    adopt_order(lw, g, own);
+    const bool worth = X == kA || hw_columns_ok(*lw, canonical.front());
+    if (!worth || !hw_access(*lw, X, g, K).affine) adopt_order(lw, g, canonical);
+  }
+}
+
+HwView hw_view(const Lowered& lw) {
+  constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J),
+                K = static_cast<int>(LabelClass::K), L = static_cast<int>(LabelClass::L);
+  HwView v;
+  v.acc[kA] = hw_access(lw, kA, I, K);
+  v.acc[kB] = hw_access(lw, kB, J, K);
+  v.acc[kC] = hw_access(lw, kC, I, J);
+  v.c_pair = hw_pairs(lw);
+  v.batch_affine = lw.fused[L].size() <= 1;
+  if (!lw.fused[L].empty())
+    for (int x = 0; x < 3; ++x) v.bstride[x] = lw.fused[L].front().stride[x];
+  v.need_vec = !v.acc[kA].affine || !v.acc[kB].affine || !v.acc[kC].affine || !v.batch_affine;
+  return v;
+}
+
+bool hw_dims_ok(const Lowered& lw, int64_t slab) {
+  return lw.m <= kHwMaxMN && lw.n <= kHwMaxMN && (slab > 0 ? slab : lw.k) <= kHwMaxK;
+}
+
 }  // namespace imd::detail
