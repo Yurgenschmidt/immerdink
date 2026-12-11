@@ -66,6 +66,11 @@ Five kinds, each a pure function of the records (`decisions.py`):
   spread is the *robust* one, the noise of the median (half the width of its interval); the bench's range spread is dominated by
   one outlier (8 to 12 % on a quiet RTX 4090 in the rehearsal) and would hide a 10 % slowdown. Without repetitions the range spread is used, which is
   more lenient.
+- `prediction` (issue 109, the B200 run): a measurement against the interval written down before the run (the analysis notes'
+  PREDICTIONS.md; `source` names the row). INSIDE or OUTSIDE (with the side and the distance from the central value);
+  INCONCLUSIVE without a usable value, when a record is not exact and `require_exact` is set, or when a spread is above
+  `max_spread_pct`. The interval is never rescaled inside the verdict; rescaling to the measured clock and bandwidths is a
+  separate, reported step.
 
 New kinds are added as functions in `decisions.py`
 and described in `REQUIRED` / `OPTIONAL`; the lint rejects any parameter it does not know.

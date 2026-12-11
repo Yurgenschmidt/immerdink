@@ -25,6 +25,10 @@ Kinds (each a pure function of the records; a verdict is one of VERDICTS):
              pack/CRT and compare it with GEMMul8; GO / NO-GO / INCONCLUSIVE (role confirm: PASS / FAIL on the rate gain)
   guard      records against a stored baseline file: PASS / FLAGGED by the regression guard (field: a time, e.g. median_s;
              a slowdown is new / base - 1; records with samples_s use the robust spread)
+  prediction (issue 109) one number from the records against the interval frozen before the run (PREDICTIONS.md, the row named
+             in `source`): INSIDE / OUTSIDE (with the side and the distance from the central value) / INCONCLUSIVE (no value,
+             a record not exact with require_exact, or a spread above max_spread_pct). Rescaling to the measured clock and
+             bandwidths is reported separately (predictions.py --measured), never applied inside the verdict
 
 `requires` lists the experiments whose data the verdict stands on. A damaged one makes the verdict
 INVALID (the analyzer decides that, analyze.py); one that simply did not run (failed, skipped for time)
@@ -42,7 +46,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under pyt
 
 import stats
 
-VERDICTS = ("ADOPT", "KEEP", "GO", "NO-GO", "PASS", "FAIL", "FLAGGED", "INCONCLUSIVE", "INVALID")   # rate_projection: GO / NO-GO / INCONCLUSIVE, or PASS / FAIL in its confirm role
+VERDICTS = ("ADOPT", "KEEP", "GO", "NO-GO", "PASS", "FAIL", "FLAGGED", "INSIDE", "OUTSIDE", "INCONCLUSIVE", "INVALID")
+# prediction (issue 109): INSIDE / OUTSIDE the frozen interval, or INCONCLUSIVE   # rate_projection: GO / NO-GO / INCONCLUSIVE, or PASS / FAIL in its confirm role
 AGGREGATES = ("max", "min", "median", "geomean", "mean")
 PLACEHOLDER = re.compile(r"\b(TBD|TODO|FIXME|XXX)\b|\?\?")
 
@@ -54,6 +59,8 @@ REQUIRED = {
     "guard": {"exp": str, "file": str, "baseline": str, "baseline_sha256": str, "key": list, "field": str},
     "parity": {"exp": str, "file": str, "geomean_at_least": (int, float), "case_floor": (int, float)},
     "tile_refit": {"exp": str, "file": str},
+    "prediction": {"exp": str, "file": str, "field": str, "aggregate": str, "lo": (int, float), "central": (int, float),
+                   "hi": (int, float), "source": str},
     "rate_projection": {"exp": str, "file": str, "xduel_exp": str, "xduel_file": str, "ceiling_exp": str, "ceiling_file": str,
                         "cases": list, "gain_go": (int, float), "pack_factor_go": (int, float), "pack_factor_opt": (int, float),
                         "window": (int, float), "mma_margin": (int, float),
@@ -71,6 +78,7 @@ OPTIONAL = {
     "parity": {"a_family": str, "b_family": str, "exclude": list, "classes": list},
     "tile_refit": {"where": dict, "classes": list, "exclude": list},
     "rate_projection": {"role": str, "confirm_gain": (int, float), "classes": list},
+    "prediction": {"where": dict, "classes": list, "require_exact": bool, "max_spread_pct": (int, float)},
 }
 
 
@@ -130,6 +138,12 @@ def lint(path, experiments):
             if isinstance(d.get("go_at_least"), (int, float)) and isinstance(d.get("nogo_below"), (int, float)) \
                     and d["nogo_below"] > d["go_at_least"]:
                 F.append(Finding("error", w, "nogo_below must not exceed go_at_least"))
+        if kind == "prediction":
+            if d.get("aggregate") not in AGGREGATES:
+                F.append(Finding("error", w, f"aggregate must be one of {AGGREGATES}"))
+            lo, c, hi = d.get("lo"), d.get("central"), d.get("hi")
+            if all(isinstance(x, (int, float)) for x in (lo, c, hi)) and not lo <= c <= hi:
+                F.append(Finding("error", w, "needs lo <= central <= hi"))
         if kind == "rate_projection":
             for key in ("xduel_exp", "ceiling_exp"):
                 if d.get(key) not in experiments:
@@ -477,5 +491,35 @@ def _rate_projection(dec, ctx):
     return {"verdict": "INCONCLUSIVE", "reason": "O holds, GO conditions do not: " + "; ".join(why), "details": det}
 
 
+def _prediction(dec, ctx):
+    """Issue 109: a measurement against the interval frozen before the run (PREDICTIONS.md; `source` names its row).
+    INSIDE when the aggregate lies in [lo, hi], OUTSIDE (details: side, distance from central in %) otherwise. INCONCLUSIVE when
+    no usable value exists, when require_exact is set and a record is not exact (its number cannot be used), or when a record's
+    spread_pct exceeds max_spread_pct (the A/A rule of plan-v2 §5.3). Rescaling to the measured clock and bandwidths is a separate,
+    reported step (predictions.py --measured), never applied here: this verdict compares with what was frozen."""
+    recs = [r for r in select(ctx.jsonl(dec["exp"], dec["file"]), dec.get("where")) if r.get("status", "ok") in ("ok", None)]
+    if dec.get("require_exact") and any(r.get("exact") is not True for r in recs):
+        bad = sum(1 for r in recs if r.get("exact") is not True)
+        return {"verdict": "INCONCLUSIVE", "reason": f"{bad} record(s) not exact: the measurement is not usable", "details": {"records": len(recs)}}
+    if "max_spread_pct" in dec:
+        wide = [r.get("spread_pct") for r in recs if _num(r.get("spread_pct")) is not None and r["spread_pct"] > dec["max_spread_pct"]]
+        if wide:
+            return {"verdict": "INCONCLUSIVE", "reason": f"spread {max(wide):.3g} % above {dec['max_spread_pct']:g} %", "details": {"records": len(recs)}}
+    vals = [v for v in (_num(r.get(dec["field"])) for r in recs) if v is not None]
+    if not vals:
+        return {"verdict": "INCONCLUSIVE", "reason": f"no usable {dec['field']} value in {dec['file']}", "details": {"records": len(recs)}}
+    if dec["aggregate"] == "geomean" and min(vals) <= 0:
+        return {"verdict": "INCONCLUSIVE", "reason": "geomean of a non-positive value", "details": {}}
+    v = _aggregate(vals, dec["aggregate"])
+    lo, c, hi = dec["lo"], dec["central"], dec["hi"]
+    det = {"value": v, "n": len(vals), "lo": lo, "central": c, "hi": hi, "source": dec["source"],
+           "from_central_pct": 100.0 * (v - c) / c if c else None}
+    what = f"{dec['aggregate']}({dec['field']}) = {v:.6g}"
+    if lo <= v <= hi:
+        return {"verdict": "INSIDE", "reason": f"{what} in [{lo:g}, {hi:g}] (central {c:g})", "details": det}
+    det["side"] = "below" if v < lo else "above"
+    return {"verdict": "OUTSIDE", "reason": f"{what} {det['side']} [{lo:g}, {hi:g}] (central {c:g})", "details": det}
+
+
 _EVAL = {"threshold": _threshold, "paired": _paired, "guard": _guard, "parity": _parity, "rate_projection": _rate_projection,
-         "tile_refit": _tile_refit}
+         "tile_refit": _tile_refit, "prediction": _prediction}
