@@ -815,8 +815,8 @@ int main(void) {
       CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
       CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
       CHECK(imd_perf_marks(NULL, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
-      /* host API 22 (issue 109): compute capability 10.0 takes the predicted B200 table: the encode form alone */
-      CHECK(IMD_PERF_MARK_PREDICTED == 16 && IMD_HOST_API_VERSION >= 22);
+      /* host API 23 (issue 109): compute capability 10.0 takes the predicted B200 table: the encode form alone */
+      CHECK(IMD_PERF_MARK_PREDICTED == 32 && IMD_HOST_API_VERSION >= 23);
       card.cc_major = 10, card.sm_count = 148;
       strcpy(card.name, "NVIDIA B200");
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&

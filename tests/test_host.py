@@ -2325,7 +2325,7 @@ def sm90_expect(th, descs, ext, N, g, pack_b=False, l2byte=0.0):
 
 
 def suite_perf_b200(cal):
-    """Issue 109 (DESIGN §6c.11, host API 22): the predicted B200 table. Its canonical text and round trip,
+    """Issue 109 (DESIGN §6c.11, host API 23): the predicted B200 table. Its canonical text and round trip,
     its marks, the encode form alone (sm90.wave = sm90.wave_k = 0: KL priced by the sm90 encode terms, K4 by
     the mma.sync k4_* classes and the reference rules), and PREDICTED from the version text only."""
     count = 0
@@ -2411,7 +2411,7 @@ def suite_perf_sm90(cal):
             ((8, 9), 80, "NVIDIA GeForce RTX 4080", cal.format(), {"OTHER_CARD"}),
             ((8, 9), 132, "NVIDIA H100 80GB HBM3", cal.format(), {"OTHER_CARD"}),
             ((12, 0), 170, "NVIDIA GeForce RTX 5090", cal.format(), {"OTHER_CARD"}),
-            # issue 109 (host API 22): B200 the predicted table (another 10.0 name: OTHER_CARD); B300 none
+            # issue 109 (host API 23): B200 the predicted table (another 10.0 name: OTHER_CARD); B300 none
             ((10, 0), 148, "NVIDIA B200", b200_text, {"APPROXIMATE", "PREDICTED"}),
             ((10, 0), 152, "NVIDIA GB200", b200_text, {"APPROXIMATE", "PREDICTED", "OTHER_CARD"}),
             ((10, 3), 148, "NVIDIA B300", cal.format(), {"OTHER_CARD"})):
@@ -2439,7 +2439,7 @@ def suite_perf_sm90(cal):
                  (cal.format() + line, "MISSING_KEY")]
         if key == "sm90.slot":
             wrong.append((text.replace(line, f"{key} = 0\n"), "VALUE"))
-        if key == "sm90.wave_k":  # host API 22: 0 is the encode form alone, with sm90.wave = 0 only
+        if key == "sm90.wave_k":  # host API 23: 0 is the encode form alone, with sm90.wave = 0 only
             wrong.append((text.replace(line, f"{key} = 0\n"), "INCONSISTENT"))
         for t, reason in wrong:
             try:
@@ -2926,7 +2926,7 @@ def suite_perf(args):
     n_sm90 = suite_perf_sm90(cal)  # DESIGN §6c.11 (host API 17, the H100 / H200 time model)
     if args.verbose:
         print(f"  ok  sm90 class and H200 table: {n_sm90} checks")
-    n_b200 = suite_perf_b200(cal)  # DESIGN §6c.11 (host API 22, issue 109: the predicted B200 table)
+    n_b200 = suite_perf_b200(cal)  # DESIGN §6c.11 (host API 23, issue 109: the predicted B200 table)
     if args.verbose:
         print(f"  ok  predicted B200 table: {n_b200} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
