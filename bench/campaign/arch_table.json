@@ -66,6 +66,11 @@
     "LDTM",
     "BPT"
    ]
+  },
+  "trap_baseline": {
+   "sm_100a": {
+    "src/k4/sm100/": 2
+   }
   }
  },
  "table": {

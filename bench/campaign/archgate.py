@@ -32,7 +32,10 @@ DEFAULT_TABLE = os.path.join(HERE, "arch_table.json")
 DEFAULT_ARCHS = ("sm_89", "sm_90a", "sm_100a", "sm_120a")
 # Issue 109: the Blackwell datacenter (sm_100a) tcgen05 families (UTC*MMA = tcgen05.mma; LDTM / STTM = tcgen05.ld / st of tensor
 # memory) and BPT, the trap: CUTLASS compiles an MMA atom that the target lacks into BPT.TRAP without a diagnostic (the S8 tcgen05
-# atom for sm_103a / sm_100f), so a trap in library code is an error on every architecture.
+# atom for sm_103a / sm_100f), so a trap in library code is an error on every architecture, with one reviewed exception
+# (trap_baseline below): every CUTLASS sm100 GEMM kernel has exactly 2 traps of its own, at the tensor-memory dealloc ownership check
+# (plan-v2 Step 0b), so a tcgen05 K4 source must hold exactly that many traps AND a UTCIMMA (a missing atom compiles to a trap and
+# no UTCIMMA, which this still catches).
 FAMILIES = ("IMMA", "HMMA", "HGMMA", "IGMMA", "QGMMA", "UTMALDG", "UTMASTG", "UTMACMDFLUSH", "SYNCS", "LDGSTS", "LDSM",
             "UTCIMMA", "UTCHMMA", "UTCQMMA", "UTCOMMA", "LDTM", "STTM", "BPT")
 # The mangled name of a kernel in an anonymous namespace carries a per-translation-unit hash (_GLOBAL__N__<8 hex>_<len><file>_<8 hex>)
@@ -174,7 +177,18 @@ DEFAULT_RULES = {
                          "sm_90a": ["UTCIMMA", "LDTM", "BPT"],
                          "sm_100a": ["HGMMA", "IGMMA", "QGMMA", "BPT"],
                          "sm_120a": ["HGMMA", "IGMMA", "QGMMA", "UTCIMMA", "LDTM", "BPT"]},
+    # arch -> {source prefix: exact BPT count per source}; such a source must also contain UTCIMMA. One kernel per source: a
+    # source with a second tcgen05 kernel needs a reviewed baseline of its own.
+    "trap_baseline": {"sm_100a": {"src/k4/sm100/": 2}},
 }
+
+
+def trap_baseline(rules, arch, rel):
+    """The reviewed BPT count of (arch, source), or None when traps are not allowed there."""
+    for prefix, n in rules.get("trap_baseline", {}).get(arch, {}).items():
+        if rel.startswith(prefix):
+            return n
+    return None
 
 
 def compare(new, old, rules):
@@ -212,9 +226,22 @@ def compare(new, old, rules):
                     diffs.append(f"rule: {arch} {rel} must contain {fam} instructions")
     for arch, fams in rules.get("must_not_contain", {}).items():
         for rel, d in new.get(arch, {}).items():
+            base = trap_baseline(rules, arch, rel)
             for fam in fams:
+                if fam == "BPT" and base is not None:
+                    continue
                 if d["sass"].get(fam):
                     diffs.append(f"rule: {arch} {rel} must not contain {fam} instructions")
+    for arch, files in new.items():
+        for rel, d in files.items():
+            base = trap_baseline(rules, arch, rel)
+            if base is None:
+                continue
+            if d["sass"].get("BPT", 0) != base:
+                diffs.append(f"rule: {arch} {rel} must contain exactly {base} BPT (the reviewed CUTLASS sm100 baseline), "
+                             f"has {d['sass'].get('BPT', 0)}")
+            if not d["sass"].get("UTCIMMA"):
+                diffs.append(f"rule: {arch} {rel} must contain UTCIMMA (its traps are allowed only beside a tcgen05 MMA)")
     return diffs
 
 

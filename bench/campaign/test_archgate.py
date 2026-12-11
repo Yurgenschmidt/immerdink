@@ -83,6 +83,25 @@ class Compare(unittest.TestCase):
         new["sm_89"]["src/k4/k4_cfg0.cu"]["sass"]["BPT"] = 1
         self.assertTrue(any("must not contain BPT" in x for x in ag.compare(new, {"table": table()}, rules)))
 
+    def test_tcgen05_sources_have_the_reviewed_trap_baseline(self):
+        # issue 109: a CUTLASS sm100 GEMM has exactly 2 traps of its own; any other count, or traps without a UTCIMMA (the
+        # silent missing-atom case), is an error; other sources keep the no-trap rule
+        rules = json.load(open(ag.DEFAULT_TABLE))["rules"]
+        self.assertEqual(rules["trap_baseline"], {"sm_100a": {"src/k4/sm100/": 2}})
+        self.assertIsNone(ag.trap_baseline(rules, "sm_100a", "src/contract.cu"))
+        self.assertIsNone(ag.trap_baseline(rules, "sm_90a", "src/k4/sm100/k4_tc05_v0.cu"))
+        rel = "src/k4/sm100/k4_tc05_v0.cu"
+        ok = {"kernels": {"k": {"regs": 75}}, "sass": {"UTCIMMA": 4, "LDTM": 8, "BPT": 2}}
+        base = {"sm_100a": {rel: ok}}
+        self.assertEqual(ag.compare(base, {"table": base}, rules), [])
+        for sass, msg in (({"UTCIMMA": 4, "LDTM": 8, "BPT": 3}, "exactly 2 BPT"),
+                          ({"UTCIMMA": 4, "LDTM": 8}, "exactly 2 BPT"),
+                          ({"LDTM": 8, "BPT": 2}, "must contain UTCIMMA")):
+            new = {"sm_100a": {rel: {"kernels": ok["kernels"], "sass": sass}}}
+            self.assertTrue(any(msg in x for x in ag.compare(new, {"table": {"sm_100a": {rel: dict(new["sm_100a"][rel])}}}, rules)), msg)
+        other = {"sm_100a": {"src/contract.cu": {"kernels": {}, "sass": {"BPT": 2}}}}
+        self.assertTrue(any("must not contain BPT" in x for x in ag.compare(other, {"table": other}, rules)))
+
 
 if __name__ == "__main__":
     unittest.main()
