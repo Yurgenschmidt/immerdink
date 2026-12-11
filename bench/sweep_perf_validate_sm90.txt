@@ -57,3 +57,10 @@ h_v49    | abcd,ecfd->abef | a=42,b=42,c=486,d=64,e=64,f=486 | imd | 8 | --reps 
 h_v50    | abc,dac->bd | a=32,b=65472,c=512,d=64 | packed | 8 | --reps 10 --phase-reps 5 --max-seconds 1 --pack A --reuse 1
 h_v51    | abc,dec->adbe | a=64,b=279,c=1260,d=96,e=279 | imd | 6 | --reps 10 --phase-reps 5 --max-seconds 1
 h_v52    | ab,cb->ac | a=2772,b=393216,c=64 | packed | 8 | --reps 10 --phase-reps 5 --max-seconds 1 --pack A --reuse 1
+# v1.23 (issue 23, task 17): gathered encodes at k_hat <= 8192 (K runs of 1, 8, 64; one gathered B) and a direct twin;
+# disjoint from h_f69..h_f75.
+h_v53    | acbq,dcq->abd | a=48,c=600,b=384,q=8,d=1536 | imd | 8 | --reps 10 --phase-reps 5 --max-seconds 1
+h_v54    | acb,dc->abd | a=48,c=3000,b=640,d=768 | imd | 8 | --reps 10 --phase-reps 5 --max-seconds 1
+h_v55    | acbq,dcq->abd | a=32,c=120,b=768,q=64,d=1536 | imd | 8 | --reps 10 --phase-reps 5 --max-seconds 1
+h_v56    | ab,cbd->acd | a=1536,b=6000,c=48,d=640 | imd | 8 | --reps 10 --phase-reps 5 --max-seconds 1
+h_v57    | abcq,dcq->abd | a=48,b=384,c=600,q=8,d=1536 | imd | 8 | --reps 10 --phase-reps 5 --max-seconds 1

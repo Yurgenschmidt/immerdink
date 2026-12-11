@@ -77,3 +77,14 @@ h_f65    | ab,cb->ac | a=6000,b=180224,c=64 | packed | 8,14 | --reps 50 --phase-
 h_f66    | ab,cb->ac | a=3000,b=327680,c=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
 h_f67    | ab,cb->ac | a=24000,b=24576,c=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
 h_f68    | abc,dac->bd | a=64,b=32760,c=512,d=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
+# v1.23 (issue 23, task 17): gathered encodes at k_hat <= 8192 (nc 1 and 2), where the model has no gather cost
+# (re-reads are charged only at nc > 2). K runs of 1, 8 and 64 doubles in A, one gathered B, and the direct twin of
+# h_f71. Source: ehrenfest step 5 (H200 16960860) measured its [Q 8] read 1.22x faster in the direct order, priced
+# the same (eval analysis/20261211-optimizer-study/encode-gather-proposal.md, scripts/gather_cases.py).
+h_f69    | acb,dc->abd | a=64,c=2048,b=512,d=1024 | imd | 8,14 | --reps 50 --phase-reps 10 --max-seconds 1
+h_f70    | acbq,dcq->abd | a=64,c=512,b=512,q=8,d=1024 | imd | 8 | --reps 50 --phase-reps 10 --max-seconds 1
+h_f71    | acbq,dcq->abd | a=64,c=735,b=256,q=8,d=2048 | imd | 8,14 | --reps 50 --phase-reps 10 --max-seconds 1
+h_f72    | acbq,dcq->abd | a=32,c=96,b=1024,q=64,d=1024 | imd | 8 | --reps 50 --phase-reps 10 --max-seconds 1
+h_f73    | acb,dc->abd | a=32,c=7000,b=512,d=1024 | imd | 8 | --reps 50 --phase-reps 10 --max-seconds 1
+h_f74    | ab,cbd->acd | a=1024,b=3000,c=64,d=512 | imd | 8 | --reps 50 --phase-reps 10 --max-seconds 1
+h_f75    | abcq,dcq->abd | a=64,b=256,c=735,q=8,d=2048 | imd | 8,14 | --reps 50 --phase-reps 10 --max-seconds 1
