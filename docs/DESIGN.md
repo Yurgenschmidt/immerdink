@@ -6018,15 +6018,18 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
   makes the operand affine: the operand is read in place, and only C, usually the smaller
   tensor, is scattered. The order of I and J does not change the order in which a sum adds its
   products, so the bits stay the same. K, which does decide the bits, and L keep the canonical order.
-  - I (the GEMM's A): always. The column pairs of C are not affected.
-  - J (the GEMM's B): only if the stores of C stay cheap. A tile stores 64 or 128 neighbouring
-    columns. Let p be the number of columns between two neighbours of C in the operand's
-    order. For p > 1 a share min(p, 64) / 64 of the stores writes a single element of a 32-byte
-    sector, which costs about 6 times as much as packing one element (estimated from H100 and
-    H200 timings of whole calls; not yet measured alone). C has b·m·n elements and the pack
-    b·n·k, so the order is taken iff 6·m·min(p, 64) ≤ 64·k, or p = 1, or J has no unit stride
-    in C (no neighbours to lose).
-  **[spec: IndexMap HwOrders, HwOrderExact; mutants order_stale, order_k]**
+  The order is taken only if C's dearer stores cost less than the pack it saves (measured on H100 and H200, k from
+  64 to 2560; both cards give the same factors):
+  - I (the GEMM's A): iff n ≤ 8·k. Neighbouring rows of C move apart, which costs 1/8 to 1/4 of a packed
+    element for each of C's b·m·n elements, against a pack of b·m·k. From k = n / 8 to n / 4 it is a tie within
+    3 %, which goes to the order that needs no workspace. The column pairs of C are not affected.
+  - J (the GEMM's B): let p be the number of columns between two neighbours of C in the operand's
+    order. A warp stores 8 neighbouring columns; from p = 8 on none of them are neighbours in C, and every
+    store writes a single element of a 32-byte sector. Extra cost per element of C, in packed elements:
+    2.2-2.7 at p = 64 and 16, about 1 at p = 4; the rule uses 2.5·min(p, 8) / 8. C has b·m·n elements and the
+    pack b·n·k, so the order is taken iff 5·m·min(p, 8) ≤ 16·k, or p = 1, or J has no unit stride
+    in C (no neighbours to lose). The tie was measured at p = 64 (k = 2.5 to 2.8 m); at 16 and 4 it is derived.
+  **[spec: IndexMap HwOrders, HwRowsOK, HwColumnsOK, HwOrderExact; mutants order_stale, order_k]**
 - K0 runs only if some operand is packed, C is scattered or the batch has several modes (the
   GEMM then reads the per-λ offsets: mutant needvec_no_multibat), and `vec_mode` is GENERATE;
   with RESIDENT the plan builds the same vectors once, in its own device memory.
@@ -6171,9 +6174,18 @@ instantiates, called the same way (so the sums are the same bits: `tests/test_hw
 `c_bat[λ] + c_row[i] + c_col[j]` (or C's strides) with §3.7 `store_out`. No C^T swap (the
 store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ plus K0 and the
 packs. The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
-when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads 32 x 32
-tiles along the rows, transposes them in shared memory and writes along K; when K is fastest,
-`hw_pack_kernel` (one thread per element, K fastest) already reads coalesced. Cost model: a
+when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles
+along the rows, transposes them in shared memory and writes along K; when K is fastest,
+`hw_pack_kernel` copies in the order it writes, which already reads coalesced. On H100 and H200 the first
+versions of both were limited by instructions, not memory (the same packs took 0.31 and 0.29 ms, although
+the H200 copies 1.4 times as fast), so both now avoid 64-bit divisions per element:
+- `hw_pack_kernel`: a thread divides once, then steps through (λ, r, h) by 256 elements with precomputed digits.
+  It has 8 elements in flight; packs small enough to run in one wave use 1 (latency counts there).
+- `hw_pack_rows_kernel`: tiles of at most 1024 elements, 32 x 32 when both sides have that many. A short side
+  gives its share to the other (`hw_pack_tile`, `src/host/hw_rules.hpp`): with 2 batches as the fastest index
+  the tile is 2 x 512. A block keeps its rows for up to 4 tiles along K.
+
+Cost model: a
 pack moves (sectors read) + (bytes written) at HBM bandwidth; the element-wise pack on a
 row-fastest operand reads one 32-byte sector per 8-byte element (H100: 3.2-3.7 TB/s in sector
 terms, i.e. at the bandwidth limit), the tiled pack reads only the sectors it uses (RTX 4090:

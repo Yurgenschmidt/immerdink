@@ -372,11 +372,16 @@ bool hw_pairs(const Lowered& lw) {
   return !f.empty() && f.front().stride == 1 && (f.size() == 1 || f.front().extent % 2 == 0);
 }
 
+// spec HwRowsOK: whether A's own row order is worth what it does to C's stores. It moves
+// neighbouring rows of C apart: about 1/8 to 1/4 of a packed element for each of the b m n elements
+// of C (H100 and H200), against a pack of b m k. A near tie goes to no pack: it needs no workspace.
+bool hw_rows_ok(const Lowered& lw) { return lw.k >= (lw.n + 7) / 8; }  // n <= kHwMaxMN
+
 // spec HwColumnsOK: whether J's order in lw (the operand's) is worth what it does to C's stores.
 // `fastest`: the label of J with C's smallest stride; p: the columns between neighbours of C. A
-// tile stores 64 or 128 neighbouring columns, so for p > 1 a share min(p, 64) / 64 of the stores
-// writes one element of a 32-byte sector: about 6 times the cost of a packed element (estimated
-// from H100 and H200 runs, not measured alone), on b m n elements against a pack of b n k.
+// warp stores 8 neighbouring columns; from p = 8 on none of them are neighbours in C. Each element
+// of C then costs about 2.5 packed elements more (H100 2.3-2.7, H200 2.2-2.4 at p = 16 and 64), at
+// p = 4 about 1: 2.5 min(p, 8) / 8, on b m n elements against a pack of b n k.
 bool hw_columns_ok(const Lowered& lw, int32_t fastest) {
   if (abs_u64(find_label(lw, fastest)->stride[kC]) != 1) return true;  // no neighbours to lose
   int64_t p = 1;
@@ -385,8 +390,8 @@ bool hw_columns_ok(const Lowered& lw, int32_t fastest) {
     p *= find_label(lw, label)->extent;  // a factor of n
   }
   if (p == 1) return true;
-  const int64_t pm = std::min<int64_t>(p, 64) * lw.m;  // m <= kHwMaxMN: no overflow
-  return lw.k >= (3 * pm + 31) / 32;                   // 3 m min(p, 64) <= 32 k
+  const int64_t pm = std::min<int64_t>(p, 8) * lw.m;  // m <= kHwMaxMN: no overflow
+  return lw.k >= (5 * pm + 15) / 16;                  // 5 m min(p, 8) <= 16 k
 }
 
 }  // namespace
@@ -405,7 +410,7 @@ void hw_orders(Lowered* lw) {
     std::sort(own.begin(), own.end(), [&](int32_t x, int32_t y) { return key(x) < key(y); });
     if (own == canonical) continue;
     adopt_order(lw, g, own);
-    const bool worth = X == kA || hw_columns_ok(*lw, canonical.front());
+    const bool worth = X == kA ? hw_rows_ok(*lw) : hw_columns_ok(*lw, canonical.front());
     if (!worth || !hw_access(*lw, X, g, K).affine) adopt_order(lw, g, canonical);
   }
 }

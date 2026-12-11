@@ -29,4 +29,24 @@ constexpr bool hw_pack_tiled(bool along_rows, int64_t radix, int64_t b, int64_t 
   return along_rows && radix >= 1 && (b * rows) % radix == 0;
 }
 
+// The tiled pack's tile: 2^lg_q rows along the source's fast index x 2^lg_h along K, at most
+// kHwPackTile elements. 32 x 32 when both sides have that many; a short side (Q rows along the
+// fast index, e.g. 2 batches, or k_hat) gives its share to the other, so the tile stays full.
+constexpr int kHwPackTile = 1024, kHwPackTileLg = 10;
+struct HwPackTile {
+  int32_t lg_q, lg_h;
+};
+constexpr HwPackTile hw_pack_tile(int64_t Q, int64_t k_hat) {
+  const auto lg_up = [](int64_t x, int32_t most) {  // the smallest lg with 2^lg >= x, at most `most`
+    int32_t lg = 0;
+    while (lg < most && (int64_t{1} << lg) < x) ++lg;
+    return lg;
+  };
+  const int32_t h = lg_up(k_hat, 5), q = lg_up(Q, kHwPackTileLg - h);
+  return q >= 5 ? HwPackTile{q, h} : HwPackTile{q, lg_up(k_hat, kHwPackTileLg - q)};
+}
+static_assert(hw_pack_tile(1 << 20, 4096).lg_q == 5 && hw_pack_tile(1 << 20, 4096).lg_h == 5);
+static_assert(hw_pack_tile(2, 1024).lg_q == 1 && hw_pack_tile(2, 1024).lg_h == 9);
+static_assert(hw_pack_tile(1000, 16).lg_q == 6 && hw_pack_tile(1000, 16).lg_h == 4);
+
 }  // namespace imd::detail

@@ -392,6 +392,24 @@ def suite_stage2(lib, cuda, rng, ab, quick, verbose, cc_major):
     Cd = Desc([I1, I2, J1], [5, 7, 6], [42, 6, 1])
     n += run_case(lib, cuda, "A packed along its 2nd row mode (radix 7)", A, B, Cd, ab, rng,
                   affine=False, tiles=tiles, verbose=verbose)
+    # large packs, K fastest (over 8 * 256 elements per SM: several elements per thread in flight):
+    # long rows, and rows so short that one step of 256 elements crosses rows and batches
+    for what, j_, k_, b_ in (("long rows", 1100, 1001, 1), ("short rows", 3, 9, 7001)):
+        A = Desc([L, I1, K1], [b_, 5, k_], strides([b_, 5, k_], [2, 1, 0]))
+        B = Desc([L, J1, K1], [b_, j_, k_], [(3 * k_ + 2) * j_ + 5, 3 * k_ + 2, 3])
+        Cd = Desc([L, I1, J1], [b_, 5, j_], strides([b_, 5, j_], [2, 1, 0]))
+        n += run_case(lib, cuda, f"large pack, {what}", A, B, Cd, [(1.0, 0.0), (3.0, -2.0)], rng,
+                      affine=False, tiles=tiles, verbose=verbose)
+    # the tiled pack's tile fitted to the operand: 2, 3 or 16 batches as the fastest index (2 x 512
+    # ... 16 x 64), and a short K with many rows (64 x 16); K on and off the tile, several tiles
+    for b_, i_, k_ in ((2, 37, 1040), (3, 37, 1001), (16, 21, 333), (1, 300, 9), (70, 33, 5)):
+        A = Desc([I1, K1, L], [i_, k_, b_], strides([i_, k_, b_], [2, 1, 0]))
+        if b_ == 1:
+            A = Desc([I1, K1, L], [i_, k_, b_], [2, 2 * i_ + 1, 1])
+        B = Desc([K1, J1, L], [k_, 35, b_], strides([k_, 35, b_], [2, 1, 0]))
+        Cd = Desc([I1, J1, L], [i_, 35, b_], strides([i_, 35, b_], [2, 1, 0]))
+        n += run_case(lib, cuda, f"tiled pack, {b_} batches fastest, {i_}x35x{k_}", A, B, Cd, ab, rng,
+                      affine=False, tiles=tiles, verbose=verbose)
     # multi-mode batch beyond one grid.z
     A = Desc([L, L + 1, I1, K1], [7, 10001, 2, 3], [1, 8, 7 * 10001 * 8, 7 * 10001 * 8 * 2 + 1])
     B = Desc([L, L + 1, K1, J1], [7, 10001, 3, 2], strides([7, 10001, 3, 2], [3, 2, 1, 0]))

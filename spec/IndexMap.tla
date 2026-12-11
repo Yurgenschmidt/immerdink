@@ -681,12 +681,13 @@ HwView(oi) ==
 \* free (OrderIndependent; it does not change the order in which a sum's
 \* products are added), so HWGEMM takes the operand's own order (|s_X|,
 \* |s_C|, position) exactly when that makes the operand affine. C is then
-\* stored through its scatter vectors, rebuilt in the new order. For J
-\* only if HwColumnsOK: a tile stores 64 or 128 neighbouring columns, and if
-\* C's neighbours are p columns apart, most stores write one element of a
-\* 32-byte sector. That costs about 6 times a packed element, on b m n
-\* elements (a share min(p, 64) / 64 of them), against a pack of b n k. K and
-\* L keep the lowering's order: K's decides the bits.
+\* stored through its scatter vectors, rebuilt in the new order. Both only
+\* if the dearer stores of C cost less than the pack. I: HwRowsOK. J:
+\* HwColumnsOK: a warp stores 8 neighbouring columns, and if C's neighbours
+\* are p columns apart, its stores write single elements of 32-byte sectors.
+\* That costs about 2.5 min(p, 8) / 8 packed elements more, on b m n elements,
+\* against a pack of b n k. K and L keep the lowering's order: K's decides
+\* the bits.
 \* Drop "HwOrderStaleFuse": the new order without new fused modes (the
 \* scatter vectors stay in the old order). Drop "HwOrderK": K is reordered
 \* like the rows.
@@ -710,6 +711,9 @@ OperandOrd(oi, od, X, g) ==
 \* stride 1 and an even extent, or no mode after it.
 HwPair(oi) == LET f == HwFm(oi, "C", "J") IN
               f # <<>> /\ f[1][2] = 1 /\ (Len(f) = 1 \/ f[1][1] % 2 = 0)
+\* A's order moves neighbouring rows of C apart: about 1/8 of a packed element
+\* on b m n elements of C, against a pack of b m k.
+HwRowsOK(oi) == oi.n <= 8 * oi.k
 \* oi: the lowering's orders; o: the operand's order of J. fl: the label of J
 \* with C's smallest stride, p: the product of the extents ahead of it in o.
 \* Without a unit stride in J (batch fastest, or a gap) there is no neighbour
@@ -718,11 +722,11 @@ HwColumnsOK(oi, o) ==
     LET fl == oi.ord["J"][1]
         at == CHOOSE t \in DOMAIN o : o[t] = fl
         p  == ProdOver(1..(at - 1), [t \in DOMAIN o |-> oi.ext[o[t]]])
-    IN  Abs(oi.ms["C", fl]) # 1 \/ p = 1 \/ 3 * oi.m * Min(p, 64) <= 32 * oi.k
+    IN  Abs(oi.ms["C", fl]) # 1 \/ p = 1 \/ 5 * oi.m * Min(p, 8) <= 16 * oi.k
 HwReorder(oi, od, X, g) ==
     LET t == WithOrd(oi, g, OperandOrd(oi, od, X, g)) IN
     IF /\ ~HwAcc(oi, X, g, "K").aff /\ HwAcc(t, X, g, "K").aff
-       /\ g = "I" \/ HwColumnsOK(oi, t.ord["J"])
+       /\ IF g = "I" THEN HwRowsOK(oi) ELSE HwColumnsOK(oi, t.ord["J"])
     THEN t ELSE oi
 HwOrders(oi, od) ==
     LET r == HwReorder(HwReorder(oi, od, "A", "I"), od, "B", "J")
@@ -1623,8 +1627,9 @@ InPlaceUnitStride ==
 
 \* DESIGN §6i.2 "Row orders". K and L keep the lowering's order. A row group
 \* leaves it only for an operand that is then in place. No operand that some
-\* order of its rows makes affine is packed (for J: if the column rule holds
-\* for every p; a reordered J obeys it, p read off C's scatter vector), so sorting
+\* order of its rows makes affine is packed if the group's rule holds (for J:
+\* for every p), and a reordered group obeys its rule (for J: p read off C's
+\* scatter vector). So sorting
 \* by the operand's strides is enough and no search is needed. Affine is
 \* stated here on the strides, without HwAcc: the K modes fuse over X to one
 \* stride, the rows to another, both >= 0, one of them 1 (or a group empty).
@@ -1645,8 +1650,9 @@ HwOrderExact ==
                      LET v == low.vec["C", "J"]
                          P == {j \in 1..(low.n - 1) : Abs(v[j] - v[0]) = 1}
                      IN  P = {} \/ LET p == CHOOSE x \in P : \A y \in P : x <= y IN
-                                   p = 1 \/ 3 * low.m * Min(p, 64) <= 32 * low.k
-               /\ (g = "I" \/ 3 * low.m * low.n <= 32 * low.k) =>
+                                   p = 1 \/ 5 * low.m * Min(p, 8) <= 16 * low.k
+               /\ g = "I" /\ low.ord[g] # low.ord15[g] => low.n <= 8 * low.k
+               /\ (IF g = "I" THEN low.n <= 8 * low.k ELSE 5 * low.m * Min(low.n, 8) <= 16 * low.k) =>
                      (low.hw[X].aff <=> \E o \in perms(low.grp[g]) : aff(X, o, q))
 
 \* The paired store's condition: whenever it is claimed, every pair of
