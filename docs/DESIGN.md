@@ -3363,7 +3363,8 @@ candidate by appended fields (`struct_size`, `candidate_size`), not by changing 
   `imd_perf_predict` through `host.py` (no feature formula in Python). Per class, θ minimizes
   the relative error `Σ ((θ·x − t)/t)²` over that class's measured phases, subject to θ ≥ 0
   (exact NNLS by enumerating the active sets of ≤ 5 parameters); for K4, a scan over the DRAM
-  rate (bandwidths 0.1–2 TB/s, or none): the round model is fitted on the phases the DRAM term
+  rate (bandwidths 0.1 TB/s to max(2 TB/s, the card's peak DRAM bandwidth), or none; **[v1.23]** the grid ended at
+  2 TB/s on every card, which priced an H100's streaming GEMMs at 2.5 TB/s 1.3x): the round model is fitted on the phases the DRAM term
   does not explain, and the rate with the smallest relative error of the max wins; around it a
   scan of the effective L2 (0–1 × the recorded L2 size) keeps the fraction with the smallest K4
   error. Features are computed under a seed calibration of the measured device (the records'
@@ -4662,6 +4663,203 @@ locked (the card settled near 2360 MHz); the bands' cross-validated coverage at 
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
 `host_perf_sm90` walks through every launch of random plans as `gemm_k4.cu` does and compares all features, bytes and
 counts.
+
+### 6c.12 Time tables made by users **[host API 22, issue 23]**
+
+**What and why.** A *time table* (a calibration, §6c.2) is the file of rates the time model uses to predict how long a
+contraction takes on one card. immerdink ships four (RTX 4090, H200, H100, RTX PRO 6000; §6c.11). A user with another
+card, or one who wants a table measured on their own machine, can make one with `tools/immerdink-calibrate`, keep it in
+a directory of their choice, and have `imd_perf_calib_for_device_ex` prefer it to the shipped tables. The promise: **a
+table is only chosen for the kernels it was measured with, on the card it was measured on.** Tables made this way are
+not shipped and not checked by immerdink's tests; the hold-out check (`--validate`) is the user's evidence.
+
+**Which kernels a table describes.** A kernel change that changes speed makes every table measured before it wrong.
+The kernels a card runs follow its *table set*, the `IMD_TABLE_*` that `imd_device_select` gives it (§6h), and each
+table set has a number, raised with every such change:
+- `IMD_PERF_KERNELS`: the kernels of `IMD_TABLE_SM89`, which every supported card but compute capability 9.0 gets
+  today (sm_80 to sm_89, sm_120; the `mma.sync` kernels), with the hardware GEMM kernels (§6i) on those cards. Starts
+  at 1.
+- `IMD_PERF_SM90_KERNELS` (host API 17): the kernels of `IMD_TABLE_SM90` (compute capability 9.0). Unchanged.
+
+`imd_perf_kernels_id(cc_major, cc_minor)` returns the number for a card (0 if it is not supported). **Raise the number
+of a set with every change that changes the speed of its kernels, including a kernel it shares with another set** (K0,
+K1 + K2, KF, K5, beta and DIRECT run on every card): then users' tables for that set stop being chosen, and the users make
+new ones. **A new table set gets its own number**; the library does not compile until it has one (a `static_assert` on
+`IMD_TABLE_COUNT`).
+
+**New optional keys (format 2).**
+
+| key | value | field |
+|---|---|---|
+| `cc` | the card's compute capability, e.g. `12.0` | `cc_major`, `cc_minor` |
+| `kernels` | the number of the card's table set (above) | `kernels` |
+| `library` | the commit that measured the table, at most 47 bytes; information only, never compared | `library` |
+| `scope` | a word: `full` when every class was fitted. Other words (quick tables, which fit only some classes) are not made yet; the lookup skips them | `scope` |
+
+Rules, checked by the parser (`INCONSISTENT` or `MISSING_KEY`) and by every function that takes a calibration:
+- `cc` and `kernels` come together or not at all: a number means nothing without its set.
+- A table with `kernels` has the `sm90` class (§6c.11) exactly when its `cc`'s table set is `IMD_TABLE_SM90`, and then
+  `sm90.kernels` equals `kernels`. Without this rule a 9.0 table fitted by `bench/perf_fit.py` (no `sm90` class) would
+  be predicted with the wrong kernels' model.
+
+The shipped tables have none of these keys and mark exactly as before (since §6c.13 they carry `l2_physical_bytes`,
+which adds a line to their text and raises the few predictions its floor binds). A table that has `kernels`,
+with a number other than `imd_perf_kernels_id` of its `cc`, is marked `OTHER_KERNELS` by `imd_perf_marks`, as the
+`sm90` class is.
+
+**Struct.** `imd_perf_calib_t` grows by a version-22 tail after `reserved16`: `int32_t kernels, cc_major, cc_minor,
+source; char library[48], scope[48];` and §6c.13's `double l2_physical_bytes` (3760 to 3880 bytes). A smaller `struct_size` gets the calibration without the
+tail, as with every earlier tail. `source` is not a key: the lookup below sets it, and every other function leaves it 0.
+
+**The lookup.** `imd_perf_calib_for_device_ex(device, user_dir, out, marks, source, on_skip, ctx)`:
+1. **A user table**, if there is a user directory: `user_dir` if not NULL (`""`: none), else the environment variable
+   `IMMERDINK_CALIB_DIR` if set and not empty (read with `getenv` on every call: do not change it while another
+   thread calls the lookup), else none. **There is no default directory**: the library never reads a place its caller
+   did not name. The files read are those directly in the directory (not in its subdirectories) whose names end in
+   `.calib` and that are regular files (through symbolic links). A file is a candidate when it parses as format 2, its
+   `cc`, `gpu` and `sm_count` are the device's, its `kernels` is `imd_perf_kernels_id` of the device, and its `scope`
+   is `full` or absent. Of the candidates, the one with the greatest `date` (byte order; `immerdink-calibrate` writes ISO UTC
+   date-times such as `2026-12-10T21:16:33Z`) wins, ties to the greatest file name.
+2. Else **the shipped table for the device**, as `imd_perf_calib_for_device` (§6c.11).
+
+`*source` and `out->source` say which: `IMD_PERF_SOURCE_USER` (1), `IMD_PERF_SOURCE_SHIPPED_CARD` (2: the shipped
+table measured on this card, without `OTHER_CARD`) or `IMD_PERF_SOURCE_DEFAULT` (3: no table for this card; a shipped
+table of another card stands in, marked `OTHER_CARD`). `*marks` is the result's marks; for a user table they include
+the new bit `IMD_PERF_MARK_USER_TABLE` (16) and never `OTHER_CARD` or `OTHER_KERNELS`. `imd_perf_marks` of the table,
+and of every prediction made with it, includes the bit too.
+
+Every `.calib` file of the directory that was not chosen is reported to `on_skip(ctx, path, reason)` (may be NULL;
+`path` is valid only during the call), with the reason `IMD_PERF_SKIP_UNREADABLE` (the directory or the file cannot be
+read, or is not a regular file: a FIFO is never opened), `_INVALID` (does not parse; `imd_perf_calib_load_ex` names the
+line), `_NO_KEYS` (format 1, or no `cc` and `kernels`: an older file), `_OTHER_CARD`, `_OTHER_KERNELS`, `_SCOPE` or
+`_SUPERSEDED` (a candidate, but another one won). A user directory that cannot be read is reported the same way and
+is not an error: the lookup goes on to step 2. Statuses as `imd_perf_calib_for_device`, plus `INVALID_VALUE` for an
+`out` whose `struct_size` is below version 22's.
+
+The lookup reads the directory and parses every `.calib` file in it on every call (each at most 1 MiB): a planner calls
+it once per device and keeps the table. `imd_perf_calib_for_device` is unchanged (step 2 alone). Python:
+`host.Calibration.for_device_ex(cc, sm_count, name, user_dir=None)` returns `(calibration, marks, source, skipped)`,
+`skipped` a list of `(path, reason)`; `host.perf_kernels_id(cc)`; `Calibration.source`.
+
+**Making a table: `tools/immerdink-calibrate`.** A command, not a library function: the measurements need the per-phase
+timing hooks, which only a profiling build of the library has (`IMMERDINK_PROFILE=ON`, §6c.2), and the fit is in Python.
+The project has no install step, so the command runs from an immerdink source tree, and that tree must be the commit of
+the library that will use the table: it builds the profiling bench from the tree and runs `tools/calibrate.sh`, whose
+fit (`bench/perf_fit.py --user-table`) writes the new keys from the records (`device_cc`, `commit`) and the tree's
+kernel number.
+- `tools/immerdink-calibrate [--store DIR | -o FILE] [--validate] [--sustained] [--lib LIB] [--peak-dram B --peak-int8 OPS
+  --peak-fp64 FLOPS]`. `--store` defaults to `$IMMERDINK_CALIB_DIR` (one of the two is needed); the file is named
+  `<gpu>-sm<sm_count>-k<kernels>-<UTC time>.calib`.
+- **Nothing half made is ever chosen**: the table is written under a temporary name that does not end in `.calib` and is
+  linked to its final name only when every step, `--validate` included, has succeeded; an existing file is never
+  replaced. A hold-out that misses a §6c.5 accuracy target is a result, not a failed step: `bench/perf_validate.py`
+  exits 3 for it (1 for a crash), `tools/calibrate.sh` prints the miss and keeps the table with its bands.
+- **What is refused before any GPU time:** compute capability below 8.0; no `--peak-*` for a card whose name is not
+  that of a shipped table; an existing `-o FILE`; and a `--lib` (the host library that will load the table) whose
+  kernel number for this card is not the tree's. (A card named like a shipped table but with another SM count and no
+  `--peak-*` is still refused only by the fit.) After the fit, a table whose `gpu`, `cc`,
+  `kernels` or `scope` is not this card's, or that lacks the `sm90` class on 9.0 (has it elsewhere), is not stored.
+- **H100 / H200 (compute capability 9.0).** With `--sustained`, the power fit counts the `sm90` class's `wgmma` GEMM
+  as tensor-core work and its encodes' residues as ALU work, as the library's power model does (`perf_fit.power_ops`,
+  checked against the C model in `bench_perf_fit_sm90`). `tools/calibrate.sh --sm90` (the command passes it on 9.0) also runs
+  `bench/sweep_calib_sm90.txt` after the standard sweep, and with `--validate` `bench/sweep_perf_validate_sm90.txt`
+  after the standard hold-out. `bench/perf_fit.py`, given records of compute capability 9.0 only, seeds the fit with
+  the shipped H100 / H200 table's `sm90` rates (they decide nothing in the features: which launches `wgmma` serves and
+  which encodes are `fused_large` follow the plan and the occupancy, not the rates), fits every other class as on any
+  card, and fits the `sm90` class in two exact NNLS fits of the relative error, on the library's own features (§6c.11):
+  the GEMM launches `wgmma` serves (`wave`, `wave_k`) and the KL encodes (`slot`, `slot_mod`, `reread`, and `kl.l2byte`
+  for the re-reads of an operand loaded directly). A call with both a `wgmma` and an `mma.sync` GEMM has one measured
+  time for two phases of one name: the fit leaves both out, and `bench/perf_validate.py` compares their sum. The fit
+  refuses (no table) if `wave_k` or `slot` comes out 0. `--validate` writes `band.sm90`.
+  - The Hopper sweeps are the cases the shipped H100 table was checked on (H100 job 16834940: the H200 fit shapes and
+    an H100 row-length sweep as the fit, the blind ehrenfest-like calls as the hold-out), each operand dense in its
+    memory order: imd_bench takes no strides. The library's `sm90` features of every converted case equal the
+    original's (checked offline), except five plain GEMMs of the fit, whose K was made 9/8 times longer to keep them out
+    of `bench/sweep_perf_validate.txt`; two fit cases with the GEMM view of a hold-out case were left out.
+  - **Checked offline** (records of H100 job 16834940, the fit on its 72 known calls, hold-out its 37 blind calls of
+    1 ms or more): the refit `sm90` class, other rates the shipped table's, gives a median error of 4.5 % and a 90th
+    percentile of 16.0 %, against 8.6 % and 19.4 % for the shipped H100 table. Making a table on an H100 with the
+    command is checked once on PACE before it is recommended (targets fixed before the run: median 5 %, 90th
+    percentile 15 % on calls of 1 ms or more, and no worse than the shipped H100 table on the same hold-out).
+  - The model's known Hopper limits stay (a refit changes rates, not formulas; §6c.11): gathered operands encode 1.4
+    to 1.9 times their prediction, rings and the large QZ reads take 1.25 to 1.5 times theirs in the GEMM. Every table
+    with the class keeps the `APPROXIMATE` mark. No IMD_HWGEMM (`hw_*`) keys are made: the shipped H100 / H200 tables
+    have none either.
+- Needs the CUDA toolkit and CUTLASS (the bench build), Python with numpy (`IMMERDINK_PYTHON`, default
+  `$IMMERDINK_ENV/bin/python3`) and an idle GPU (the quiet gate and the shared GPU lock of `tools/run_bench.sh`). It
+  never changes clocks. GPU time on an RTX 4090: about 12 minutes for the calibration sweep and about 1 for the cache
+  sweep; `--validate` adds the hold-out sweep (a few minutes) and writes the prediction bands (else they are 1);
+  `--sustained` adds the sustained sweep (4 to 17 minutes) and the power model (else SUSTAINED predicts as BURST, as
+  for the RTX PRO 6000 table).
+- **Peaks** enter only the lower bounds (§6c.1), not the predictions. Without `--peak-*` they are those of the shipped
+  table measured on this card; a card without one must give them (from the data sheet). Measuring them is not offered.
+
+**Tests.** `host_perf` and `host_c_api`: the keys' grammar (both or neither, the `sm90` rule, values, too long), the
+round trip, the marks, `imd_perf_kernels_id`, and the lookup on temporary directories (chosen, each skip reason, dates,
+`""`, NULL with and without the environment variable, a missing directory, a FIFO, a smaller struct). The command's
+storing, refusals and clean-up were checked by hand with a stub `calibrate.sh` (`IMMERDINK_CALIBRATE_SH`), on 9.0
+with a stand-in `nvidia-smi`. `bench_perf_fit_sm90`: phase times made by the library under the shipped H100 table fit
+back to its `sm90` rates (relative 1e-6); a shared phase name is not fitted and is summed by `perf_validate`.
+
+### 6c.13 The DRAM floor of a call, `l2_physical_bytes` **[host API 22, issue 23]**
+
+**What and why.** The time model (§6c.1) prices each phase from fitted rates. A call that is limited by memory
+bandwidth rather than arithmetic can then be predicted faster than the card's memory can move its data. Example
+(ehrenfest finding T103): the outer product `ia,jb->iajb` with i = j = 21, a = b = 978 writes 3.37 GB; the H200 table
+predicted 0.336 ms, but writing 3.37 GB at the H200's peak of 4.8 TB/s takes 0.70 ms. A caller choosing between
+emulation and native FP64 (IMD_AUTO, planned as host API 23) needs every prediction to respect that limit. So a
+calibration may carry the card's physical L2 size, and with it every prediction is at least the call's **DRAM floor**:
+
+  F = (max(0, I - L2) + max(0, O - L2)) / `peak_dram_bytes_per_s`
+
+- I: the call's distinct input bytes. For each operand A, B (and C when beta != 0), 8 bytes times the product of the
+  extents of its labels, a label repeated in one operand (a diagonal) counted once, a label of stride 0 (a broadcast)
+  not at all, and at most the view's span (overlapping strides). A packed operand counts 0: its bytes are the pack
+  call's (below), and so do A and B in the beta-only call (alpha = 0 or k = 0, §3.7). O: C's distinct
+  bytes, the same way.
+- `imd_perf_predict_pack`: I = the packed operand's distinct bytes, O = the pack buffer (`pack_bytes`).
+- L2 = `l2_physical_bytes`: what fits in the L2 may never reach DRAM, so only the excess on each side counts. This is
+  the device's physical size, not `l2_bytes`, which is a fitted effective size (21.6 MiB on the 4090 against 72
+  physical).
+- F is a lower bound of the DRAM traffic (each distinct byte crosses at most once beyond the L2) at the peak rate, so
+  it never exceeds a real time if the peak is a true upper bound. It needs no fit and has no clock term.
+
+**Where it applies.** At call level, not per phase: `time_s = max(sum of the phases, F)` in every regime, cache state
+and clock (the clock model's call time is clamped the same way, so the time stays non-increasing in the clock),
+`time_lo_s = max(band low, F)`, and `time_hi_s = max(band high, time_lo_s)` from the clamped time (never an inverted
+interval, even with an edited band below 1). Phase times and bounds are unchanged. `power_w` is the call's energy
+over the floored time, so a binding floor lowers it; under SUSTAINED the clock solved against the power cap uses the
+floored time too. A format-1 calibration has no floor (the key is format 2). The
+fit (`bench/perf_fit.py`) never sees a floor: its seed has no key; it writes `l2_physical_bytes` (the records'
+device L2) into the output table only. `bench/perf_validate.py` compares the floored predictions, so the bands it
+writes describe what callers get.
+
+**API.** `imd_perf_calib_t.l2_physical_bytes` (double, at the end of the version-22 tail; 3872 to 3880 bytes) and
+`imd_perf_t.floor_s` (double, after `hw_slabs`; 2000 to 2008 bytes), both host API 22 (the version-22 layout had not
+been released). Key `l2_physical_bytes` (format 2, optional, >= 0; 0 or absent: no floor and bit-identical predictions
+to before). A struct view smaller than version 22 has neither field and predicts without the floor. Python:
+`Prediction.floor_s`, `Calibration.extra["l2_physical_bytes"]`.
+
+**Shipped tables.** The key is set in all four: RTX 4090 75497472 (`cuDeviceGetAttribute`), H100 52428800, H200
+62914560 and RTX PRO 6000 134217728 (each the `l2_bytes` the card reports in its `imd_bench` records).
+
+**Checked.** No measured call of the hold-out and calibration records is below its floor: RTX PRO 6000 648 calls (floor
+> 0 on 212, closest measured / floor 1.74), H100 job 16834940 128 calls (all > 0, closest 1.37, a direct call), RTX 4090
+393 calls (165 > 0, closest 6.37). The floor binds on none of them (none is bandwidth-bound), so their errors are
+unchanged. It binds on T103: H200 0.336 ms becomes 0.690 ms.
+
+**Limits.**
+- The peaks are the shipped tables' (data sheets). A peak below the card's real one makes the floor too high; the
+  RTX PRO 6000's 1.597e12 B/s has not been checked against its data sheet, but its closest call is still 1.74x the
+  floor.
+- It is a call-level bound only. Phases whose own DRAM term is missing or undercounted (the wgmma K4 on Hopper, DIRECT)
+  can still be priced too fast inside a call the floor does not bind; giving them real DRAM terms is later work.
+- Distinct bytes undercount a strided view that touches whole sectors for few elements; F stays a lower bound.
+
+**Tests.** `host_perf` (DRAM floor): the key's grammar and round trip; no key = bit-identical; the formula on the
+outer product, a packed operand, a pack call, beta != 0, alpha = 0 and a broadcast operand; time and band clamped; small and
+compute-bound calls unchanged. `host_c_api`: the sizes and offsets. The older-view checks zero the key with the
+v1.18 keys.
 
 ## 6e. Hot-path planner queries from Python [v1.11]
 
@@ -7245,3 +7443,33 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   SM count are the table's; 12.0 cards got the default table before. No function, struct or format changes.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
+
+## v1.23 (§6c.12 time tables made by users; host API 22, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
+
+- Host API 20 and 21 are issue 75's (free index as a batch index, staged C) and are not in this library; a version of 22
+  does not mean that 18's, 20's or 21's features exist.
+- The optional calibration keys `cc`, `kernels`, `library`, `scope`; `imd_perf_calib_t` grows by a version-22 tail
+  (`kernels`, `cc_major`, `cc_minor`, `source`, `library`, `scope`, and §6c.13's `l2_physical_bytes`; 3760 to 3880
+  bytes). `IMD_PERF_KERNELS`,
+  `imd_perf_kernels_id`, `imd_perf_calib_for_device_ex`, `IMD_PERF_SOURCE_*`, `IMD_PERF_SKIP_*`,
+  `IMD_PERF_MARK_USER_TABLE`. Python: `Calibration.for_device_ex`, `Calibration.source`, `perf_kernels_id`,
+  `PERF_SOURCES`, `PERF_SKIPS`.
+- `tools/immerdink-calibrate`; `tools/calibrate.sh --no-sustained` and `IMMERDINK_PYTHON`; `bench/perf_fit.py
+  --user-table` and `--date`.
+- The shipped tables, `imd_perf_calib_for_device` and the marks of every calibration without the new keys are unchanged
+  by these keys (the shipped tables gain §6c.13's `l2_physical_bytes`, below).
+- Added later, without a new host API number: H100 / H200 tables made by users. `bench/perf_fit.py` fits the `sm90`
+  class from records of compute capability 9.0; `bench/perf_validate.py` compares a Hopper call (two phases of one name
+  added up) and writes `band.sm90`; `tools/calibrate.sh --sm90`; `bench/sweep_calib_sm90.txt`,
+  `bench/sweep_perf_validate_sm90.txt`; `tools/immerdink-calibrate` no longer refuses 9.0. No library change.
+- Also in host API 22 (its layout not yet released): §6c.13 the DRAM floor, key `l2_physical_bytes`,
+  `imd_perf_calib_t.l2_physical_bytes` (3872 to 3880 bytes), `imd_perf_t.floor_s` (2000 to 2008 bytes),
+  `Prediction.floor_s`; set in the four shipped tables. Without the key predictions are bit-identical.
+- Also later, no library change: `bench/perf_fit.py` scans the K4 DRAM rate up to max(2 TB/s, the seed's
+  `peak_dram_bytes_per_s`) (`k4_rate_grid`; cards at or below 2 TB/s keep the old grid), and
+  `bench/sweep_calib_sm90.txt` gains seven DRAM-bound skinny GEMMs (h_f62 to h_f68). Reason: on the H100 user-table
+  check (inferno 16960475 / 16960484) the K4 mma.sync phases of the hold-out's skinny packed GEMMs (n = 64, about
+  1e10 bytes) were priced 1.30x (the shipped table: 0.585x); no fit case moved more than 1.5e9 bytes, and the rate
+  fitted to the grid's 2 TB/s cap once such cases were added. With both, a two-fold split of those cases gave
+  held-out median / p90 |error| 5.6-7.0 / 13.7-14.6 % (from 13.1 / 41.4 %), rate 2.5 TB/s; other calls unchanged
+  (eval analysis/20261211-optimizer-study/scripts/k4_coverage.py).

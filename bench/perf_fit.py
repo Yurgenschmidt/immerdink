@@ -201,7 +201,8 @@ CLOCK_BOUND = {
     # DRAM bytes); v1.20: kl slot 4 is kl.chain (clock-bound, the busiest SM's steps)
     "k0": (2,), "kf": (2, 3, 5), "kl": (2, 3, 4), "pack": (2, 4),  # not wave (slot 5): memory latency
     "k4_128x256": (0, 1, 2, 3, 5), "k4_128x128": (0, 1, 2, 3, 5), "k4_64x128": (0, 1, 2, 3, 5),
-    "k4_64x64": (0, 1, 2, 3, 5), "k5": (2, 3), "direct": (2, 3), "beta": (2,), "call": ()}
+    "k4_64x64": (0, 1, 2, 3, 5), "k5": (2, 3), "direct": (2, 3), "beta": (2,), "call": (),
+    "sm90": ()}  # DESIGN §6c.11: the H100 / H200 class has no clock term
 
 
 def record_clock(rec):
@@ -340,9 +341,10 @@ def phase_rows(samples, fref=0.0):
     fitted parameters are the reference clock's (DESIGN §6c.1)."""
     rows = {}
     for s in samples:
+        names = [p.name for p in s.pred.phases]
         for p in s.pred.phases:
-            if p.cls == CALL or p.name not in s.measured:
-                continue
+            if p.cls == CALL or p.name not in s.measured or names.count(p.name) > 1:
+                continue  # a shared name (Hopper: wgmma and mma.sync K4) cannot be split
             t = s.measured[p.name]
             if t <= 0:
                 continue
@@ -494,9 +496,18 @@ def k4_round_monotone(cls_names, used):
     return T
 
 
+def k4_rate_grid(peak=0.0):
+    """The candidate K4 DRAM rates (s per byte): none, or 61 bandwidths from 100 GB/s to
+    max(2 TB/s, peak), peak = the card's peak DRAM bandwidth (bytes/s; 0: unknown). v1.23
+    (DESIGN §6c.12): the grid used to end at 2 TB/s on every card, so on an H100 / H200
+    (3.35 / 4.8 TB/s) a sweep with DRAM-bound GEMMs fitted the cap, and streaming GEMMs that
+    reach 2.5 TB/s were priced 1.3x. Cards with a peak at or below 2 TB/s keep the old grid."""
+    return [0.0] + [1.0 / bw for bw in np.geomspace(100e9, max(2000e9, peak), 61)]
+
+
 def fit_k4(X, t, byte_col, rates=None, T=None):
-    """max(round model, DRAM term) (a roofline): for each candidate DRAM rate (bandwidths from
-    100 GB/s to 2 TB/s, or none) the round model is fitted (NNLS, relative) on the phases the
+    """max(round model, DRAM term) (a roofline): for each candidate DRAM rate (k4_rate_grid;
+    default: the grid of a card at or below 2 TB/s) the round model is fitted (NNLS, relative) on the phases the
     DRAM term does not explain (its time below 90 % of the measured), and the rate with the
     smallest total relative error of the max is kept. T (k4_round_monotone): fit in d with
     theta = T d."""
@@ -507,7 +518,7 @@ def fit_k4(X, t, byte_col, rates=None, T=None):
     xb = X[:, byte_col]
     best, best_err = None, float("inf")
     if rates is None:
-        rates = [0.0] + [1.0 / bw for bw in np.geomspace(100e9, 2000e9, 61)]
+        rates = k4_rate_grid()
     for rate in rates:
         sel = rate * xb < 0.9 * t
         if sel.sum() < len(comp):
@@ -521,6 +532,43 @@ def fit_k4(X, t, byte_col, rates=None, T=None):
     return best, best_err
 
 
+SM90_NAMES = ("wave", "wave_k", "slot", "slot_mod", "reread")  # perf.cpp kSm90Names order
+SM90_GEMM, SM90_ENCODE, SM90_DIRECT = (0, 1), (2, 3, 4, 5), 5  # x slots; 5: direct re-read bytes
+
+
+def fit_sm90(data, verbose=True, worst=0):
+    """DESIGN §6c.11 / §6c.12: the sm90 class from its phases' features (the library's own,
+    under a seed with the class). GEMM launches served by wgmma: waves x (wave + wave_k k_c),
+    x = (waves, waves k_c); encodes (KL with fused_large): slots x (slot + slot_mod g) + reread
+    x (gathered re-read slots) + kl.l2byte x (directly loaded re-read bytes), x[2..5]. Two
+    exact NNLS fits of the relative error, like every class. Returns ({key: ns per unit},
+    report rows); exits if wave_k or slot comes out 0 (the parser needs them > 0: the sweep
+    lacked K chunks of several lengths or encodes)."""
+    X = np.array([d[0] for d in data])
+    t = np.array([d[1] for d in data])
+    gemm = (X[:, SM90_GEMM[0]] > 0) | (X[:, SM90_GEMM[1]] > 0)
+    th = np.zeros(X.shape[1])
+    rep = []
+    for part, sel, cols in (("sm90 gemm", gemm, SM90_GEMM), ("sm90 encode", ~gemm, SM90_ENCODE)):
+        if sel.sum() == 0:
+            sys.exit(f"the sm90 fit: no {part} phases in the records")
+        th[list(cols)] = nnls_relative(X[sel][:, cols], t[sel])
+        pred = X[sel][:, cols] @ th[list(cols)]
+        err = np.abs(pred - t[sel]) / t[sel]
+        rep.append((part, int(sel.sum()), float(np.median(err)), float(np.percentile(err, 90))))
+        if worst:
+            labs = [d[2] for d, s in zip(data, sel) if s]
+            for i in np.argsort(-err)[:worst]:
+                print(f"    {part:<11} {100 * (pred[i] - t[sel][i]) / t[sel][i]:+7.1f}%  "
+                      f"{1e3 * t[sel][i]:9.4f} ms  {labs[i]}")
+    if not (th[1] > 0 and th[2] > 0):
+        sys.exit(f"the sm90 fit gave wave_k {th[1]:g} and slot {th[2]:g} s per unit; both must be "
+                 "> 0 (the sweep needs GEMMs of several K chunk lengths and long encodes)")
+    out = {f"sm90.{n}": float(th[j]) * 1e9 for j, n in enumerate(SM90_NAMES)}
+    out["kl.l2byte"] = float(th[SM90_DIRECT]) * 1e9  # the class's direct re-read rate (§6c.11)
+    return out, rep
+
+
 def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fref=0.0,
         drop=(), kl_chain=False):
     """drop: parameter keys forced to 0 (e.g. the v1.10 chain features, for an A/B). kl_chain
@@ -531,9 +579,10 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
     params = {}
     report = []
     shared = None
+    grid = k4_rate_grid(float(seed.meta.get("peak_dram_bytes_per_s", 0) or 0) if seed is not None else 0.0)
     if k4_shared_dram:  # one DRAM rate for the four K4 configurations: the best total
         best = None
-        for rate in [0.0] + [1.0 / bw for bw in np.geomspace(100e9, 2000e9, 61)]:
+        for rate in grid:
             tot = 0.0
             for cls in host.PERF_CLASSES[4:8]:
                 data = rows.get(cls, [])
@@ -565,7 +614,7 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
             X[:, j] = 0.0  # a dropped feature: its parameter fits to 0
         kl_full = None
         if is_k4(cls):
-            theta = fit_k4(X, t, used.index(K4_BYTE), None if shared is None else [shared],
+            theta = fit_k4(X, t, used.index(K4_BYTE), grid if shared is None else [shared],
                            k4_round_monotone(names[cls], used))[0]
         elif cls == "kl" and kl_chain:
             Xf = np.array([d[0] for d in data])
@@ -592,6 +641,10 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
         for n in names[cls]:
             if n and f"{cls}.{n}" not in params and cls != CALL:
                 params[f"{cls}.{n}"] = 0.0
+    if rows.get("sm90"):  # DESIGN §6c.11 / §6c.12: the H100 / H200 encode and GEMM
+        th, rep = fit_sm90(rows["sm90"], verbose, worst)
+        params.update(th)
+        report.extend(rep)
     params["beta.launch"] = params.get("k5.launch", 0.0)
     params["beta.byte"] = params.get("k5.byte", 0.0)
     # The call term: (t_timed - the C model's phases with these parameters, call term 0) on
@@ -738,10 +791,26 @@ def power_probe(cal, gap_us, lib=None):
     return busy, dram
 
 
+def power_ops(p):
+    """(tensor-core ops, ALU ops) of a prediction, selected as perf.cpp call_power does: the ops of
+    every tensor-core phase (the K4 classes and, with an H100 / H200 table, the sm90 class's wgmma
+    "K4 gemm"), x[2] of KF / KL / PACK / K5 / DIRECT and x[3] (the residues in whole waves) of the
+    other sm90 phases (the encodes). imd_perf_phase_t has no peak field, hence the name test."""
+    tc = alu = 0.0
+    for q in p.phases:
+        if q.cls.startswith("k4_") or (q.cls == "sm90" and q.name == "K4 gemm"):
+            tc += q.ops
+        elif q.cls in ("kf", "kl", "pack", "k5", "direct"):
+            alu += q.x[2]
+        elif q.cls == "sm90":
+            alu += q.x[3]
+    return tc, alu
+
+
 def sustained_rows(records, cal, lib=None, gap_us=1.0):
     """Per method-sustained record: (case, N, measured s per call, mean power W, mean SM clock,
     tensor-core ops, ALU ops, DRAM bytes, power limit W, label). The op and byte counts come
-    from the C model's phases (perf.cpp call_power uses the same selection). v1.18: the mode
+    from the C model's phases (power_ops: perf.cpp call_power's selection). v1.18: the mode
     (DIRECT windows: " mode=direct" in the variant), whether the window touched the cap, and
     from the C model the busy share b at the launch gap gap_us and the DRAM-energy bytes."""
     out = []
@@ -757,8 +826,7 @@ def sustained_rows(records, cal, lib=None, gap_us=1.0):
         p = host.predict(r["spec"], ext, regime="BURST", cache="REPEAT", calib=cal, **kw)
         if p.status != "SUCCESS":
             continue
-        tc = sum(q.ops for q in p.phases if q.cls.startswith("k4_"))
-        alu = sum(q.x[2] for q in p.phases if q.cls in ("kf", "kl", "pack", "k5", "direct"))
+        tc, alu = power_ops(p)
         D = sum(q.bytes for q in p.phases)
         pb = host.predict(r["spec"], ext, regime="BURST", cache="COLD", calib=busy_cal, **kw)
         pd = host.predict(r["spec"], ext, regime="BURST", cache="COLD", calib=dram_cal, **kw)
@@ -1151,6 +1219,34 @@ def fit_kl_drop(samples, cal0, names, fref=0.0, grid=None, verbose=True):
     return best[1]
 
 
+def hopper_records(ok):
+    """The records are of compute capability 9.0 (device_cc 90): the H100 / H200 kernels."""
+    return {int(r["device_cc"]) for r in ok if r.get("device_cc")} == {90}
+
+
+def user_table_keys(ok, gpu, sms, lib):
+    """Host API 22 (DESIGN §6c.12): the keys of a table made by a user, from the records: cc
+    (device_cc), kernels (this host library's number for that cc), library (the records'
+    commit), scope full; and "_peaks", the peaks of the shipped table measured on this card
+    ({} if there is none). Compute capability 9.0: the fit makes the sm90 class (main)."""
+    ccs = {int(r["device_cc"]) for r in ok if r.get("device_cc")}
+    if len(ccs) != 1:
+        sys.exit(f"--user-table: the records need one device_cc, have {sorted(ccs)}")
+    cc = divmod(ccs.pop(), 10)
+    kern = host.perf_kernels_id(cc, lib)
+    if kern == 0:
+        sys.exit(f"--user-table: compute capability {cc[0]}.{cc[1]} is not supported")
+    commits = {r.get("commit") for r in ok if r.get("commit")}
+    if len(commits) != 1:
+        sys.exit(f"--user-table: the records need one commit, have {sorted(commits)}")
+    shipped, marks = host.Calibration.for_device(cc, sms, gpu, lib)
+    peaks = {} if "OTHER_CARD" in marks else {
+        k: shipped.meta[k] for k in ("peak_dram_bytes_per_s", "peak_int8_ops_per_s",
+                                     "peak_fp64_flops_per_s")}
+    return {"cc": f"{cc[0]}.{cc[1]}", "kernels": kern, "library": commits.pop()[:47],
+            "scope": "full", "_peaks": peaks}
+
+
 def main(argv=None):
     global USE_RECORD_CLOCK
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1167,6 +1263,12 @@ def main(argv=None):
                     help="notes string (default or \"\": the fit's sample counts, cut to fit)")
     ap.add_argument("--worst", type=int, default=0, help="print the N worst phases per class")
     ap.add_argument("--sm-count", type=int, default=None, help="override the records' sm_count")
+    # host API 22 (DESIGN §6c.12): a table made by a user
+    ap.add_argument("--user-table", action="store_true",
+                    help="write the keys cc, kernels, library and scope (from the records' "
+                         "device_cc and commit, the kernel number from --lib); peaks not "
+                         "given come from the shipped table measured on this card")
+    ap.add_argument("--date", default=None, help="the date key (default: today, ISO)")
     ap.add_argument("--l2-bytes", type=float, default=None,
                     help="override the records' l2_bytes (needed for records without it; "
                          "an RTX 4090 defaults to 72 MiB)")
@@ -1297,13 +1399,20 @@ def main(argv=None):
         l2 = 72 * 2**20
     peaks = {"peak_dram_bytes_per_s": a.peak_dram, "peak_int8_ops_per_s": a.peak_int8,
              "peak_fp64_flops_per_s": a.peak_fp64}
+    user = user_table_keys(ok, gpu, sms, a.lib) if a.user_table else None
+    if user is not None:
+        if a.format1:
+            ap.error("--user-table needs calibration format 2")
+        for k, v in user.pop("_peaks").items():
+            if peaks[k] is None:
+                peaks[k] = v
     for k, v in zip(peaks, (1008e9, 660.6e12, 1.29e12)):  # RTX 4090 datasheet
         if peaks[k] is None:
             if not is4090:
                 sys.exit(f"{gpu}: pass --peak-dram, --peak-int8 and --peak-fp64 (datasheet)")
             peaks[k] = v
     commit = next((r.get("commit") for r in ok if r.get("commit")), "unknown")
-    meta = {"gpu": gpu, "sm_count": sms, "date": datetime.date.today().isoformat(),
+    meta = {"gpu": gpu, "sm_count": sms, "date": a.date or datetime.date.today().isoformat(),
             "version": a.version or fit_text(f"immerdink {commit}, host API {host.API_VERSION}",
                                              "version"),
             "clocks": fit_text(clock_summary(records), "clocks"), **peaks, "l2_bytes": l2}
@@ -1325,6 +1434,13 @@ def main(argv=None):
               ", ".join(f"{n} {extra['kernel.' + n][0]}" for n in
                         ("k0", "kf16", "kf4", "kl8", "kl4", "pack", "k5_n14_e4", "k5b_n14")))
     params0 = base_params(a.lib) if extra is not None else host.Calibration.default(a.lib).params
+    if hopper_records(ok):  # DESIGN §6c.12: the class makes the library use the H100 / H200 rules
+        if extra is None:
+            ap.error("records of compute capability 9.0 need calibration format 2 (the sm90 class)")
+        base, _ = host.Calibration.for_device((9, 0), sms, gpu, a.lib)
+        params0 = dict(params0, **{k: v for k, v in base.params.items() if k.startswith("sm90.")})
+        extra.update({"sm90.kernels": host.perf_kernels_id((9, 0), a.lib), "band.sm90": (1.0, 1.0)})
+        print(f"compute capability 9.0: the sm90 class (seeded from the shipped {base.meta['gpu']} table)")
     if a.kl_chain:
         if extra is None:
             ap.error("--kl-chain needs calibration format 2")
@@ -1451,6 +1567,10 @@ def main(argv=None):
         f"fit on {len(samples)} calls ({len(ok)} records) by bench/perf_fit.py", "notes")
     if probs := check_meta(meta):  # a caller's --notes is never cut silently
         sys.exit("calibration metadata cannot be written (DESIGN §6c.3):\n  " + "\n  ".join(probs))
+    if user is not None:
+        extra.update(user)
+    if not a.format1:  # DESIGN §6c.13: the device's L2 turns on the DRAM floor (output only: the
+        extra["l2_physical_bytes"] = float(l2)  # fit above saw no floor)
     cal = host.Calibration.from_values(meta, params, a.lib, extra)
     text = cal.format()
     with open(a.out, "w") as f:

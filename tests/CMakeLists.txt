@@ -91,6 +91,11 @@ if(Python3_FOUND)
   add_test(NAME bench_hw_fit_selftest
            COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/bench/test_hw_fit.py"
                    --host-lib "$<TARGET_FILE:immerdink_host>")
+  # DESIGN §6c.12: bench/perf_fit.py fits the sm90 class (H100 / H200 tables made by users) back to known
+  # rates; bench/perf_validate.py adds up two phases of one name. CPU only.
+  add_test(NAME bench_perf_fit_sm90
+           COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/bench/test_perf_fit_sm90.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
   # DESIGN v1.8 §6c: the performance model (calibration, features, rank). CPU only.
   add_test(NAME host_perf
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_host.py"
