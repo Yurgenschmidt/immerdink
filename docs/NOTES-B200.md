@@ -160,7 +160,11 @@ and contractions with a packed operand (overlapping operand planes). A benchmark
 must check the declined counter, or it may be timing `mma.sync`.
 
 **What only a B200 can show.** That the kernel's output is right, its speed, and where it is limited.
-The prediction for K4 on large multi-wave shapes is 0.59-0.73 of the INT8 peak at the central inputs,
-0.57-0.79 over the whole range of the uncertain ones, and about 0.5 if the sustained INT8 rate is as low
-as the lowest published for B200. It is limited by the tensor pipe, by the L2 feed (about 19 TB/s needed against 17-21 TB/s measured on B200), or possibly by
-shared-memory bandwidth, if the TMA writes and the MMA reads share it (not known).
+The prediction for K4 on large multi-wave shapes is 0.63-0.71 of the INT8 peak at the central inputs,
+0.32-0.79 over the whole range of the uncertain ones (the low end is a small-k shape whose epilogue does
+not hide at the lowest clock), and about 0.5 if the sustained INT8 rate is as low as the lowest
+published for B200. Per call, v0 is predicted at 0.96-0.99 of the planned 2-SM kernel. At the central
+inputs the L2 feed limits it: its 128 x 256 tiles need about 19 TB/s of operand reads at the measured
+GEMM rate, against 17-21 TB/s measured on B200. Elsewhere in the range the tensor pipe or its clock
+limits it, or possibly shared-memory bandwidth, if the TMA writes and the MMA reads share it (not known).
+(Time model v3, 2026-12-11, in the issue's analysis notes.)
