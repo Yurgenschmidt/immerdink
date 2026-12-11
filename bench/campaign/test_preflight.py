@@ -78,6 +78,10 @@ class Decide(unittest.TestCase):
             with open(os.path.join(d, "CMakeCache.txt"), "w") as fh:
                 fh.write("FOO=1\nCMAKE_CUDA_COMPILER_VERSION:INTERNAL=12.9.86\n")
             self.assertEqual(pf._toolkit_version(d), 12090)
+            os.makedirs(os.path.join(d, "CMakeFiles", "4.4.3"))
+            with open(os.path.join(d, "CMakeFiles", "4.4.3", "CMakeCUDACompiler.cmake"), "w") as fh:
+                fh.write('set(CMAKE_CUDA_COMPILER "/x/nvcc")\nset(CMAKE_CUDA_COMPILER_VERSION "13.4.92")\n')
+            self.assertEqual(pf._toolkit_version(d), 13040)
             self.assertIsNone(pf._toolkit_version(os.path.join(d, "missing")))
 
 

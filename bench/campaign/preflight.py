@@ -7,7 +7,7 @@ The runner calls it (manifest key `preflight_argv`) at the start and at every re
 capability, SM count, driver and toolkit versions, MIG, other processes on the GPU, ECC and retired pages, the profiling
 permission) and turns them into *capabilities*, names an experiment can list in `requires`:
 
-  gpu         a CUDA context opens and a device memset completes
+  gpu         a CUDA context opens and a device memset completes (driver API; no libcudart needed)
   sm100       the device is compute capability 10.0 (B200 / GB200): the B200 branches of the kit apply
   tcgen05     sm100, a real device (not spoofed), no MIG: the tcgen05 K4 may be launched
   exclusive   no other process has a context on the GPU and MIG is off: timings are not shared with anyone
@@ -23,6 +23,7 @@ branches run), never for `tcgen05` (a spoofed device must not launch tcgen05 cod
 """
 import argparse
 import ctypes
+import glob
 import json
 import os
 import re
@@ -51,17 +52,21 @@ def _int(s):
 
 
 def _toolkit_version(build):
-    """The CUDA toolkit the build was compiled with, as the driver API encodes it (12.9 -> 12090), from CMakeCache.txt."""
+    """The CUDA toolkit the build was compiled with, as the driver API encodes it (12.9 -> 12090). CMake writes it to
+    CMakeFiles/<cmake version>/CMakeCUDACompiler.cmake (set(CMAKE_CUDA_COMPILER_VERSION "12.9.86")); older caches carry it too."""
     if not build:
         return None
-    try:
-        with open(os.path.join(build, "CMakeCache.txt")) as f:
-            for line in f:
-                m = re.match(r"CMAKE_CUDA_COMPILER_VERSION:\w+=(\d+)\.(\d+)", line)
-                if m:
-                    return int(m.group(1)) * 1000 + int(m.group(2)) * 10
-    except OSError:
-        pass
+    pat = re.compile(r'CMAKE_CUDA_COMPILER_VERSION(?::\w+=|\s+")(\d+)\.(\d+)')
+    paths = sorted(glob.glob(os.path.join(build, "CMakeFiles", "*", "CMakeCUDACompiler.cmake"))) + [os.path.join(build, "CMakeCache.txt")]
+    for path in paths:
+        try:
+            with open(path) as f:
+                for line in f:
+                    m = pat.search(line)
+                    if m:
+                        return int(m.group(1)) * 1000 + int(m.group(2)) * 10
+        except OSError:
+            continue
     return None
 
 
@@ -69,37 +74,44 @@ def gather(build=None):
     """Facts about device 0 of CUDA_VISIBLE_DEVICES. Every lookup that fails leaves None and a note in `errors`."""
     f = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "errors": [], "is_root": os.geteuid() == 0,
          "toolkit_version": _toolkit_version(build), "spoof_cc": os.environ.get("IMD_KIT_SPOOF_CC")}
+    # The driver API only (libcuda.so.1 comes with every NVIDIA driver): the kit's binaries link cudart statically, so a host
+    # need not have libcudart on its library path (found on the 4090 rehearsal, 2026-12-11).
+    f["context"] = False
     try:
         cuda = ctypes.CDLL("libcuda.so.1")
-        v = ctypes.c_int(0)
-        f["driver_version"] = v.value if cuda.cuDriverGetVersion(ctypes.byref(v)) == 0 else None
     except OSError as e:
         f["driver_version"] = None
         f["errors"].append(f"libcuda: {e}")
-    rt = None
-    for name in ("libcudart.so.13", "libcudart.so.12", "libcudart.so"):
-        try:
-            rt = ctypes.CDLL(name)
-            break
-        except OSError:
-            continue
-    f["context"] = False
-    if rt is None:
-        f["errors"].append("no libcudart on the library path")
-    else:
-        def attr(a):
-            v = ctypes.c_int(-1)
-            return v.value if rt.cudaDeviceGetAttribute(ctypes.byref(v), a, 0) == 0 else None
-        f["cc"] = (attr(75), attr(76))
-        f["sms"] = attr(16)
-        p = ctypes.c_void_p()
-        rc = rt.cudaMalloc(ctypes.byref(p), ctypes.c_size_t(1 << 20))
+        cuda = None
+    if cuda is not None:
+        v = ctypes.c_int(0)
+        f["driver_version"] = v.value if cuda.cuDriverGetVersion(ctypes.byref(v)) == 0 else None
+        rc = cuda.cuInit(0)
+        dev = ctypes.c_int(0)
         if rc == 0:
-            rc = rt.cudaMemset(p, 0, ctypes.c_size_t(1 << 20)) or rt.cudaDeviceSynchronize()
-            rt.cudaFree(p)
-        f["context"] = rc == 0
-        if rc:
-            f["errors"].append(f"device touch failed: cudaError {rc}")
+            rc = cuda.cuDeviceGet(ctypes.byref(dev), 0)
+        if rc != 0:
+            f["errors"].append(f"cuInit / cuDeviceGet: CUresult {rc}")
+        else:
+            def attr(a):
+                x = ctypes.c_int(-1)
+                return x.value if cuda.cuDeviceGetAttribute(ctypes.byref(x), a, dev) == 0 else None
+            f["cc"] = (attr(75), attr(76))
+            f["sms"] = attr(16)
+            ctx = ctypes.c_void_p()
+            rc = cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev)
+            if rc == 0:
+                rc = cuda.cuCtxSetCurrent(ctx)
+                p = ctypes.c_uint64(0)
+                if rc == 0:
+                    rc = cuda.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(1 << 20))
+                if rc == 0:
+                    rc = cuda.cuMemsetD8_v2(p, ctypes.c_ubyte(0), ctypes.c_size_t(1 << 20)) or cuda.cuCtxSynchronize()
+                    cuda.cuMemFree_v2(p)
+                cuda.cuDevicePrimaryCtxRelease_v2(dev)
+            f["context"] = rc == 0
+            if rc:
+                f["errors"].append(f"device touch failed: CUresult {rc}")
     if shutil.which("nvidia-smi"):
         cv = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0]
         sel = [f"--id={cv}"] if cv.strip() else ["--id=0"]
