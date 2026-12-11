@@ -99,6 +99,30 @@ reserve (6 min); P1 and P2 need the manifest's margin on top. **Copy-back:** aft
 last of all, so a copy cut short never looks finished. **Clocks:** a cluster job cannot lock GPU clocks (no root), so each
 experiment records them before and after, and comparisons are paired.
 
+**Preflight and health (issue 109).** Two optional `[campaign]` keys protect a run on a GPU nobody has used before (the
+first B200 session). A *capability* is a name for something this session can be trusted with:
+
+| capability | granted when |
+|---|---|
+| `gpu` | a CUDA context opens |
+| `sm100` | the device is compute capability 10.0 |
+| `tcgen05` | `sm100` on a real device without MIG |
+| `exclusive` | no other process is on the GPU and MIG is off |
+| `clean` | no uncorrected ECC errors or pending page retirement |
+| `counters` | ncu may read performance counters |
+
+- `preflight_argv` runs `bench/campaign/preflight.py` at every start and resume, before any experiment. Its
+  `preflight.json` lists the capabilities granted. An experiment with `requires = [...]` runs only if every capability it
+  names is granted; otherwise it is skipped with the missing ones named in COMPLETE.json. A GPU that cannot open a context
+  stops the run (exit 5).
+- `health_argv` is a known-answer command. After any experiment fails or times out (its process group is killed), the
+  runner checks that nvidia-smi still answers and that this command exits 0 within `health_timeout_min` (default 2).
+  The record goes to `health/<n>.json`. If the check fails, later experiments marked `timing = true` are skipped. If
+  nvidia-smi stops answering, every later experiment is skipped.
+
+Rehearsal on another GPU: `IMD_KIT_SPOOF_CC=10.0` grants `sm100`, never `tcgen05`, so a B200 manifest's non-tcgen05
+rows run and its tcgen05 rows are skipped visibly. Combine it with `CAMPAIGN_GPU_NAME` for the class.
+
 ### Verdicts and INVALID
 
 `analyze.py verdicts <job folder> --decisions <the committed decisions file>`. INVALID (and then no decision is read from the

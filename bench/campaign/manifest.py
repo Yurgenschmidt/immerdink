@@ -39,6 +39,7 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER = re.compile(r"\b(TBD|TODO|FIXME|XXX)\b|\?\?")
 DEFAULT_MARGIN = 0.25
 PLACEHOLDERS_IN_ARGV = ("src", "build", "out", "class", "exp")
+CAPABILITIES = ("gpu", "sm100", "tcgen05", "exclusive", "clean", "counters")   # granted by preflight.py (issue 109)
 
 
 class Finding:
@@ -158,6 +159,27 @@ def lint(m, src=None, check_decisions=True):
         err("campaign.decisions", "needs the path of the decisions file (relative to the manifest)")
     if not HEX64.match(str(c.get("decisions_sha256", ""))):
         err("campaign.decisions_sha256", "needs the sha256 of the decisions file (64 hex)")
+    if "health_argv" in c:          # issue 109: the known-answer command of the health check after a failed experiment
+        av = c["health_argv"]
+        if not (isinstance(av, list) and av and all(isinstance(a, str) for a in av)):
+            err("campaign.health_argv", "needs a list of strings")
+        else:
+            for a in av:
+                for ph in re.findall(r"\{([a-z_]+)\}", a):
+                    if ph not in ("src", "build", "out", "class"):
+                        err("campaign.health_argv", f"unknown placeholder {{{ph}}} (known: src, build, out, class)")
+    if "preflight_argv" in c:       # issue 109: preflight.py, which writes preflight.json with the run's capabilities
+        av = c["preflight_argv"]
+        if not (isinstance(av, list) and av and all(isinstance(a, str) for a in av)):
+            err("campaign.preflight_argv", "needs a list of strings")
+        else:
+            for a in av:
+                for ph in re.findall(r"\{([a-z_]+)\}", a):
+                    if ph not in ("src", "build", "out", "class"):
+                        err("campaign.preflight_argv", f"unknown placeholder {{{ph}}} (known: src, build, out, class)")
+    ht = c.get("health_timeout_min", 2.0)
+    if not isinstance(ht, (int, float)) or ht <= 0:
+        err("campaign.health_timeout_min", "must be a positive number of minutes")
 
     if not m.classes:
         err("class", "needs at least one [class.<name>] table")
@@ -197,6 +219,18 @@ def lint(m, src=None, check_decisions=True):
         to = e.get("timeout_min", None)
         if to is not None and (not isinstance(to, (int, float)) or (isinstance(est, (int, float)) and to < est)):
             err(w, "timeout_min must be a number >= est_min")
+        if "requires" in e:
+            rq = e["requires"]
+            if not (isinstance(rq, list) and all(isinstance(x, str) for x in rq)):
+                err(w, "requires must be a list of capability names")
+            elif "preflight_argv" not in c:
+                err(w, "requires needs [campaign] preflight_argv (nothing would grant the capabilities)")
+            else:
+                for x in rq:
+                    if x not in CAPABILITIES:
+                        err(w, f"unknown capability {x!r} (known: {', '.join(CAPABILITIES)})")
+        if "timing" in e and not isinstance(e["timing"], bool):
+            err(w, "timing must be true or false (true: skipped once a health check has failed)")
         for cl in e.get("classes", []):
             if cl not in m.classes:
                 err(w, f"unknown class {cl!r}")
