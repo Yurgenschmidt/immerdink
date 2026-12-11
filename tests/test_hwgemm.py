@@ -65,10 +65,6 @@ def setup_hooks(lib):
     L.imd_test_set_hw_stage_rows.argtypes = [C.c_int64]
     L.imd_test_set_hw_stage_rows.restype = None
     L.imd_test_set_hw_k8.argtypes = [C.c_int32]
-    L.imd_test_set_hw_k8_ps.argtypes = [C.c_int32]
-    L.imd_test_set_hw_k8_ps.restype = None
-    L.imd_test_set_hw_pack_pipe.argtypes = [C.c_int32]
-    L.imd_test_set_hw_pack_pipe.restype = None
     L.imd_test_set_hw_k8.restype = None
     L.imd_test_set_hw_route.argtypes = [C.c_int64]
     L.imd_test_set_hw_route.restype = None
@@ -1119,17 +1115,11 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--shim", help="tests/alloc_shim.c library, already in LD_PRELOAD: every HWGEMM "
                     "call's kernel launches must equal the plan's count")
-    ap.add_argument("--k8-ps", action="store_true", help="issue 75 J2: every suite with the persistent "
-                    "k8 loop (imd_test_set_hw_k8_ps; sm_90 only, elsewhere no effect)")
-    ap.add_argument("--pack-pipe", action="store_true", help="issue 75 J2: every suite with the "
-                    "pipelined along-rows pack (imd_test_set_hw_pack_pipe)")
     args = ap.parse_args()
     lib = hz.Library(args.lib)
     if args.shim:
         lib.load_alloc_shim(args.shim)
     setup_hooks(lib)
-    lib.lib.imd_test_set_hw_k8_ps(1 if args.k8_ps else 0)
-    lib.lib.imd_test_set_hw_pack_pipe(1 if args.pack_pipe else 0)
     cuda = hz.Cuda()
     cc = device_cc(cuda)
     rng = random.Random(args.seed)
@@ -1157,9 +1147,8 @@ def main():
         except Fail as e:
             failed.append(name)
             print(f"{name}: FAIL {e}")
-    mode = " ".join(x for x, on in (("k8-ps", args.k8_ps), ("pack-pipe", args.pack_pipe)) if on)
     print(f"test_hwgemm: {'FAIL ' + ', '.join(failed) if failed else 'ok'} "
-          f"({mode + ', ' if mode else ''}sm_{cc}x, {total} elements bit-identical to DIRECT up to the sign of zero; "
+          f"(sm_{cc}x, {total} elements bit-identical to DIRECT up to the sign of zero; "
           f"{ZERO_SIGN['elements']} zero elements differ in sign)")
     if args.shim:
         print(f"launches: {LAUNCHES_SEEN[0]} HWGEMM calls launched the plan's kernel count")

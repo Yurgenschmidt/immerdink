@@ -140,13 +140,6 @@ bool& hw_own_vec2();
 // 64x128 tiles with the m16n8k8 loop (src/hwgemm/hw_k8.cuh); false: the CUTLASS m16n8k4
 // mainloop (hw_own.cuh). The same bits either way.
 bool& hw_k8();
-// Issue 75 J2 (imd_test_set_hw_k8_ps): true runs the k8 loop persistently (hw_k8.cuh: one wave of
-// blocks walking the tiles, the next tile's first copies in flight during the C store) for calls
-// without shared batches. Default false. The same bits either way.
-bool& hw_k8_ps();
-// Issue 75 J2 (imd_test_set_hw_pack_pipe): true runs the along-rows pack (hw_pack_rows_kernel)
-// with the next h tile's loads in flight during the current tile's write-out. Default false.
-bool& hw_pack_pipe();
 // Step 2 routing (§6i.7, imd_test_set_hw_route): fully affine HWGEMM plans created afterwards run
 // through the own kernel when they are on the Sm90 family, C is row-major (the GEMM is not
 // transposed: the own kernel's paired C stores), their tile is 128x128 or 64x128 and k >= this
