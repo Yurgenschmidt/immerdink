@@ -6200,6 +6200,24 @@ does not. Integers only (x and y with 10 fraction bits); a tie keeps the larger 
 (H100 and H200, 9 different m × n × b) the time lost against the best of the three tiles falls from 8.5 / 11.2 %
 with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 and 256 × 256. Not measured:
 cards without 132 SMs, and partly empty tiles except for one shape; below k = 512 there is hardly any data.
+**Narrow last columns** (issue 75 step 4; `hw_narrow_rule`, `src/host/hw_rules.hpp`, through `hw_plan_narrow`).
+*What:* with a 128-wide tile and n = 128·q + r, 0 < r ≤ 64, the last column of tiles is at most half full, yet
+each of its tiles takes a whole tile's time and power. The plan may run those r columns as a second launch of
+64×64 tiles, after the first launch has done columns [0, n − r) with the plan's tile. *Why:* on H100 and H200,
+`ijk,jr->irk` with 640 columns ran 6.4 / 7.0 % faster per flop than with 700 (immerdink-eval
+`analysis/20261208-batch-job`). The two launches write disjoint columns and keep the K order, so the bits do
+not change. *The rule:* the tile rule's time model per launch, T² ∝ X · max(2 · clock · X, power · (Y + U)) with
+X, Y as above and U the launch's useful elements, all in 1024ths of the call's; split iff
+T(main) + T(narrow) < 63/64 · T(one launch). The margin stands for the second launch's gap, which the model
+does not have; a call of one round or less is never split. The model gives 6.5 % for 640 against 700
+columns, and 4.5 % for that GEMM split. n is the GEMM's own (stage 1: after the C^T swap); the plan keeps the
+columns (`ExecPlan::hw_narrow`), stage 1 offsets B and C, the own kernel takes the column range itself.
+The narrow launch is one more launch per batch chunk and slab in `kernel_launches` and in the model's GEMM
+phase; the lowering counts it for `table_id` = `IMD_TABLE_SM90` at its `sm_count` (the tile the family 90
+rule takes there), never for the RTX 4090 table, whose only tile is 64 wide. The move choice (§6i.2) does
+not see the narrow launch. Hooks: `imd_prof_set_hw_narrow` (−1 the rule, 0 never, 1 whenever possible) and
+`imd_prof_plan_hw_narrow`, with `imd_test_*` twins; tests: `tests/test_hwgemm.py` suite `narrow`,
+`tests/test_hw_perf.py` `test_narrow`.
 Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
 row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
 running together share rows of A as well as columns of B. The grid is (row tiles · width, ⌈column tiles / width⌉,
@@ -6211,7 +6229,7 @@ instantiates, called the same way (so the sums are the same bits: `tests/test_hw
 `own` compares it with stage 1 on every tile and layout pair), with the batch base read per CTA
 (a stride or the λ vector) and a register-only epilogue that stores each accumulator through
 `c_bat[λ] + c_row[i] + c_col[j]` (or C's strides) with §3.7 `store_out`. No C^T swap (the
-store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ plus K0 and the
+store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ (plus the narrow launch) plus K0 and the
 packs. The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
 when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles
 along the rows, transposes them in shared memory and writes along K; when K is fastest,

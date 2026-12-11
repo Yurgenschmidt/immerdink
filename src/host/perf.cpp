@@ -19,6 +19,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "accuracy.hpp"
@@ -480,7 +481,11 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const int32_t tile = e.hw_tile >= 0 ? e.hw_tile
                                       : hw_plan_tile(hv, e.m, e.n, e.b, sm90, cal.sm_count);
   P.hw_tile = tile;
-  const double tm = kHwTiles[tile].m, tn = kHwTiles[tile].n;
+  // §6i.7: the narrow last columns, the plan's (a device plan) or the rule's for that tile
+  ExecPlan en = e;
+  en.hw_narrow = e.hw_tile >= 0 ? e.hw_narrow
+                                : sm90 ? hw_plan_narrow(hv, e.m, e.n, e.b, tile, cal.sm_count) : 0;
+  const double narrow = dbl(en.hw_narrow);
   const bool pk[2] = {!hv.acc[0].affine, !hv.acc[1].affine};
   // An operand shared by several batches is read from DRAM, and packed, once.
   const double nb[2] = {dbl(hv.batches[0]), dbl(hv.batches[1])};
@@ -517,15 +522,21 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   // is one tile per SM, although more blocks fit; its time is one tile's),
   // the DRAM bytes (a packed operand's k-hat buffer, an affine one's source; C written S times
   // and read S - 1 + [beta != 0] times, 32-byte sectors per element when its columns are scattered).
-  const double tiles = b * std::ceil(gm / tm) * std::ceil(gn / tn);
-  const double tile_flops = 2 * tm * tn;
-  const double flop = tiles * tile_flops * hat_sum;
-  const double sms = std::max(1, cal.sm_count);
-  const double idle = (std::ceil(tiles / sms) * sms - tiles) * tile_flops * hat_sum;
   // Smaller tiles draw more power per flop: time per flop against 128x128 at full rounds (H100,
-  // 2048^3 to 8192^3). The time feature only, not the phase's work. Sm80 has one tile.
+  // 2048^3 to 8192^3). The time feature only, not the phase's work. Sm80 has one tile. Per launch
+  // (the narrow one: 64x64 tiles over the last `narrow` columns) its tiles and its last round.
   constexpr double kTileTime[kHwTileCount] = {1.0, 1.061, 1.172};
-  const double flop_time = sm90 ? kTileTime[tile] * flop : flop;
+  const double sms = std::max(1, cal.sm_count);
+  double flop = 0, idle = 0, flop_time = 0;
+  for (const auto& [t, cols] : {std::pair{tile, gn - narrow}, std::pair{int32_t{kHw64x64}, narrow}}) {
+    if (cols <= 0) continue;
+    const double tm = kHwTiles[t].m, tn = kHwTiles[t].n, tile_flops = 2 * tm * tn;
+    const double tiles = b * std::ceil(gm / tm) * std::ceil(cols / tn);
+    const double f = tiles * tile_flops * hat_sum;
+    flop += f;
+    idle += (std::ceil(tiles / sms) * sms - tiles) * tile_flops * hat_sum;
+    flop_time += sm90 ? kTileTime[t] * f : f;
+  }
   double ab = 0;
   for (int x = 0; x < 2; ++x)
     ab += 8 * nb[x] * rows[x] * (pk[x] ? hat_sum : len_sum);
@@ -533,9 +544,10 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const double c_rw = dbl(S) + dbl(S - 1) + (beta_read ? 1 : 0);
   const double cbytes = 8 * b * m * n * c_rw * csec;
   const double bytes = ab + cbytes;
+  const int64_t own_n = affine ? (hv.acc[2].row ? e.n : e.m) : e.n;
   const int64_t chunks = ((e.b + 65534) / 65535) *
-                         (((affine ? (hv.acc[2].row ? e.n : e.m) : e.n) + 65535 * 64 - 1) /
-                          (65535 * 64));
+                         ((own_n - en.hw_narrow + 65535 * 64 - 1) / (65535 * 64) +
+                          (en.hw_narrow > 0 ? 1 : 0));
   const bool gemm_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_GEMM) && cal.hw_family != 0;
   PerfPhase& g = add_phase(&P, IMD_PERF_PHASE_HW_GEMM, IMD_PERF_CLASS_HW_GEMM, S * chunks,
                            {dbl(S * chunks), flop_time, idle, bytes, affine ? 0.0 : flop, 1}, bytes,
@@ -545,7 +557,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
                (beta_read ? 8 * b * m * n : 0);
   g.roofline = !gemm_cal;
   P.inputs = inputs + (beta_read ? 8 * b * m * n : 0);
-  P.launches = plan_launches(e, false, 0, resident, 0);
+  P.launches = plan_launches(en, false, 0, resident, 0);
 }
 
 // Issue 23 (§6c.11): one operand encoded by KL on H100 / H200. The kernel works on blocks of 4096

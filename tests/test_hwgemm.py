@@ -54,6 +54,19 @@ def setup_hooks(lib):
     L.imd_test_set_hw_own.restype = None
     L.imd_test_set_hw_own_vec2.argtypes = [C.c_int32]
     L.imd_test_set_hw_own_vec2.restype = None
+    L.imd_test_set_hw_narrow.argtypes = [C.c_int32]
+    L.imd_test_set_hw_narrow.restype = C.c_int
+    L.imd_test_plan_hw_narrow.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
+    L.imd_test_plan_hw_narrow.restype = C.c_int
+
+
+NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
+
+
+def plan_narrow(lib, plan):
+    r = C.c_int64(-9)
+    assert lib.lib.imd_test_plan_hw_narrow(plan, C.byref(r)) == 0
+    return r.value
 
 
 def plan_tile(lib, plan):
@@ -193,6 +206,7 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                         raise Fail(f"{name}: resident tables at {dev}, {entries} entries, plan "
                                    f"device bytes {nbytes}, {'fully affine' if affine else 'needed'}")
                 got_tile = plan_tile(lib, ph)
+                NARROW_SEEN.append((name, got_tile, plan_narrow(lib, ph)))
                 if expect == "HWGEMM" and tile >= 0 and got_tile != tile:
                     raise Fail(f"{name}: plan tile {got_tile}, want {tile}")
                 if expect != "HWGEMM" and got_tile != -1:
@@ -810,6 +824,63 @@ def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """§6i.7 the narrow last columns: with a 128-wide tile and n mod 128 in 1..64 the last
+    columns run as a second launch of 64x64 tiles (hook: whenever possible). Against DIRECT,
+    C filled with NaN for beta = 0 (a column neither launch writes stays NaN); both C layouts
+    (column-major C: the GEMM's n is C's rows), batches, the own kernel against stage 1,
+    stage 2 (packed A, scattered C) and K slabs. sm_8x (64x64 only): the hook's mode 2 splits that tile
+    too, so the offsets run on every card; the rule never splits there."""
+    I1, J1, K1, L = 1, 2, 3, 6
+    tiles = (0, 1) if cc_major >= 9 else (2,)
+    n, first = 0, len(NARROW_SEEN)
+    abn = [(1.0, 0.0), (3.0, -2.0), (0.0, 0.5)]
+    # 1: whenever possible (sm_90: tiles 128x128, 64x128); 2: also a 64-wide tile, so that the
+    # split's offsets run on every card (sm_8x: 64x64, then 64x64)
+    lib.lib.imd_test_set_hw_narrow(1 if cc_major >= 9 else 2)
+    try:
+        # (i, j, k, b, C layout): the GEMM's n is j for a row-major C, i for a column-major one
+        for (i_, j_, k_, b_, lc) in ((130, 129, 77, 1, "r"), (100, 192, 50, 2, "r"),
+                                    (128, 700, 64, 3, "r"), (60, 800, 33, 2, "r"),
+                                    (700, 130, 40, 2, "c"), (65, 140, 300, 1, "r")):
+            for la, lb in (("r", "c"), ("c", "r")):
+                A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1)
+                nm = f"narrow {i_}x{j_}x{k_} b{b_} A{la} B{lb} C{lc}"
+                n += run_case(lib, cuda, nm, A, B, Cd, abn, rng, tiles=tiles, c_fill_nan=True,
+                              verbose=verbose)
+                n += run_case(lib, cuda, nm + " own", A, B, Cd, abn, rng, tiles=tiles, own=True,
+                              verbose=verbose)
+        # stage 2: A packed, C scattered (the own kernel's column range and paired stores)
+        for (i_, j_, k_) in ((136, 190, 17), (160, 140, 40)):  # both sides split: the lowering may swap
+            A = Desc([I1, K1], [i_, k_], [2, 2 * i_ + 1])
+            B = Desc([K1, J1], [k_, j_], [j_, 1])
+            for what, sc in (("C row", [j_, 1]), ("C scattered", [2, 2 * i_ + 3])):
+                Cd = Desc([I1, J1], [i_, j_], sc)
+                n += run_case(lib, cuda, f"narrow stage 2 A packed {what} {i_}x{j_}x{k_}", A, B,
+                              Cd, abn, rng, affine=False, tiles=tiles, c_fill_nan=True,
+                              verbose=verbose)
+        # K slabs on both paths
+        A, B = Desc([I1, K1], [70, 100], [100, 1]), Desc([K1, J1], [100, 150], [1, 100])
+        Cd = Desc([I1, J1], [70, 150], [150, 1])
+        n += run_slab_case(lib, cuda, "narrow slabs affine 70x150x100", A, B, Cd, (1, 0), 40, 48,
+                           ab, rng, tiles=tiles, verbose=verbose)
+        A = Desc([I1, K1], [70, 100], [2, 141])
+        n += run_slab_case(lib, cuda, "narrow slabs A packed 70x150x100", A, B, Cd, (1, 0), 40, 48,
+                           ab, rng, tiles=tiles, verbose=verbose)
+    finally:
+        lib.lib.imd_test_set_hw_narrow(-1)
+    seen = NARROW_SEEN[first:]
+    split = [x for x in seen if x[2] > 0]
+    if len(split) != len(seen):
+        raise Fail(f"{len(seen) - len(split)} plans did not split: {[x for x in seen if x[2] == 0][:3]}")
+    # the rule (hook -1) never splits where the only tile is 64 wide
+    A, B, Cd = gemm_case(128, 700, 64, 3, "r", "c", "r", batch=True)
+    n += run_case(lib, cuda, "narrow rule 128x700x64 b3", A, B, Cd, abn[:1], rng, verbose=verbose)
+    if cc_major < 9 and NARROW_SEEN[-1][2] != 0:
+        raise Fail(f"the rule split on a 64x64-only device: {NARROW_SEEN[-1]}")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--lib", default=hz.default_lib())
@@ -828,6 +899,7 @@ def main():
               ("chunks", lambda *a: suite_chunks(*a, cc_major=cc)),
               ("order", lambda *a: suite_order(*a, cc_major=cc)),
               ("tiles", lambda *a: suite_tiles(*a, cc_major=cc)),
+              ("narrow", lambda *a: suite_narrow(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),

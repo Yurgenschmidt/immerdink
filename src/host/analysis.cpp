@@ -423,14 +423,16 @@ int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large, bool r
     // own kernel, hw_own.cuh): K0 when the vectors are needed and not resident, one pack per
     // packed operand, then the GEMM chunks over C's own columns.
     // §6i.3: S slabs, each its packs then its GEMM chunks (one stream).
+    // §6i.7: the narrow last columns (e.hw_narrow) are one more launch per batch chunk and slab.
     const int64_t S = e.hw_slabs();
-    if (e.hw.fully_affine()) {
-      const int64_t cols = e.hw.acc[2].row ? e.n : e.m;  // hwgemm.cu: C column-major -> C^T
-      return S * ((e.b + 65534) / 65535) * ((cols + 65535 * 64 - 1) / (65535 * 64));
-    }
+    const auto gemms = [&](int64_t cols) {
+      return ((e.b + 65534) / 65535) * ((cols - e.hw_narrow + 65535 * 64 - 1) / (65535 * 64) +
+                                        (e.hw_narrow > 0 ? 1 : 0));
+    };
+    if (e.hw.fully_affine())
+      return S * gemms(e.hw.acc[2].row ? e.n : e.m);  // hwgemm.cu: C column-major -> C^T
     return (resident ? 0 : 1) +
-           S * ((e.hw.acc[0].affine ? 0 : 1) + (e.hw.acc[1].affine ? 0 : 1) +
-                ((e.b + 65534) / 65535) * ((e.n + 65535 * 64 - 1) / (65535 * 64)));
+           S * ((e.hw.acc[0].affine ? 0 : 1) + (e.hw.acc[1].affine ? 0 : 1) + gemms(e.n));
   }
   const int64_t k0 = resident ? 0 : 1;
   if (!emulates(e)) return k0 + 1;  // DIRECT, K-empty or k = 0: K0 + one kernel
