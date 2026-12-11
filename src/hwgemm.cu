@@ -34,10 +34,6 @@ int64_t ceil_div(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
 }  // namespace
 
-int32_t hwgemm_tile(int64_t m, int64_t n, int64_t b, int cc_major, int sms) {
-  return hw_tile_rule(m, n, b, cc_major >= 9, sms);
-}
-
 int& hw_tile_override() {
   static int v = -1;
   return v;
@@ -231,7 +227,7 @@ cudaError_t hw_kernel_occupancy(int32_t index, int32_t* out, int32_t* binary, in
     case 0: return plain_occupancy(hw_pack_kernel<kPackU>, kPackThreads, out, binary, ptx);
     case 1: return plain_occupancy(hw_pack_rows_kernel, kPackThreads, out, binary, ptx);
     case 2 + kHw128x128: case 2 + kHw64x128: case 2 + kHw64x64: {
-      // Without usable Sm90 kernels only the Sm80 64x64 tile runs (hwgemm_tile): every tile
+      // Without usable Sm90 kernels only the Sm80 64x64 tile runs (hw_tile_rule): every tile
       // reports its row (the Sm90 128-row tiles need more shared memory than sm_8x has).
       const int32_t tile = index - 2;
       if (!hw_sm90_usable()) return hw_own_sm80_occupancy(out, binary, ptx);
@@ -263,7 +259,7 @@ imd_status_t hwgemm_enqueue(const HwGemmCall& call, cudaStream_t stream) {
     std::swap(c.m, c.n);
     std::swap(c.A, c.B);
   }
-  if (c.tile < 0) c.tile = hwgemm_tile(c.m, c.n, c.b, sm90 ? 9 : 8, di.sms);
+  if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms);
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
   return sm90 ? hw_sm90_run(c, stream) : hw_sm80_run(c, stream);
 }
@@ -328,7 +324,7 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   const bool sm90 = di.major >= 9 && hw_sm90_usable();
   if (!sm90 && di.major < 8) return IMD_STATUS_NOT_SUPPORTED;
   HwOwnCall c = call;
-  if (c.tile < 0) c.tile = hwgemm_tile(c.m, c.n, c.b, sm90 ? 9 : 8, di.sms);
+  if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms);
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
   return sm90 ? hw_own_sm90_run(c, stream) : hw_own_sm80_run(c, stream);
 }

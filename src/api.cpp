@@ -248,11 +248,12 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
       p->info.k4_config = e.k4_config;
     }
     if (e.path == imd::detail::Path::kHwGemm) {
-      // v1.21 §6i.7: the tile, fixed for the plan's life (reproducibility, §6i.4): the
-      // provisional rule for this device's class and SM count, or the benchmark hook.
+      // v1.21 §6i.7: the tile, fixed for the plan's life (reproducibility, §6i.4): the rule for
+      // the kernels this device runs and its SM count, or the benchmark hook.
+      const bool sm90 = p->info.device.cc_major >= 9 && imd::detail::hw_sm90_usable();
       e.hw_tile = imd::detail::hw_tile_override() >= 0
                       ? imd::detail::hw_tile_override()
-                      : imd::detail::hwgemm_tile(e.m, e.n, e.b, p->info.device.cc_major, e.sms);
+                      : imd::detail::hw_plan_tile(e.hw, e.m, e.n, e.b, sm90, e.sms);
     }
     // A fully affine HWGEMM call reads no vectors (§6i.2: plan_data gives it no vec_count).
     const bool uses_vec = e.path != imd::detail::Path::kNoop &&

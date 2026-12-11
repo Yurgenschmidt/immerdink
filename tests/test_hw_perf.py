@@ -23,6 +23,7 @@ The expected numbers are written from the definitions, not from the library's ow
 import argparse
 import math
 import os
+import random
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -148,25 +149,66 @@ def test_calibrated(lib):
                       calib=cal, lib=lib)
     check(pr.uncalibrated_phases == 0, f"calibrated bits {pr.uncalibrated_phases}")
     sms = cal.meta["sm_count"]
-    # family 90: 2 * ceil(200/128) ceil(300/128) = 12 >= sms? -> 128x128 else 64x128
-    ctas = math.ceil(m / 128) * math.ceil(n / 128)
-    tile, tm, tn = (1, 64, 128) if 2 * ctas < sms else (0, 128, 128)
-    check(pr.hw_tile == tile, f"tile {pr.hw_tile}, want {tile}")
-    occ = cal.kernels[["hw_gemm_128x128", "hw_gemm_64x128"][tile]][0]
+    # family 90: every tile needs one round, so the smallest wins
+    tm = tn = 64
+    check(pr.hw_tile == 2, f"tile {pr.hw_tile}, want 2")
     tiles = math.ceil(m / tm) * math.ceil(n / tn)
     hat = up16(k)
     flop = tiles * 2 * tm * tn * hat
-    slots = sms * occ
-    idle = (math.ceil(tiles / slots) * slots - tiles) * 2 * tm * tn * hat
+    idle = (math.ceil(tiles / sms) * sms - tiles) * 2 * tm * tn * hat
     nbytes = 8 * (m * k + n * k) + 8 * m * n
     ns = p["hw_gemm.launch"] + p["hw_gemm.call"] + max(
-        p["hw_gemm.flop"] * flop + p["hw_gemm.wave"] * idle, p["hw_gemm.byte"] * nbytes)
+        p["hw_gemm.flop"] * 1.172 * flop + p["hw_gemm.wave"] * idle, p["hw_gemm.byte"] * nbytes)
     g = pr.phases[0]
     check(close(g.time_s, ns * 1e-9), f"calibrated gemm {g.time_s}, want {ns * 1e-9}")
     check(close(g.lo_s, 0.9 * g.time_s) and close(g.hi_s, 1.2 * g.time_s), "hw_gemm band")
     check(close(g.bound_s, max(nbytes / cal.meta["peak_dram_bytes_per_s"], flop / 6.7e13)),
           "bound with the FP64 tensor-core peak")
+    check(close(g.ops, flop), "the tile's time factor is not part of the work")
     print("ok    calibrated")
+
+
+def rule_tile(m, n, b, sms):
+    """DESIGN §6i.7's tile rule, from its text."""
+    cost = []
+    for tm, tn, clock, power in ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22)):
+        tiles = -(-m // tm) * -(-n // tn) * b
+        x = -(-tiles // sms) * sms * tm * tn * 1024 // (m * n * b)
+        y = tiles * tm * tn * 1024 // (m * n * b)
+        cost.append(x * max(2 * clock * x, power * (y + 1024)))
+    return cost.index(min(cost))
+
+
+def test_tiles(lib):
+    """The tile of the family-90 rule on 132 SMs (H100, H200): the measured shapes, a C stored
+    column by column (no other tile than the same C stored by rows: the lowering puts C's fastest
+    index on n), and random shapes against the rule written out above."""
+    text = calibrated(lib).format()
+    sms = host.Calibration.parse(text, lib).meta["sm_count"]
+    cal = host.Calibration.parse(text.replace(f"sm_count = {sms}\n", "sm_count = 132\n"), lib)
+    check(cal.meta["sm_count"] == 132, "sm_count 132")
+
+    def tile(m, n, b=1, k=2048, spec=None):
+        spec = spec or ("lik,ljk->lij" if b > 1 else "ik,jk->ij")
+        ext = dict(i=m, j=n, k=k, **(dict(l=b) if b > 1 else {}))
+        return host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib).hw_tile
+
+    for m, n, b, want in ((1536, 1536, 1, 1), (1024, 1024, 1, 1), (256, 256, 1, 2), (4096, 4096, 1, 0),
+                          (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 2), (1024, 1024, 16, 0),
+                          (89, 85, 463, 0)):
+        check(tile(m, n, b) == want, f"tile of {m} x {n} ({b}): {tile(m, n, b)}, want {want}")
+    check(tile(589824, 64, spec="ik,jk->ji") == 1, "C stored by columns: the GEMM is 64 x 589824")
+    rng = random.Random(75)
+    seen = set()
+    for _ in range(300):
+        m, n, b = (int(2 ** rng.uniform(1, top)) for top in (13, 13, 8))  # no extent 1: see below
+        got = tile(m, n, b, k=16)
+        seen.add(got)
+        check(got == rule_tile(m, n, b, 132), f"tile of {m} x {n} ({b}): {got}")
+    # n = 1: j is dropped, C's fastest index is i, so the lowering swaps the operands
+    check(tile(704, 1, 44, k=16) == rule_tile(1, 704, 44, 132) != rule_tile(704, 1, 44, 132), "n = 1")
+    check(seen == {0, 1, 2}, f"random shapes reach every tile: {seen}")
+    print("ok    tile rule")
 
 
 def test_rank(lib):
@@ -219,7 +261,7 @@ def main():
     lib = host.load(a.host_lib)
     cal = host.Calibration.default(lib)
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
-              lambda: test_calibrated(lib), lambda: test_rank(lib)):
+              lambda: test_calibrated(lib), lambda: test_tiles(lib), lambda: test_rank(lib)):
         try:
             t()
         except (AssertionError, host.ImmerdinkError, KeyError, StopIteration) as e:

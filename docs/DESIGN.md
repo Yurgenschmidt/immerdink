@@ -6098,8 +6098,9 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
   tiled pack and a K-fastest source 1×), write (8·b·rows·Σ⌈len_s⌉₁₆), chain (the grid chain
   of its launches). `hw_gemm` (13): launch, flop (the padded tiles' flops,
   2·tm·tn·tiles·Σ⌈len_s⌉₁₆, with the GEMM's own m × n: after the C^T swap of a column-major C
-  on stage 1, unswapped on the own kernel), wave (the idle CTA slots of the last wave, in the
-  same flops; occupancy from `kernel.hw_gemm_<tile>`), byte (DRAM: a packed operand's k̂
+  on stage 1, unswapped on the own kernel; in family 90 times 1.061 for 64×128 and 1.172 for 64×64,
+  which draw more power per flop: in this time feature only, not in the phase's work), wave (the idle
+  SMs of the last round, in the same flops; a round is one tile per SM, §6i.7), byte (DRAM: a packed operand's k̂
   buffer, an affine operand's source once per batch, or once when broadcast (batch stride 0),
   C written S times and read S − 1 + [β ≠ 0] times, ×4 for the 32-byte sectors of a C whose
   neighbouring columns are not stored in pairs),
@@ -6157,10 +6158,18 @@ not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carr
 per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
 C^T = B^T A^T, the same K order). Tiles on sm_90: 128×128 (warp 32×64), 64×128 (warp 32×64),
 64×64 (warp 32×32), 4 stages; sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
-fixed at plan creation (reproducibility): the provisional rule `hwgemm_tile` (64×64 when m or n
-≤ 64; 64×128 when 128×128 tiles would fill fewer than half the SMs; else 128×128), fitted to
-the six gate shapes, or the benchmark hook `imd_prof_set_hw_tile`. The per-shape rule is the
-tuning stage's deliverable. Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
+fixed at plan creation (reproducibility): the rule below, or the benchmark hook `imd_prof_set_hw_tile`.
+Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
+Tile rule (`hw_tile_rule`, `src/host/hw_rules.hpp`; planner and device call it through `hw_plan_tile`): the
+tile with the smallest predicted time. The card works in rounds of one tile per SM: 144 tiles on 132 SMs
+take as long as 264. With u = m·n·b, x = ⌈tiles / SMs⌉ · SMs · tm · tn / u (whole rounds) and
+y = tiles · tm · tn / u (whole tiles), the squared time is proportional to x · max(2 · clock · x, power · (y + 1)),
+with clock = 10, 10, 11 and power = 16, 18, 22 for 128×128, 64×128 and 64×64. The first arm is the
+top clock; the second the power limit, where the clock falls: idle SMs save power, a partly empty tile
+does not. Integers only (x and y with 10 fraction bits); a tie keeps the larger tile. On 52 measured cases
+(H100 and H200, 9 different m × n × b) the time lost against the best of the three tiles falls from 8.5 / 11.2 %
+with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 and 256 × 256. Not measured:
+cards without 132 SMs, and partly empty tiles except for one shape; below k = 512 there is hardly any data.
 Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
 row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
 running together share rows of A as well as columns of B. The grid is (row tiles · width, ⌈column tiles / width⌉,

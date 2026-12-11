@@ -40,14 +40,12 @@ struct HwGemmCall {
   bool c_j_contig = true;              // ROW: (i, j) at i * ldc + j; COL: i + j * ldc
   int64_t c_bstride = 0;
   double alpha = 1.0, beta = 0.0;      // §3.7 store_out: E = a == 1 ? D : RN(a D); C = b == 0 ? E : fma(b, C, E)
-  int32_t tile = -1;                   // HwTile, or -1: the rule (hwgemm_tile)
+  int32_t tile = -1;                   // HwTile, or -1: the rule (hw_tile_rule)
 };
 
-// The provisional tile rule (NOTES-HWGEMM §4.3 gate, 6 shapes on H100; the per-shape rule is
-// a deliverable of the tuning step): 64x64 when a 64-row tile already covers m or n, else
-// 64x128 when 128x128 tiles would fill fewer than half the SMs, else 128x128. sm_80 / sm_89:
-// always 64x64.
-int32_t hwgemm_tile(int64_t m, int64_t n, int64_t b, int cc_major, int sms);
+// The Sm90 kernels carry sm_90+ code (ptxVersion >= 90); without them every call runs the Sm80
+// family, which has the 64x64 tile only. Ask only on a device of compute capability 9 or later.
+bool hw_sm90_usable();
 
 // Test / benchmark hook (imd_test_set_hw_tile, imd_prof_set_hw_tile): the tile of HWGEMM plans created afterwards,
 // -1 = the rule. sm_80 / sm_89 have kHw64x64 only (another tile: INVALID_VALUE per call).

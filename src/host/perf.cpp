@@ -474,14 +474,13 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   P.hw_slab = L, P.hw_slabs = S;
   // The GEMM's own m x n: stage 1 runs C^T (B A^T) for a column-major C; the own kernel does not
   // swap. The tile: the plan's (a device plan), else the shared rule for the calibration's family.
-  const bool swap = affine && !hv.acc[2].row;
+  const bool swap = hw_swaps(hv);
   const double gm = swap ? n : m, gn = swap ? m : n;
   const bool sm90 = cal.hw_family == 90;
   const int32_t tile = e.hw_tile >= 0 ? e.hw_tile
-                                      : hw_tile_rule(swap ? e.n : e.m, swap ? e.m : e.n, e.b, sm90,
-                                                     cal.sm_count);
+                                      : hw_plan_tile(hv, e.m, e.n, e.b, sm90, cal.sm_count);
   P.hw_tile = tile;
-  const double tm = tile == kHw128x128 ? 128 : 64, tn = tile == kHw64x64 ? 64 : 128;
+  const double tm = kHwTiles[tile].m, tn = kHwTiles[tile].n;
   const bool pk[2] = {!hv.acc[0].affine, !hv.acc[1].affine};
   // An operand broadcast over the batch (its batch stride 0) is read from DRAM once.
   const bool bcast[2] = {hv.batch_affine && e.b > 1 && hv.bstride[0] == 0,
@@ -515,15 +514,19 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
     ph.in_bytes = src;
     ph.roofline = !pack_cal;
   }
-  // The GEMM: per slab the padded tiles' flops, the idle CTA slots of the last wave (in flops),
+  // The GEMM: per slab the padded tiles' flops, the idle SMs of the last round (in flops: a round
+  // is one tile per SM, although more blocks fit; its time is one tile's),
   // the DRAM bytes (a packed operand's k-hat buffer, an affine one's source; C written S times
   // and read S - 1 + [beta != 0] times, 32-byte sectors per element when its columns are scattered).
   const double tiles = b * std::ceil(gm / tm) * std::ceil(gn / tn);
   const double tile_flops = 2 * tm * tn;
   const double flop = tiles * tile_flops * hat_sum;
-  const int32_t occ = std::max(1, resident_of(cal, IMD_PERF_KERNEL_HW_GEMM + tile));
-  const double slots = dbl(cal.sm_count) * occ;
-  const double idle = (std::ceil(tiles / slots) * slots - tiles) * tile_flops * hat_sum;
+  const double sms = std::max(1, cal.sm_count);
+  const double idle = (std::ceil(tiles / sms) * sms - tiles) * tile_flops * hat_sum;
+  // Smaller tiles draw more power per flop: time per flop against 128x128 at full rounds (H100,
+  // 2048^3 to 8192^3). The time feature only, not the phase's work. Sm80 has one tile.
+  constexpr double kTileTime[kHwTileCount] = {1.0, 1.061, 1.172};
+  const double flop_time = sm90 ? kTileTime[tile] * flop : flop;
   double ab = 0;
   for (int x = 0; x < 2; ++x)
     ab += pk[x] ? 8 * b * rows[x] * hat_sum : 8 * rows[x] * len_sum * (bcast[x] ? 1 : b);
@@ -536,7 +539,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
                           (65535 * 64));
   const bool gemm_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_GEMM) && cal.hw_family != 0;
   PerfPhase& g = add_phase(&P, IMD_PERF_PHASE_HW_GEMM, IMD_PERF_CLASS_HW_GEMM, S * chunks,
-                           {dbl(S * chunks), flop, idle, bytes, affine ? 0.0 : flop, 1}, bytes,
+                           {dbl(S * chunks), flop_time, idle, bytes, affine ? 0.0 : flop, 1}, bytes,
                            flop, 3);
   g.in_bytes = (pk[0] ? 0 : 8 * m * len_sum * (bcast[0] ? 1 : b)) +
                (pk[1] ? 0 : 8 * n * len_sum * (bcast[1] ? 1 : b)) +
