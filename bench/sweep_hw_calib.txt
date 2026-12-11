@@ -37,3 +37,17 @@ hwv_b200   | lik,ljk->lij | l=500,i=200,j=300,k=400       | imd,cutensor | 8 | -
 hwv_pa3k   | kil,jkl->ij | i=3000,j=3000,k=50,l=60        | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1 --k-slab 0,512
 hwv_cc2    | kjbc,kiac->abij | i=20,j=20,k=20,a=110,b=110,c=110 | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
 hwv_bpack  | ikl,kjl->ijl | i=200,j=400,k=300,l=100       | imd,cutensor | 8 | --mode hwgemm --reps 100 --max-seconds 1
+# --- issue 75 J3 (2026-12-11): the routed k8 loop (default k >= 1024, §6i.7), long K, the pipelined along-rows pack
+hw_rt1008  | ik,jk->ij | i=4096,j=4096,k=1008             | imd | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_rt1024  | ik,jk->ij | i=4096,j=4096,k=1024             | imd | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_ordp    | ik,jk->ij | i=512,j=4096,k=8192              | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_rtb     | lik,ljk->lij | l=16,i=1024,j=1024,k=1024     | imd | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_prows   | ikl,kjl->ijl | i=1024,j=1024,k=1024,l=16     | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_ptrap   | ijk,jr->irk | i=10922,j=700,k=48,r=512       | imd | 8 | --mode hwgemm --reps 20 --max-seconds 1
+hw_fbatch  | ijk,jr->irk | i=700,j=700,k=700,r=128        | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hw_narrow  | ik,bak->iab | i=256,a=64,b=256,k=1536        | imd | 8 | --mode hwgemm --reps 100 --max-seconds 1
+# J3 hold-out: staged C (no fitted class for its copy phase yet), the aqb family, a permuted ring
+hwv_stage  | lik,ljk->ijl | l=64,i=512,j=512,k=1024      | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hwv_aqb    | aqb,pq->apb | a=8192,q=128,b=1200,p=128      | imd,cutensor | 8 | --mode hwgemm --reps 10 --max-seconds 2
+hwv_ring   | kjbc,kiac->abij | i=32,j=32,k=32,a=128,b=128,c=128 | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
+hwv_perm   | kaib,jk->abij | k=4096,a=96,i=64,b=96,j=64   | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
