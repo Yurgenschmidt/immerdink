@@ -21,6 +21,8 @@
 #   IMMERDINK_LIBRARY      link this prebuilt libimmerdink.so instead of building one
 #   WITH_CEILING=1         also build imd_ceiling (INT8 ceilings, bench/ceiling; a Hopper build compiles it for sm_90a,
 #                          a build for cc 10.0 for sm_100a with the B200 probes, and then imd_ceiling_sm90 if 90 is listed too)
+#   IMMERDINK_K4_TCGEN05   ON / OFF: build the B200 tcgen05 K4 backend (issue 109; forced-only, --k4b tcgen05). Default: ON when
+#                          the architectures include 100 (a B200 build: a benchmark there must be able to force it), else OFF
 # The build is CPU-heavy: it runs under nice and takes the machine-wide benchmark lock,
 # so it never overlaps a gated timing run; it runs inside tools/memcap.sh with at most 4 jobs.
 set -euo pipefail
@@ -59,6 +61,13 @@ fi
 [ -n "${IMMERDINK_CUTLASS_DIR:-}" ] && cfg+=(-DIMMERDINK_CUTLASS_DIR="$IMMERDINK_CUTLASS_DIR")
 [ -n "${CMAKE_CUDA_ARCHITECTURES:-}" ] && cfg+=(-DCMAKE_CUDA_ARCHITECTURES="$CMAKE_CUDA_ARCHITECTURES")
 [ -n "${IMMERDINK_LIBRARY:-}" ] && cfg+=(-DIMMERDINK_LIBRARY="$IMMERDINK_LIBRARY")
+tc05="${IMMERDINK_K4_TCGEN05:-}"
+if [ -z "$tc05" ]; then
+  tc05=OFF
+  [[ ";${CMAKE_CUDA_ARCHITECTURES:-};" =~ \;100(a)?(-real|-virtual)?\; ]] && tc05=ON
+fi
+cfg+=(-DIMMERDINK_K4_TCGEN05="$tc05")   # always explicit: a cached value from an earlier configure must not leak
+[ "$tc05" = ON ] && echo "build: B200 tcgen05 K4 backend ON (forced-only)"
 if [ -n "${GEMMUL8_DIR:-}" ]; then
   [ -f "$GEMMUL8_DIR/lib/libgemmul8.a" ] && [ -f "$GEMMUL8_DIR/include/gemmul8.hpp" ] \
     || { echo "GEMMUL8_DIR=$GEMMUL8_DIR has no lib/libgemmul8.a or include/gemmul8.hpp (bench/build_gemmul8.sh builds one)" >&2; exit 2; }

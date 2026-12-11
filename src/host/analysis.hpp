@@ -294,16 +294,19 @@ inline KlLaunch kl_launch(bool along_rows, int32_t lg_rows, int64_t k_hat, int64
 // depend on it. `table`: an IMD_TABLE_* (out of range: neither rule's class); `sms` <= 0: the
 // reference kK4ReferenceSms. KL's grid is 1-D (each block loops over the group's moduli), so the
 // tile count of kl_launch is its block count.
-constexpr bool kKlStridedTable[IMD_TABLE_COUNT] = {
+constexpr bool kKlStridedTable[] = {
     false,  // IMD_TABLE_SM89: RTX 4090 (and sm_120)
     true,   // IMD_TABLE_SM90: H100, H200
 };
 constexpr int64_t kKlStridedNcMin = 64;  // H200 evidence at nc 64 and 98; H100 thresholds pending
-constexpr bool kKlStarvedTable[IMD_TABLE_COUNT] = {
+constexpr bool kKlStarvedTable[] = {
     true,  // IMD_TABLE_SM89: RTX 4090 (and sm_120, no evidence of its own)
     true,  // IMD_TABLE_SM90: H100, H200
 };
 constexpr int64_t kKlStarvedNcMin = 4;  // smallest measured nc (4090: +3% at nc 4)
+// Issue 109: sized by their initialisers, one row per table set (a missing row fails here instead of reading as false)
+static_assert(sizeof kKlStridedTable / sizeof kKlStridedTable[0] == IMD_TABLE_COUNT, "kKlStridedTable needs one row per IMD_TABLE_*");
+static_assert(sizeof kKlStarvedTable / sizeof kKlStarvedTable[0] == IMD_TABLE_COUNT, "kKlStarvedTable needs one row per IMD_TABLE_*");
 inline bool kl_strided_rule(int32_t table) {
   return table >= 0 && table < IMD_TABLE_COUNT && kKlStridedTable[table];
 }

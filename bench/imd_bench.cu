@@ -27,7 +27,7 @@
 //             call, in one process (docs/BENCHMARKING.md "Tiny shapes", NOTES-A5 §1.2): both
 //             sides see the same GPU clock / DVFS / host-core state. A side is "default" or
 //             a comma list of N=<n>, vec=generate|resident, g=<g> (0 = N),
-//             k4=rule|tune|0..3, k5=0|1|2|4 (0 = the launch rule), crt=default|int|f64 (issue 21: K5's CRT; default = the device class's set decides, sm_90: limbs), seq=default|<bits> (issue 21 / 23: the instruction-sequence set, bits 1 E1 emitter / 2 Q1 quantize / 4 F1 finish / 16 klwarp / 32 klload / 64 klshape (the KL fixed-part cuts, e.g. seq=17) / 128 k5fin (issue 23: K5 instruction-count cuts, needs F1 and the limb CRT to engage, e.g. seq=133 with crt=f64) / 256 klf64 (issue 21: KL's gamma and S filtered in binary64, needs 16; sm_90 set + klf64 = seq=437 with crt=f64); default = the device class's, sm_90: 8127 = E1 + Q1 + F1 + the limb CRT + klwarp + klload + k5fin + klf64 + kllong + O1 + fq + klcs (bit 8 is a class default, so `--seq 8127` itself is not accepted; 8119 with crt=f64 is the same computation; the previous defaults 447 = 439 and 189 = 181 with crt=f64); a forced 0..7 runs the integer CRT unless crt=f64), k4b=default|mma|wgmma (issue 22: the K4 backend of the side's plan; wgmma = every legal launch on a Hopper, the profitability floor lifted; a device without the backend runs mma.sync, see k4b_run in the record), ka=auto|16|64 (v1.13 §4b:
+//             k4=rule|tune|0..3, k5=0|1|2|4 (0 = the launch rule), crt=default|int|f64 (issue 21: K5's CRT; default = the device class's set decides, sm_90: limbs), seq=default|<bits> (issue 21 / 23: the instruction-sequence set, bits 1 E1 emitter / 2 Q1 quantize / 4 F1 finish / 16 klwarp / 32 klload / 64 klshape (the KL fixed-part cuts, e.g. seq=17) / 128 k5fin (issue 23: K5 instruction-count cuts, needs F1 and the limb CRT to engage, e.g. seq=133 with crt=f64) / 256 klf64 (issue 21: KL's gamma and S filtered in binary64, needs 16; sm_90 set + klf64 = seq=437 with crt=f64); default = the device class's, sm_90: 8127 = E1 + Q1 + F1 + the limb CRT + klwarp + klload + k5fin + klf64 + kllong + O1 + fq + klcs (bit 8 is a class default, so `--seq 8127` itself is not accepted; 8119 with crt=f64 is the same computation; the previous defaults 447 = 439 and 189 = 181 with crt=f64); a forced 0..7 runs the integer CRT unless crt=f64), k4b=default|mma|wgmma|tcgen05 (issue 22: the K4 backend of the side's plan; wgmma = every legal launch on a Hopper, the profitability floor lifted; a device without the backend runs mma.sync, see k4b_run in the record), ka=auto|16|64 (v1.13 §4b:
 //             the side's K alignment, via the test hook at plan creation); unset keys keep the plan
 //             defaults, N defaults to the --N value. Defaults: A = default (the K4 rule),
 //             B = k4=tune (the plan-time K4 autotune); when both pick the same K4
@@ -813,7 +813,7 @@ struct DuelSide {
     d += k5 == 0 ? " k5=rule" : " k5=" + std::to_string(k5);
     if (crt >= 0) d += crt == 1 ? " crt=f64" : " crt=int";
     if (seq >= 0) d += " seq=" + std::to_string(seq);
-    if (k4b >= 0) d += k4b == 0 ? " k4b=mma" : " k4b=wgmma";
+    if (k4b >= 0) d += k4b == 0 ? " k4b=mma" : k4b == 3 ? " k4b=tcgen05" : " k4b=wgmma";
     if (ka >= 0) d += ka == 0 ? " ka=auto" : " ka=" + std::to_string(ka);
     if (fused == 0) d += " fused=off";
     if (fused == 4) d += " fused=a";
@@ -840,11 +840,12 @@ DuelSide parse_duel_side(const std::string& spec, int N) {
     else if (k == "k5" && (v == "0" || v == "1" || v == "2" || v == "4")) d.k5 = std::stoi(v);
     else if (k == "crt" && (v == "default" || v == "int" || v == "f64")) d.crt = v == "default" ? -1 : v == "f64";
     else if (k == "seq" && (v == "default" || seq_bits_ok(v))) d.seq = v == "default" ? -1 : std::stoi(v);
-    else if (k == "k4b" && (v == "default" || v == "mma" || v == "wgmma")) d.k4b = v == "default" ? -1 : v == "mma" ? 0 : 1;
+    else if (k == "k4b" && (v == "default" || v == "mma" || v == "wgmma" || v == "tcgen05"))
+      d.k4b = v == "default" ? -1 : v == "mma" ? 0 : v == "tcgen05" ? 3 : 1;
     else if (k == "ka" && (v == "auto" || v == "16" || v == "64")) d.ka = v == "auto" ? 0 : std::stoi(v);
     else if (k == "fused" && (v == "default" || v == "off" || v == "a" || v == "b" || v == "ref")) d.fused = v == "off" ? 0 : v == "a" ? 4 : v == "b" ? 5 : v == "ref" ? 7 : -1;
     else throw Failure("bad duel side entry '" + kv + "' (N=, vec=generate|resident, g=, "
-                       "k4=rule|tune|0..3, k5=0|1|2|4, crt=default|int|f64, seq=default|<bits 0..511, e.g. 5, 133 or 439>, k4b=default|mma|wgmma, ka=auto|16|64, fused=default|off|a|b|ref)");
+                       "k4=rule|tune|0..3, k5=0|1|2|4, crt=default|int|f64, seq=default|<bits 0..511, e.g. 5, 133 or 439>, k4b=default|mma|wgmma|tcgen05, ka=auto|16|64, fused=default|off|a|b|ref)");
   }
   return d;
 }
@@ -2177,7 +2178,7 @@ struct Bench {
     if (o.l2_flush) vs += " l2=flush";
     if (o.seq >= 0) vs += " seq=" + std::to_string(o.seq);
     if (o.crt >= 0) vs += o.crt == 1 ? " crt=f64" : " crt=int";
-    if (o.k4b >= 0) vs += o.k4b == 0 ? " k4b=mma" : " k4b=wgmma";
+    if (o.k4b >= 0) vs += o.k4b == 0 ? " k4b=mma" : o.k4b == 3 ? " k4b=tcgen05" : " k4b=wgmma";
     accuracy_fields(acc, extra);  // after every timed and profiled call: untimed
     record("imd", vs, N, T, &acc, flops(), wsb, extra);
   }
@@ -2924,7 +2925,7 @@ void usage() {
           "  [--mode emulate|direct] (method imd) [--data normal|dominant|decay_opp]\n"
           "  [--pack A,B] [--reuse 1,4,16] (method packed)\n"
           "  [--duel-a default] [--duel-b k4=tune] (method duel; a side: default or a comma\n"
-          "      list of N=, vec=generate|resident, g=, k4=rule|tune|0..3, k5=0|1|2|4, crt=default|int|f64, seq=default|<bits 0..511, e.g. 5, 133 or 439>, k4b=default|mma|wgmma, ka=auto|16|64, fused=default|off|a|b|ref)\n"
+          "      list of N=, vec=generate|resident, g=, k4=rule|tune|0..3, k5=0|1|2|4, crt=default|int|f64, seq=default|<bits 0..511, e.g. 5, 133 or 439>, k4b=default|mma|wgmma|tcgen05, ka=auto|16|64, fused=default|off|a|b|ref)\n"
           "  [--clock-probe 0|1] [--l2 repeat|flush] (v1.10: per-call SM clock; L2 evicted\n"
           "      before each timed imd call) [--sustain-s 8] [--sustain-warm-s 3] (sustained)\n"
           "  [--sustain-trace-s 0] (sustained: time series every T s of the window)\n"
@@ -2933,7 +2934,7 @@ void usage() {
           "      4 F1 / 16 klwarp / 32 klload / 64 klshape / 128 k5fin (issue 23) / 256 klf64 / 512 kllong / 1024 O1 / 2048 fq (issue 21) with Q1 and 1024 needing E1, 2048 needing 1024 and 128 needing F1 (a forced set 0..7 runs the integer CRT), and K5's CRT variant (default: the class's set decides), for this method's plan and calls; the record gets seq_req, seq (the set the\n"
           "      plan ran), crt_req, crt, and c_hash, which must be equal across configurations)\n"
           "  [--k4b default|mma|wgmma] (method imd, profiling build; issue 22: the K4 backend of the plan, wgmma = every legal launch on the Hopper\n"
-          "      kernel, floor lifted; the record gets k4b_req, k4b_run (what the plan tries first: 0 mma.sync, 1 wgmma with the floor, 2 wgmma forced), k4_wgmma_served / _declined; a duel record carries them per side)\n"
+          "      kernel, floor lifted; the record gets k4b_req, k4b_run (what the plan tries first: 0 mma.sync, 1 wgmma with the floor, 2 wgmma forced, 3 tcgen05 forced; issue 109: tcgen05 = every legal store-mod launch on a B200), k4_wgmma_served / _declined; a duel record carries them per side)\n"
           "  methods: imd,packed,duel,bw,occupancy,sustained,pair,energy (default imd);\n"
           "      optional baselines (built with cuTENSOR): cutensor, cutensor-emu (CUTENSOR_COMPUTE_DESC_8XINT8),\n"
           "      energy-cutensor, energy-cutensor-emu; cuBLAS: dgemm, emu (FP64 fixed-point emulation, CUDA 13\n"
@@ -3077,8 +3078,9 @@ int main(int argc, char** argv) {
       B.o.crt = a["crt"] == "default" ? -1 : a["crt"] == "f64";
     }
     if (a.count("k4b")) {
-      if (a["k4b"] != "default" && a["k4b"] != "mma" && a["k4b"] != "wgmma") throw Failure("--k4b default|mma|wgmma");
-      B.o.k4b = a["k4b"] == "default" ? -1 : a["k4b"] == "mma" ? 0 : 1;
+      if (a["k4b"] != "default" && a["k4b"] != "mma" && a["k4b"] != "wgmma" && a["k4b"] != "tcgen05")
+        throw Failure("--k4b default|mma|wgmma|tcgen05");
+      B.o.k4b = a["k4b"] == "default" ? -1 : a["k4b"] == "mma" ? 0 : a["k4b"] == "tcgen05" ? 3 : 1;
     }
     if (a.count("fused")) {
       if (a["fused"] != "default" && a["fused"] != "off") throw Failure("--fused default|off");
