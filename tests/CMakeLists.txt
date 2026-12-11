@@ -29,6 +29,14 @@ add_test(NAME decision_dump COMMAND decision_dump)
 add_executable(test_k4_wgmma_select test_k4_wgmma_select.cpp)
 target_link_libraries(test_k4_wgmma_select PRIVATE imd_host_internal imd_warnings)
 add_test(NAME k4_wgmma_select COMMAND test_k4_wgmma_select)
+# Issue 109 (Step 5): the B200 tcgen05 backend's device gate, resolution, legality and forced-only pick. CPU only.
+add_executable(test_k4_tc05_select test_k4_tc05_select.cpp)
+target_link_libraries(test_k4_tc05_select PRIVATE imd_host_internal imd_warnings)
+add_test(NAME k4_tc05_select COMMAND test_k4_tc05_select)
+# The machine-code gate of the tcgen05 kernel in the library's sm_100a image (tools/check_k4_tcgen05_sass.sh; CPU only, needs cuobjdump).
+if(IMMERDINK_K4_TCGEN05 AND NOT IMMERDINK_HOST_ONLY)
+  add_test(NAME k4_tc05_sass COMMAND "${PROJECT_SOURCE_DIR}/tools/check_k4_tcgen05_sass.sh" "$<TARGET_FILE:immerdink>")
+endif()
 # Issue 23 (DESIGN §6c.11): the H100 / H200 time model's phases against a walk through every launch. CPU only.
 add_executable(test_perf_sm90 test_perf_sm90.cpp)
 target_link_libraries(test_perf_sm90 PRIVATE imd_host_internal imd_warnings)
@@ -238,6 +246,13 @@ target_include_directories(test_hopper_epilogue PRIVATE "${PROJECT_SOURCE_DIR}/s
 target_link_libraries(test_hopper_epilogue PRIVATE imd_constants imd_cutlass)
 add_test(NAME hopper_epilogue COMMAND test_hopper_epilogue)
 set_tests_properties(hopper_epilogue PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+# Issue 109 (Step 4): the B200 tcgen05 K4 epilogue arithmetic on accumulators placed in tcgen05.ld order (one row per thread,
+# 32 consecutive columns per load), against K4's own epilogue and a host reference. Runs on any sm_80+ GPU.
+add_executable(test_tc05_epilogue test_tc05_epilogue.cu)
+target_include_directories(test_tc05_epilogue PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_tc05_epilogue PRIVATE imd_constants imd_cutlass)
+add_test(NAME tc05_epilogue COMMAND test_tc05_epilogue)
+set_tests_properties(tc05_epilogue PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
 # The register order the Hopper fast epilogue assumes, against CuTe's partition_C of the real TiledMma of every variant. Host code only
 # (no GPU), but built for sm_90a because the variants are.
@@ -248,6 +263,15 @@ if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)   # sm_90a needs nvcc
   set_target_properties(test_hopper_partition PROPERTIES CUDA_ARCHITECTURES "90a-real")
   target_compile_options(test_hopper_partition PRIVATE --expt-relaxed-constexpr)
   add_test(NAME hopper_partition COMMAND test_hopper_partition)
+endif()
+# Issue 109 (Step 5): the tcgen05 K4 epilogue's per-thread partition (one row, 32 consecutive columns per chunk, from the TMEM lanes and
+# columns the MMA wrote), with the kernel's own TiledMma and accumulator tensor. Host code only (no GPU); CuTe's sm100 headers need nvcc 12.8+.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+  add_executable(test_tc05_epi_partition test_tc05_epi_partition.cu)
+  target_include_directories(test_tc05_epi_partition PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(test_tc05_epi_partition PRIVATE imd_constants imd_cutlass)
+  target_compile_options(test_tc05_epi_partition PRIVATE --expt-relaxed-constexpr)
+  add_test(NAME tc05_epi_partition COMMAND test_tc05_epi_partition)
 endif()
 
 # Issue 109 (docs/NOTES-B200.md): CuTe's tcgen05.mma .kind::i8 instruction descriptors against an encoder written from the PTX ISA's
@@ -403,6 +427,11 @@ if(Python3_FOUND)
   add_test(NAME k4_wgmma_exact
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_k4_wgmma.py" --lib "$<TARGET_FILE:immerdink>")
   set_tests_properties(k4_wgmma_exact PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
+  # Issue 109 (Step 5): the B200 tcgen05 K4 backend, the same way: registered on every build and device and passing on all of them; on a
+  # cc 10.0 device the tcgen05 request must be served by the tcgen05 kernel and equal the mma.sync K4 bit for bit (the run kit's first check).
+  add_test(NAME k4_tc05_exact
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_k4_tc05.py" --lib "$<TARGET_FILE:immerdink>")
+  set_tests_properties(k4_tc05_exact PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
   foreach(suite e2e every_n bigk)
     add_test(NAME contract_${suite}_k4wgmma
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract.py"

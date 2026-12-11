@@ -17,6 +17,7 @@
 #include "immerdink/detail/constants.hpp"
 #include "immerdink/immerdink.h"
 #include "host/k4_wgmma.hpp"
+#include "host/k4_tc05.hpp"
 #include "k4/k4_ops.hpp"
 #include "plan.hpp"
 #if defined(IMMERDINK_PROFILE) && IMMERDINK_PROFILE
@@ -240,7 +241,12 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
       // fallback of every launch the Hopper backend does not serve.
       const bool wg_class = p->info.table_id >= 0 && p->info.table_id < IMD_TABLE_COUNT && imd::detail::kK4WgmmaTable[p->info.table_id];
       const bool wg_avail = wg_class && imd::detail::k4_wgmma_available(p->info.table_id, p->info.device.cc_major, p->info.device.cc_minor);
-      const int32_t backend = imd::detail::k4_backend_resolve(imd::detail::k4_backend_override().load(), wg_avail, wg_class);
+      // Issue 109: the B200 tcgen05 backend is forced-only: probed only when the request names it (an auto plan on a B200 makes no extra
+      // CUDA call), and k4_backend_resolve_all gives it only to that request.
+      const int32_t request = imd::detail::k4_backend_override().load();
+      const bool tc_avail = request == imd::detail::kK4BackendTc05 &&
+                            imd::detail::k4_tc05_available(p->info.device.cc_major, p->info.device.cc_minor);
+      const int32_t backend = imd::detail::k4_backend_resolve_all(request, wg_avail, wg_class, tc_avail);
       if (const imd_status_t st = imd::detail::k4_prepare(e, e.k4_config, &e.k4, backend);
           st != IMD_STATUS_SUCCESS)
         return st;
@@ -491,8 +497,9 @@ IMD_API int imd_prof_set_k4_config(int32_t config) {
   return 0;
 }
 // Benchmark-only (issue 22): the K4 backend a plan tries first (host/k4_wgmma.hpp K4Backend: 0 mma.sync, 1 Hopper wgmma with the profitability floor, 2 wgmma
-// forced; -1 without K4), the backend REQUEST every later plan takes (-1 the device class's rule, 0 mma.sync, 1 wgmma where the device has it: that plan
-// is then backend 2 and lifts the profitability floor for all its launches, also after the request is reset), and the launches the Hopper backend served / declined since the last reset (out[2]).
+// forced, 3 B200 tcgen05 forced (issue 109); -1 without K4), the backend REQUEST every later plan takes (-1 the device class's rule, 0 mma.sync, 1 wgmma where
+// the device has it: that plan is then backend 2 and lifts the profitability floor for all its launches, also after the request is reset; 3 tcgen05 where
+// the device has it), and the launches the Hopper or tcgen05 backend served / declined since the last reset (out[2]).
 IMD_API int imd_prof_plan_k4_backend(imd_plan_t plan, int32_t* backend) {
   if (plan == nullptr || backend == nullptr) return 1;
   *backend = plan->exec.k4 ? imd::detail::k4_backend_of(*plan->exec.k4) : -1;

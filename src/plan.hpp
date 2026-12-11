@@ -84,6 +84,13 @@ std::atomic<int>& k4_backend_override();
 // capability 9.0, this build having it (IMMERDINK_K4_WGMMA), and the first-use probe (the sm_90a image loads: binaryVersion 90,
 // cluster count >= 1). On any other device: false without a CUDA call.
 bool k4_wgmma_available(int32_t table_id, int32_t cc_major, int32_t cc_minor);
+// Issue 109: can the B200 tcgen05 backend run on the current device? Compute capability 10.0 (host/k4_tc05.hpp), a build with
+// IMMERDINK_K4_TCGEN05, and the probe (the device loads the sm_100a image); no CUDA call on any other device.
+bool k4_tc05_available(int32_t cc_major, int32_t cc_minor);
+// Test only: the tcgen05 pick and CUTLASS's can_implement (and, on sm_90+, the TMA encoding and grid) of a forced launch; out[5]:
+// variant, can_implement, grid x, y, z. False if the build has no backend, a CUDA call failed or CUTLASS refused.
+bool k4_tc05_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_hat, int64_t n_hat, int64_t batch_a, int64_t batch_b,
+                     int sms, bool add, int32_t* out);
 // The backend a plan tries first (K4Backend).
 int32_t k4_backend_of(const K4Plan& k4);
 // Launches the Hopper backend served / declined (the mma.sync K4 ran them) since the last reset; out[2].
