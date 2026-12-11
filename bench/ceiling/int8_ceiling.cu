@@ -11,7 +11,12 @@
 //   sm80:TBxTBN     stock CUTLASS sm80 GEMM (mma.sync, cp.async pipeline) with threadblock tile TBMxTBNx64, 3 stages: K4's own kind
 //   hopper:TILE:CLUSTER:SCHED   stock CUTLASS 4.x Hopper GEMM (wgmma + TMA), only when built for sm_90a (IMD_CEIL_HOPPER);
 //                   TILE = e.g. 128x256x128, CLUSTER = e.g. 1x2x1, SCHED = coop | ping
-//   default list: mma_peak, cublaslt, sm80:128x256, sm80:128x128, and on Hopper builds four hopper variants
+//   sm100:SCHED:TILE:CLUSTER    stock CUTLASS 4.x sm100 GEMM (tcgen05 + TMA), only when built for sm_100a (IMD_CEIL_SM100);
+//                   SCHED = 1sm | 2sm, TILE = the MMA tile (e.g. 128x256x128, 256x256x128), CLUSTER = e.g. 1x1, 2x1, 4x1, 2x2
+//   tc05_peak:N, tc05_ld, tc05_both:N   tcgen05 probes (sm_100a only; bench/ceiling/tc05_probe.cuh): the tensor pipe from shared
+//                   memory without TMA, TMEM load bandwidth, and both at once; rates per SM per clock (shape-independent)
+//   default list: mma_peak, cublaslt, sm80:128x256, sm80:128x128, and on Hopper builds four hopper variants; on B200 builds
+//                 the probes and the sm100 GEMMs of plan-v2 §5.2 (ceil.tc) instead of the Hopper ones
 //
 // --batch B runs B independent problems of the shape in one launch (K4 does one launch over all N moduli); --out-type i8 stores
 // saturated int8 (K4 stores u8 residues: a quarter of the int32 store traffic). cublaslt is single-GEMM int32 only.
@@ -43,12 +48,15 @@
 #include "cutlass/gemm/device/gemm_batched.h"
 #include "cutlass/epilogue/thread/linear_combination.h"
 #include "cutlass/gemm/threadblock/threadblock_swizzle.h"
-#ifdef IMD_CEIL_HOPPER
+#if defined(IMD_CEIL_HOPPER) || defined(IMD_CEIL_SM100)
 #include "cute/tensor.hpp"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
+#endif
+#ifdef IMD_CEIL_SM100
+#include "tc05_probe.cuh"
 #endif
 
 #define CU(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw Fail(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
@@ -226,6 +234,76 @@ std::map<std::string, Prepared (*)(const Problem&, const Operands&)> hopper_tabl
   };
 #undef IMD_H
 }
+#endif
+
+#ifdef IMD_CEIL_SM100
+// --- CUTLASS sm100 (tcgen05 + TMA), int8 x int8 -> int32 (issue 109, ceil.tc). The MMA tile is per MMA: M 128 for 1sm, M 256 for
+// 2sm (a pair of SMs shares one MMA). The kernels are stock CUTLASS; only the choice of tile, cluster and schedule is ours.
+template <class Tile, class Cluster, bool Two, bool I8>
+struct Sm100Gemm {
+  using Out = std::conditional_t<I8, int8_t, int32_t>;
+  using Compute = std::conditional_t<I8, float, int32_t>;
+  using LayoutA = cutlass::layout::RowMajor;
+  using LayoutB = cutlass::layout::ColumnMajor;
+  using LayoutC = cutlass::layout::RowMajor;
+  static constexpr int AlignC = I8 ? 16 : 4;
+  using EpiSched = std::conditional_t<Two, cutlass::epilogue::TmaWarpSpecialized2Sm, cutlass::epilogue::TmaWarpSpecialized1Sm>;
+  using MainSched = std::conditional_t<Two, cutlass::gemm::KernelTmaWarpSpecialized2SmSm100, cutlass::gemm::KernelTmaWarpSpecialized1SmSm100>;
+  using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+      cutlass::arch::Sm100, cutlass::arch::OpClassTensorOp, Tile, Cluster, cutlass::epilogue::collective::EpilogueTileAuto,
+      int32_t, Compute, Out, LayoutC, AlignC, Out, LayoutC, AlignC, EpiSched>::CollectiveOp;
+  using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+      cutlass::arch::Sm100, cutlass::arch::OpClassTensorOp, int8_t, LayoutA, 16, int8_t, LayoutB, 16, int32_t, Tile, Cluster,
+      cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(sizeof(typename CollectiveEpilogue::SharedStorage))>,
+      MainSched>::CollectiveOp;
+  using Kernel = cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue>;
+  using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+};
+template <class Tile, class Cluster, bool Two, bool I8>
+Prepared make_sm100(const Problem& P, const Operands& o) {
+  using H = Sm100Gemm<Tile, Cluster, Two, I8>;
+  using G = typename H::Gemm;
+  using Out = typename H::Out;
+  auto g = std::make_shared<G>();
+  const int M = int(P.m), N = int(P.n), K = int(P.k), L = int(P.batch);
+  auto sA = cute::make_stride(int64_t(K), cute::Int<1>{}, int64_t(M) * K);
+  auto sB = cute::make_stride(int64_t(K), cute::Int<1>{}, int64_t(N) * K);
+  auto sC = cute::make_stride(int64_t(N), cute::Int<1>{}, int64_t(M) * N);
+  typename G::Arguments args{L > 1 ? cutlass::gemm::GemmUniversalMode::kBatched : cutlass::gemm::GemmUniversalMode::kGemm,
+                             {M, N, K, L}, {o.A, sA, o.B, sB},
+                             {{typename H::Compute(1), typename H::Compute(0)}, static_cast<Out*>(o.C), sC, static_cast<Out*>(o.C), sC}};
+  if (g->can_implement(args) != cutlass::Status::kSuccess) throw Fail("skipped: CUTLASS sm100 cannot implement this shape");
+  auto ws = std::make_shared<Buf>(G::get_workspace_size(args));
+  if (g->initialize(args, ws->p) != cutlass::Status::kSuccess) throw Fail("CUTLASS sm100 initialize failed");
+  Prepared r;
+  r.launch = [g](cudaStream_t s) { if (g->run(s) != cutlass::Status::kSuccess) throw Fail("CUTLASS sm100 run failed"); };
+  r.keep = std::make_shared<std::pair<std::shared_ptr<G>, std::shared_ptr<Buf>>>(g, ws);
+  return r;
+}
+std::map<std::string, Prepared (*)(const Problem&, const Operands&)> sm100_table(bool i8) {
+  using namespace cute;
+  using F = Prepared (*)(const Problem&, const Operands&);
+#define IMD_S(NAME, TILE, CL, TWO) \
+  {NAME, i8 ? static_cast<F>(&make_sm100<TILE, CL, TWO, true>) : static_cast<F>(&make_sm100<TILE, CL, TWO, false>)}
+  using T1 = Shape<_128, _256, _128>;   // the 1-SM MMA tile of v0
+  using T2 = Shape<_256, _256, _128>;   // the 2-SM MMA tile of the plan
+  using T3 = Shape<_256, _128, _128>;
+  using C11 = Shape<_1, _1, _1>;
+  using C12 = Shape<_1, _2, _1>;
+  using C21 = Shape<_2, _1, _1>;
+  using C41 = Shape<_4, _1, _1>;
+  using C22 = Shape<_2, _2, _1>;
+  return {
+      IMD_S("sm100:1sm:128x256x128:1x1", T1, C11, false),   // v0's tile and cluster
+      IMD_S("sm100:1sm:128x256x128:1x2", T1, C12, false),   // A multicast to 2 CTAs
+      IMD_S("sm100:2sm:256x256x128:2x1", T2, C21, true),    // the planned 2-SM tile
+      IMD_S("sm100:2sm:256x256x128:4x1", T2, C41, true),
+      IMD_S("sm100:2sm:256x256x128:2x2", T2, C22, true),
+      IMD_S("sm100:2sm:256x128x128:2x1", T3, C21, true),
+  };
+#undef IMD_S
+}
+
 #endif
 
 // ------------------------------------------------------------------ measurement
@@ -417,6 +495,87 @@ static void run_mma_peak(const Opt& o, int sms) {
   emit(r);
 }
 
+#ifdef IMD_CEIL_SM100
+// --- tcgen05 probes (tc05_probe.cuh): one launch per SM; rates from the CTAs' own clocks
+template <int N>
+static void run_tc05_n(const std::string& name, int mode, const Opt& o, int sms, int iters, int ld_iters) {
+  namespace T = imd_ceil_sm100;
+  std::vector<int8_t> hA(128 * T::kTileK), hB(size_t(N) * T::kTileK);
+  for (int i = 0; i < 128; ++i) for (int k = 0; k < T::kTileK; ++k) hA[i * T::kTileK + k] = int8_t(int(mix((1ull << 56) ^ (uint64_t(i) << 24) ^ k) % 3u) - 1);
+  for (int j = 0; j < N; ++j) for (int k = 0; k < T::kTileK; ++k) hB[j * T::kTileK + k] = int8_t(int(mix((2ull << 56) ^ (uint64_t(j) << 24) ^ k) % 3u) - 1);
+  Buf A(hA.size()), B(hB.size()), D(size_t(128) * N * 4), cyc(size_t(sms) * 3 * 8), sink(size_t(sms) * 128 * 4);
+  CU(cudaMemcpy(A.p, hA.data(), hA.size(), cudaMemcpyHostToDevice));
+  CU(cudaMemcpy(B.p, hB.data(), hB.size(), cudaMemcpyHostToDevice));
+  auto* fn = &T::k_tc05_probe<N>;
+  CU(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, T::kSmemRequest));
+  T::Out out{D.as<int32_t>(), static_cast<long long*>(cyc.p), static_cast<uint32_t*>(sink.p)};
+  auto launch = [&] {
+    CU(cudaMemset(cyc.p, 0, cyc.bytes));
+    fn<<<sms, T::kThreads, T::kSmemRequest>>>(A.as<int8_t>(), B.as<int8_t>(), out, iters, ld_iters, mode);
+    CU(cudaGetLastError());
+  };
+  launch();
+  CU(cudaDeviceSynchronize());
+  cudaEvent_t e0, e1;
+  CU(cudaEventCreate(&e0));
+  CU(cudaEventCreate(&e1));
+  std::vector<double> t, mma_rate, ld_rate;
+  const int reps = std::max(3, std::min(o.reps, 10));
+  std::vector<long long> hc(size_t(sms) * 3);
+  for (int r = 0; r < reps; ++r) {
+    CU(cudaEventRecord(e0));
+    launch();
+    CU(cudaEventRecord(e1));
+    CU(cudaEventSynchronize(e1));
+    float ms = 0;
+    CU(cudaEventElapsedTime(&ms, e0, e1));
+    t.push_back(ms * 1e-3);
+    CU(cudaMemcpy(hc.data(), cyc.p, hc.size() * 8, cudaMemcpyDeviceToHost));
+    for (int b = 0; b < sms; ++b) {
+      if ((mode & T::kMma) && hc[3 * b] > 0) mma_rate.push_back(2.0 * 128 * N * T::kTileK * double(iters) / double(hc[3 * b]));
+      if ((mode & T::kLd) && hc[3 * b + 1] > 0) ld_rate.push_back(4.0 * 32 * 32 * 4 * double(hc[3 * b + 2]) / double(hc[3 * b + 1]));
+    }
+  }
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  Rec rec;
+  rec.s("method", "ceiling").s("variant", name).i("n_tile", N).i("iters", iters).i("ld_iters", mode == T::kLd ? ld_iters : 0)
+      .i("ctas", sms).i("reps", reps).n("median_s", median(t));
+  if (mode & T::kMma) {
+    rec.n("tops", 2.0 * 128 * N * T::kTileK * double(iters) * sms / median(t) / 1e12);
+    rec.n("ops_per_clk_sm", median(mma_rate)).n("ops_per_clk_sm_min", *std::min_element(mma_rate.begin(), mma_rate.end()));
+    rec.n("frac_of_16384", median(mma_rate) / 16384.0);
+    std::vector<int32_t> hD(size_t(128) * N);
+    CU(cudaMemcpy(hD.data(), D.p, hD.size() * 4, cudaMemcpyDeviceToHost));
+    long long bad = 0;
+    for (int i = 0; i < 128; ++i)
+      for (int j = 0; j < N; ++j) {
+        long long dot = 0;
+        for (int k = 0; k < T::kTileK; ++k) dot += hA[i * T::kTileK + k] * hB[j * T::kTileK + k];
+        bad += hD[size_t(i) * N + j] != int32_t(dot * iters);
+      }
+    rec.raw("exact", bad == 0 ? "true" : "false").i("check_elements", 128LL * N).i("check_mismatches", bad);
+  }
+  if (mode & T::kLd) rec.n("ld_bytes_per_clk_sm", median(ld_rate)).n("ld_bytes_per_clk_sm_min", *std::min_element(ld_rate.begin(), ld_rate.end()));
+  rec.s("status", "ok");
+  emit(rec);
+}
+static void run_tc05(const std::string& v, const Opt& o, int sms, const std::map<std::string, std::string>& a) {
+  namespace T = imd_ceil_sm100;
+  const int iters = a.count("tc-iters") ? std::stoi(a.at("tc-iters")) : 20000;
+  const int ld_iters = a.count("ld-iters") ? std::stoi(a.at("ld-iters")) : 50000;
+  int mode = 0, n = 256;
+  if (v == "tc05_ld") mode = T::kLd;
+  else if (v.rfind("tc05_peak:", 0) == 0) { mode = T::kMma; n = std::stoi(v.substr(10)); }
+  else if (v.rfind("tc05_both:", 0) == 0) { mode = T::kBoth; n = std::stoi(v.substr(10)); }
+  else throw Fail("skipped: unknown tcgen05 probe " + v);
+  if (n == 64) run_tc05_n<64>(v, mode, o, sms, iters, ld_iters);
+  else if (n == 128) run_tc05_n<128>(v, mode, o, sms, iters, ld_iters);
+  else if (n == 256) run_tc05_n<256>(v, mode, o, sms, iters, ld_iters);
+  else throw Fail("skipped: tcgen05 probe N must be 64, 128 or 256");
+}
+#endif
+
 int main(int argc, char** argv) {
   std::map<std::string, std::string> a{{"shapes", "4096x4096x4096,8192x8192x8192"}};
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -442,6 +601,10 @@ int main(int argc, char** argv) {
 #ifdef IMD_CEIL_HOPPER
       v += ",hopper:128x256x128:1x2x1:coop,hopper:128x128x128:2x1x1:coop,hopper:128x128x128:1x1x1:ping,hopper:128x256x128:1x1x1:coop";
 #endif
+#ifdef IMD_CEIL_SM100
+      v += ",tc05_peak:256,tc05_peak:128,tc05_peak:64,tc05_ld,tc05_both:256,sm100:1sm:128x256x128:1x1,sm100:1sm:128x256x128:1x2,"
+           "sm100:2sm:256x256x128:2x1,sm100:2sm:256x256x128:4x1,sm100:2sm:256x256x128:2x2";
+#endif
     }
     std::stringstream ss(v);
     for (std::string t; std::getline(ss, t, ',');) if (!t.empty()) variants.push_back(t);
@@ -460,8 +623,28 @@ int main(int argc, char** argv) {
 #ifdef IMD_CEIL_HOPPER
   auto htab = hopper_table(i8out);
 #endif
+#ifdef IMD_CEIL_SM100
+  auto stab = sm100_table(i8out);
+#endif
   fprintf(stderr, "imd_ceiling: %s (%d SMs), compute capability %d.%d\n", g_gpu.c_str(), g_sms, prop.major, prop.minor);
   for (const auto& v : variants) {
+    if (v.rfind("tc05_", 0) == 0) {  // shape-independent, as mma_peak
+      try {
+#ifdef IMD_CEIL_SM100
+        if (prop.major != 10 || prop.minor != 0) throw Fail("skipped: tcgen05 probes need compute capability 10.0");
+        run_tc05(v, o, g_sms, a);
+#else
+        throw Fail("skipped: built without B200 support (needs sm_100a)");
+#endif
+      } catch (const std::exception& e) {
+        cudaGetLastError();
+        std::string w = e.what();
+        Rec r;
+        r.s("method", "ceiling").s("variant", v).s("status", w.rfind("skipped", 0) == 0 ? w : "error: " + w);
+        emit(r);
+      }
+      continue;
+    }
     if (v == "mma_peak") {
       try { run_mma_peak(o, g_sms); } catch (const std::exception& e) { cudaGetLastError(); Rec r; r.s("method", "ceiling").s("variant", v).s("status", std::string("error: ") + e.what()); emit(r); }
       continue;
@@ -482,6 +665,15 @@ int main(int argc, char** argv) {
           pr = it->second(P, ops);
 #else
           throw Fail("skipped: built without Hopper support (needs sm_90a)");
+#endif
+        } else if (v.rfind("sm100:", 0) == 0) {
+#ifdef IMD_CEIL_SM100
+          if (prop.major != 10 || prop.minor != 0) throw Fail("skipped: sm100 GEMMs need compute capability 10.0");
+          auto it = stab.find(v);
+          if (it == stab.end()) throw Fail("skipped: unknown sm100 variant " + v);
+          pr = it->second(P, ops);
+#else
+          throw Fail("skipped: built without B200 support (needs sm_100a)");
 #endif
         } else throw Fail("skipped: unknown variant " + v);
         time_variant(v, pr, P, fx, o, 0);
