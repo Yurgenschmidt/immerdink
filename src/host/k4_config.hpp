@@ -77,7 +77,7 @@ struct K4Table {
   int32_t ctas_per_sm[kK4ConfigCount];
   int64_t margin_permille;
 };
-constexpr K4Table kK4Tables[IMD_TABLE_COUNT] = {
+constexpr K4Table kK4Tables[] = {
     {{kK4Costs[0], kK4Costs[1], kK4Costs[2], kK4Costs[3]},
      {kK4Configs[0].ctas_per_sm, kK4Configs[1].ctas_per_sm, kK4Configs[2].ctas_per_sm,
       kK4Configs[3].ctas_per_sm},
@@ -87,6 +87,9 @@ constexpr K4Table kK4Tables[IMD_TABLE_COUNT] = {
       kK4Configs[3].ctas_per_sm},
      kK4MarginPermille},
 };
+// Issue 109: one row per table set. Sized by its initialisers so that a new IMD_TABLE_* without its row fails here instead of
+// zero-filling one (ctas_per_sm 0 would divide by zero in k4_rounds).
+static_assert(sizeof kK4Tables / sizeof kK4Tables[0] == IMD_TABLE_COUNT, "kK4Tables needs one row per IMD_TABLE_*");
 
 // The round decomposition of the model above for one launch of configuration c over gb = g b
 // batches: the busiest SM runs `full` rounds of ctas_per_sm concurrent CTAs, then (rest > 0)

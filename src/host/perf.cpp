@@ -467,7 +467,7 @@ void add_k4_sm90(PerfPhases* P, const imd_perf_calib_t& cal, const ExecPlan& e, 
           const int64_t kc = ks[ik].size, zc = zs[iz].size, nc = ns[in].size;
           const double cnt = dbl(gs[ig].count) * dbl(ks[ik].count) * dbl(zs[iz].count) * dbl(ns[in].count);
           const K4WgmmaLaunch L{e.m, nc, kc, zc, e.k_hat, e.n_hat, batch_a, batch_b, e.m * e.n_hat, 0, 0, 0, sms};
-          const bool fast = wgmma && k4_wgmma_pick(L, false).variant >= 0;
+          const bool fast = wgmma && k4_wgmma_pick(L, false, IMD_TABLE_SM90).variant >= 0;
           const int q = fast ? 0 : 1;
           const int64_t k64 = (kc + kK4TileK - 1) / kK4TileK * kK4TileK;
           launches[q] += cnt;
@@ -1455,9 +1455,23 @@ imd_status_t calib_default(imd_perf_calib_t* out, CalibErr* e) {
   return IMD_STATUS_SUCCESS;
 }
 
-// Host API 17 (§6c.11): the shipped table for a card. compute capability 9.0: the H100 table if its gpu
-// is the card's name, else the H200 table; every other card: the 4090 table (the default). The marks
-// say what does not fit.
+// Issue 109: the shipped calibration of a card, by its table set (the registry's selection) and, within a
+// set fitted on more than one card, by the card's full name. The sm_90 set: the H100 table if its gpu is
+// the card's name, else the H200 table, for compute capability 9.0 only (the tables describe sm_90a
+// kernels; a generation match keeps the default). Every other set: the 4090 table (the default).
+// A new table set adds its case here (the assert makes that a compile error, not a silent default).
+static_assert(IMD_TABLE_COUNT == 2, "a new IMD_TABLE_* needs its case in shipped_for");
+const Shipped& shipped_for(const imd_device_class_t& d, int32_t table_id) {
+  switch (table_id) {
+    case IMD_TABLE_SM90:
+      if (d.cc_major != 9 || d.cc_minor != 0) return shipped();
+      return std::strcmp(d.name, shipped_h100().cal.gpu) == 0 ? shipped_h100() : shipped_h200();
+    default:
+      return shipped();
+  }
+}
+
+// Host API 17 (§6c.11): the shipped table for a card (shipped_for). The marks say what does not fit.
 imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out, int32_t* marks) {
   if (marks != nullptr) *marks = 0;
   if (d == nullptr || out == nullptr || out->struct_size < sizeof(imd_perf_calib_t))
@@ -1467,11 +1481,7 @@ imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out
   sel.struct_size = sizeof sel;
   if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
   if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
-  const bool hopper = d->cc_major == 9 && d->cc_minor == 0;
-  // sm_90: by the card's full name; every other sm_90 card keeps the H200 table it had before
-  const Shipped& sh =
-      !hopper ? shipped()
-              : std::strcmp(d->name, shipped_h100().cal.gpu) == 0 ? shipped_h100() : shipped_h200();
+  const Shipped& sh = shipped_for(*d, sel.table_id);
   if (sh.cal.format == 0) return IMD_STATUS_INVALID_VALUE;
   const uint32_t size = out->struct_size;
   std::memcpy(out, &sh.cal, sizeof sh.cal);

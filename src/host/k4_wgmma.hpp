@@ -29,10 +29,23 @@ constexpr bool k4_backend_valid(int32_t v) { return v >= kK4BackendAuto && v <= 
 // the R2 evidence is (H100 and H200 share IMD_TABLE_SM90); sm_89 and sm_120 (which maps onto the sm_89 row) never do.
 // The wgmma instructions exist on compute capability 9.0 only (sm_90a SASS): `k4_wgmma_device_ok` adds that, so a table-set
 // row selected by a generation match on another capability never runs the backend.
-constexpr bool kK4WgmmaTable[IMD_TABLE_COUNT] = {
+constexpr bool kK4WgmmaTable[] = {
     false,  // IMD_TABLE_SM89: RTX 4090 (and sm_120 by the registry): mma.sync only
     true,   // IMD_TABLE_SM90: H100, H200
 };
+static_assert(sizeof kK4WgmmaTable / sizeof kK4WgmmaTable[0] == IMD_TABLE_COUNT, "kK4WgmmaTable needs one row per IMD_TABLE_*");
+// Issue 109: the one table set whose class runs the wgmma backend. gemm_k4.cu asks k4_wgmma_pick with it: a K4Plan has no room for
+// its table set (sizeof(K4Plan) is part of the plan host bytes), and today only compute capability 9.0 has wgmma, so exactly one set
+// can enable it. A second set with wgmma fails to compile here; the K4Plan must then carry the table set.
+constexpr int32_t k4_wgmma_table() {
+  int32_t t = -1, n = 0;
+  for (int32_t i = 0; i < IMD_TABLE_COUNT; ++i)
+    if (kK4WgmmaTable[i]) t = i, ++n;
+  return n == 1 ? t : -1;
+}
+static_assert(k4_wgmma_table() == IMD_TABLE_SM90, "exactly one table set may enable the wgmma backend (see k4_wgmma_table)");
+// The binaryVersion the device must report for the backend's sm_90a image (gemm_k4.cu's probe; was the literal 90 there).
+constexpr int kK4WgmmaBinary = 90;
 constexpr bool k4_wgmma_device_ok(int32_t table_id, int32_t cc_major, int32_t cc_minor) {
   return table_id >= 0 && table_id < IMD_TABLE_COUNT && kK4WgmmaTable[table_id] && cc_major == 9 && cc_minor == 0;
 }
@@ -130,10 +143,11 @@ struct K4WgmmaProfit {
   int64_t min_kc;          // shortest K chunk (the measured envelope)
 };
 // One row per table set, like kK4WgmmaTable; the sm_89 row has no backend and so no rule. H100 and H200 share the sm_90 row (fit on both).
-constexpr K4WgmmaProfit kK4WgmmaProfit[IMD_TABLE_COUNT] = {
+constexpr K4WgmmaProfit kK4WgmmaProfit[] = {
     {false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0},                // IMD_TABLE_SM89
     {true, 1.98, -0.45, -0.53, 1.13, 0.75, 0.10, 0.5, 8.0, 256, 128},     // IMD_TABLE_SM90 (R4 floor.refit, 41 shapes x 2 cards, N = 14; R3 constants were 2.40 -0.57 -0.51, min_mn 512, min_kc 256)
 };
+static_assert(sizeof kK4WgmmaProfit / sizeof kK4WgmmaProfit[0] == IMD_TABLE_COUNT, "kK4WgmmaProfit needs one row per IMD_TABLE_*");
 constexpr int kK4WgmmaDefaultSms = 132;  // used when the plan does not know the SM count
 
 struct K4WgmmaEstimate {
@@ -162,7 +176,7 @@ constexpr K4WgmmaEstimate k4_wgmma_estimate(const K4WgmmaLaunch& L, const K4Wgmm
 // heuristic), which R2 measured at 4096^3. 2x1 cluster, queried persistent grid. `swizzle` is the widest strip of the tile order
 // (host/k4_tile_order.hpp): the library's kernels do not round the tile grid up to it as CUTLASS's scheduler does.
 constexpr int64_t kK4WgmmaSwizzleTiles = 1024;
-constexpr K4WgmmaPick k4_wgmma_pick(const K4WgmmaLaunch& L, bool force, int32_t table_id = IMD_TABLE_SM90) {
+constexpr K4WgmmaPick k4_wgmma_pick(const K4WgmmaLaunch& L, bool force, int32_t table_id) {
   K4WgmmaPick p;
   if (const char* bad = k4_wgmma_illegal(L)) {
     p.why = bad;

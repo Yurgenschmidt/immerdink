@@ -2359,7 +2359,10 @@ def suite_perf_sm90(cal):
             ((8, 9), 128, "NVIDIA GeForce RTX 4090", cal.format(), set()),
             ((8, 9), 80, "NVIDIA GeForce RTX 4080", cal.format(), {"OTHER_CARD"}),
             ((8, 9), 132, "NVIDIA H100 80GB HBM3", cal.format(), {"OTHER_CARD"}),
-            ((12, 0), 170, "NVIDIA GeForce RTX 5090", cal.format(), {"OTHER_CARD"})):
+            ((12, 0), 170, "NVIDIA GeForce RTX 5090", cal.format(), {"OTHER_CARD"}),
+            # issue 109: no B200 / B300 table yet: the default table, like any card without one
+            ((10, 0), 148, "NVIDIA B200", cal.format(), {"OTHER_CARD"}),
+            ((10, 3), 148, "NVIDIA B300", cal.format(), {"OTHER_CARD"})):
         c, mk = host.Calibration.for_device(cc, sms, name)
         if mk != want or c.format() != table:
             raise Fail(f"for_device({cc}, {sms}, {name}): {mk}")
