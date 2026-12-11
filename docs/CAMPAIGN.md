@@ -179,6 +179,38 @@ and `--out-type i8` stores 8-bit results, as K4 does. `bench/campaign/required_r
 `probe_profilers.py` records which of nsys, ncu, compute-sanitizer, cuobjdump, nvdisasm really work on a node, and `profile_report.py` turns an nsys profile folder into
 "INT8 GEMM / conversion / other" shares and INT8 launches per call. The architecture gate (G2) covers the ceiling program too (Hopper build: IGMMA and TMA instructions present, no spills).
 
+## Run kit for a rented GPU (issue 109)
+
+A *run kit* is a tarball of prebuilt binaries for one pinned commit, made so that a rented machine (the first B200 run will
+not be on our cluster) only executes: nothing is compiled there. `tools/build_kit.sh [out-dir]` builds it on a machine
+with the toolkit; CPU only. It refuses a tree with uncommitted changes, so the kit always names one commit.
+
+What is inside, and why:
+
+- `src/`: the commit's tracked files, for the campaign runner, preflight, the analysis and the Python test scripts.
+- `builds/<name>/`: one directory per build of the matrix. The default build and the tcgen05 build are both there, so bit
+  identity is checked on the very binary that is timed. A build with sm_89 code and its PTX only, no sm_100 code, is
+  there too: it is the code B200 users run today, compiled at load time by the driver (the *JIT path*). The launch-bound
+  `-D` builds of Step 3 complete the matrix.
+- `kit.json`: the commit, the toolkit, the minimum driver, and the paths the kit was built at. `SHA256SUMS` covers every
+  file; a `.sha256` of the tarball sits beside it.
+
+The host needs only the NVIDIA driver, nvidia-smi, bash and python3. The CUDA runtime is linked into the binaries, so a
+driver of the toolkit's major version is enough (minor-version compatibility); preflight checks the driver first.
+There is usually no CMake there, so ctest cannot run the tests. Each test build therefore carries `tests.json`, ctest's own
+description of its tests (`ctest --show-only=json-v1`). `bench/campaign/kit_tests.py` runs it with the build-time paths
+rewritten to where the kit was unpacked:
+
+    python3 bench/campaign/kit_tests.py --kit DIR --build tests-default --gpu-only --out tests.jsonl \
+        --env IMD_ALLOW_NO_TCGEN05=1
+
+Each test runs in its own process group under its ctest timeout. A test that would need the build machine's CMake or
+compiler is recorded as skipped with that reason. `--gpu-only` drops the CPU-only tests (the `cpu_only` list of
+`tools/test.sh`), which already passed on the build machine for the same commit.
+
+`KIT_REHEARSAL=1` adds sm_89 code to every build, so the same kit can be rehearsed end to end on the RTX 4090 (gate G-K3).
+There, preflight refuses tcgen05 and every tcgen05 row is skipped with its reason.
+
 ## Environments
 
 `environment.yml` (4090) and `hpc_env.yml` (PACE) carry `cuobjdump`, `nvdisasm`, `compute-sanitizer`; the PACE one also numpy and pytest (the 4090 one already had them).
