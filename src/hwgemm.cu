@@ -136,6 +136,10 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_kernel(HwPackLinear a) {
 // tile to the pack: with 2 batches as the fast index it is 2 x 512, not a 32 x 32 tile of which
 // 1/16 is used. A block keeps its rows and walks up to `per_block` tiles along h, so it divides
 // once. Same values as hw_pack_kernel (a copy), only the access order differs.
+// Pipelined (issue 75 J2): a thread's loads of the next h tile are issued before the barrier and
+// the write-out of the current one, so 2 x kPackTileU loads are in flight instead of kPackTileU.
+// J1: the pack waited on load latency (long scoreboard 55-59 %); J2 (H100, H200): 8-11 % faster
+// per pack kernel, long scoreboard 39-41 %.
 constexpr int kPackTileU = kHwPackTile / kPackThreads;
 struct HwPackTiled {
   HwPackCall c;
@@ -160,25 +164,30 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_rows_kernel(HwPackTiled 
       const int64_t rho = inner + c.radix * (q0 + rq), lam = rho / c.rows;
       base = c.bat[lam] + c.row[rho - lam * c.rows];
     }
-    const int64_t ht1 = min((hg + 1) * a.per_block, a.h_tiles);
+    const int64_t ht0 = hg * a.per_block, ht1 = min((hg + 1) * a.per_block, a.h_tiles);
     const int64_t q_left = a.Q - q0;
     double* const dst = c.dst + (inner + c.radix * q0) * c.k_hat;
-    for (int64_t ht = hg * a.per_block; ht < ht1; ++ht) {
+    // this thread's kPackTileU values of h tile ht (pad past k)
+    const auto load = [&](int64_t ht, double (&v)[kPackTileU]) {
+      const int64_t h0 = ht << a.lg_th, k_left = c.k - h0;
+#pragma unroll
+      for (int u = 0; u < kPackTileU; ++u) {
+        const int y = (tid + u * kPackThreads) >> a.lg_tq;
+        v[u] = c.pad;
+        if (y < th && y < k_left) v[u] = c.src[base + c.kk[h0 + y]];
+      }
+    };
+    double v[kPackTileU], vn[kPackTileU];
+    if (row_in && ht0 < ht1) load(ht0, v);
+    for (int64_t ht = ht0; ht < ht1; ++ht) {
       const int64_t h0 = ht << a.lg_th;
       if (row_in) {
-        const int64_t k_left = c.k - h0;
-        double v[kPackTileU];
-#pragma unroll
-        for (int u = 0; u < kPackTileU; ++u) {
-          const int y = (tid + u * kPackThreads) >> a.lg_tq;
-          v[u] = c.pad;
-          if (y < th && y < k_left) v[u] = c.src[base + c.kk[h0 + y]];
-        }
 #pragma unroll
         for (int u = 0; u < kPackTileU; ++u) {
           const int y = (tid + u * kPackThreads) >> a.lg_tq;
           if (y < th) tile[rq * pitch + y] = v[u];
         }
+        if (ht + 1 < ht1) load(ht + 1, vn);  // in flight during the barrier and the write-out
       }
       __syncthreads();
       const int64_t h_left = c.k_hat - h0;
@@ -188,6 +197,8 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_rows_kernel(HwPackTiled 
         if (q < tq && q < q_left && y < h_left) dst[q * a.dq + h0 + y] = tile[q * pitch + y];
       }
       __syncthreads();
+#pragma unroll
+      for (int u = 0; u < kPackTileU; ++u) v[u] = vn[u];
     }
   }
 }
