@@ -482,9 +482,8 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   P.hw_tile = tile;
   const double tm = kHwTiles[tile].m, tn = kHwTiles[tile].n;
   const bool pk[2] = {!hv.acc[0].affine, !hv.acc[1].affine};
-  // An operand broadcast over the batch (its batch stride 0) is read from DRAM once.
-  const bool bcast[2] = {hv.batch_affine && e.b > 1 && hv.bstride[0] == 0,
-                         hv.batch_affine && e.b > 1 && hv.bstride[1] == 0};
+  // An operand shared by several batches is read from DRAM, and packed, once.
+  const double nb[2] = {dbl(hv.batches[0]), dbl(hv.batches[1])};
   const double rows[2] = {m, n};
   if (!affine && !resident) {
     const double V = dbl(e.vec_count);
@@ -494,18 +493,18 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const bool pack_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_PACK);
   double inputs = 0;
   for (int x = 0; x < 2; ++x) {
-    const double src = 8 * rows[x] * len_sum * (bcast[x] ? 1 : b);  // distinct source bytes
+    const double src = 8 * rows[x] * len_sum * nb[x];  // distinct source bytes
     inputs += src;
     if (!pk[x]) continue;
     // The tiled pack reads the source coalesced; the element-wise one reads along K, a 32-byte
     // sector per 8-byte element when the source's fastest index runs along the rows.
-    const bool tiled = hw_pack_tiled(e.pack_along_rows[x], e.pack_radix[x], e.b,
+    const bool tiled = hw_pack_tiled(e.pack_along_rows[x], e.pack_radix[x], hv.batches[x],
                                      x == 0 ? e.m : e.n);
     const double sector = (tiled || !e.pack_along_rows[x] ? 1.0 : 4.0) * src;
-    const double written = 8 * b * rows[x] * hat_sum;
+    const double written = 8 * nb[x] * rows[x] * hat_sum;
     const int32_t kern = tiled ? IMD_PERF_KERNEL_HW_PACK_ROWS : IMD_PERF_KERNEL_HW_PACK;
     double chain = 0;
-    const int64_t rb = e.b * (x == 0 ? e.m : e.n);
+    const int64_t rb = hv.batches[x] * (x == 0 ? e.m : e.n);
     if (S > 1) chain += dbl(S - 1) * grid_chain(cal, kern, rb * c16(L), 1);
     chain += grid_chain(cal, kern, rb * c16(last), 1);
     PerfPhase& ph = add_phase(&P, x == 0 ? IMD_PERF_PHASE_HW_PACK_A : IMD_PERF_PHASE_HW_PACK_B,
@@ -529,7 +528,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const double flop_time = sm90 ? kTileTime[tile] * flop : flop;
   double ab = 0;
   for (int x = 0; x < 2; ++x)
-    ab += pk[x] ? 8 * b * rows[x] * hat_sum : 8 * rows[x] * len_sum * (bcast[x] ? 1 : b);
+    ab += 8 * nb[x] * rows[x] * (pk[x] ? hat_sum : len_sum);
   const double csec = hv.acc[2].affine || hv.c_pair ? 1.0 : 4.0;  // c_pair: runs along C's fastest index
   const double c_rw = dbl(S) + dbl(S - 1) + (beta_read ? 1 : 0);
   const double cbytes = 8 * b * m * n * c_rw * csec;
@@ -541,8 +540,8 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   PerfPhase& g = add_phase(&P, IMD_PERF_PHASE_HW_GEMM, IMD_PERF_CLASS_HW_GEMM, S * chunks,
                            {dbl(S * chunks), flop_time, idle, bytes, affine ? 0.0 : flop, 1}, bytes,
                            flop, 3);
-  g.in_bytes = (pk[0] ? 0 : 8 * m * len_sum * (bcast[0] ? 1 : b)) +
-               (pk[1] ? 0 : 8 * n * len_sum * (bcast[1] ? 1 : b)) +
+  g.in_bytes = (pk[0] ? 0 : 8 * m * len_sum * nb[0]) +
+               (pk[1] ? 0 : 8 * n * len_sum * nb[1]) +
                (beta_read ? 8 * b * m * n : 0);
   g.roofline = !gemm_cal;
   P.inputs = inputs + (beta_read ? 8 * b * m * n : 0);

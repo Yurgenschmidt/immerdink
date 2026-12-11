@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 19 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 20 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -84,7 +84,10 @@ extern "C" {
                                       IMD_PERF_MARK_*;
                                   18: not in this library: kept for packing in pieces (issue 82);
                                   19: 16 and 17 in one library, nothing else new. A version of 19
-                                      does not mean that 18's functions exist */
+                                      does not mean that 18's functions exist;
+                                  20: IMD_HWGEMM may run a free index as a batch index (§6i.2):
+                                      m, n, b, the workspace and the launches reported for such
+                                      a call are those of the GEMMs that run. No new functions */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,

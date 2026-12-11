@@ -207,6 +207,15 @@
 (*                  labels in A and C, dense, in every label order.        *)
 (*  neg_hwgemm_order_stale / _k      EinsumPreserved / HwOrderExact        *)
 (*  neg_hwgemm_witness_order_i / _j  the rule fires for I and for J.       *)
+(*  pos_hwgemm_batch_first / _last   free labels as batch labels (HwBatch): *)
+(*                  the first / last candidate is always taken; B also with *)
+(*                  gaps, so that a pack is shared by the new batches.      *)
+(*  pos_hwgemm_batch_limit  GemmMax = 3, no candidate wanted: only a group  *)
+(*                  of 4 over the limit moves one.                          *)
+(*  neg_hwgemm_batch_resort_k / _read_lam / _ws_b   HwOrderExact /          *)
+(*                  EinsumPreserved / WorkspaceExact                        *)
+(*  neg_hwgemm_witness_batch_i / _j / _shared   a move of I, of J, and one  *)
+(*                  with a shared pack are reachable.                       *)
 (***************************************************************************)
 EXTENDS IndexMap
 
@@ -275,6 +284,11 @@ ExModes3  == {XDef, XDirect, XHwGemm}
 ExKappaN  == ExKappa \cup {ExK("HWGEMM", TRUE, 1)}
 \* A 4-byte element type for HWGEMM's pack regions (NOTES-HWGEMM §4.6, FP32).
 HwW4      == 4
+\* Free labels as batches: which candidate is taken (IndexMap HwPick).
+HwPickFirst(c) == IF c = 0 THEN 0 ELSE 1
+HwPickLast(c)  == c
+\* Dense, and the same with every second element (no unit stride: packed).
+ColGap(r) == {[p \in 1..r |-> 2^(p - 1)], [p \in 1..r |-> 2^p]}
 ExOrderN  == {[x EXCEPT !.mode = "HWGEMM"] : x \in ExOrder}
 
 -----------------------------------------------------------------------------
@@ -882,13 +896,38 @@ WOrdI(e) == D(T(0, <<1, 2, 3>>, <<2, 2, 2>>, <<1, 2, 4>>), T(0, <<3, 4>>, <<2, e
 \* first, p = 1, so the operand's order is taken for any m, and columns pair.
 WOrdP == D(T(0, <<1, 2, 3, 4>>, <<2, 2, 2, 2>>, <<1, 2, 4, 8>>), T(0, <<4, 5>>, <<2, 24>>, <<1, 2>>),
            T(100, <<1, 2, 3, 5>>, <<2, 2, 2, 24>>, <<1, 4, 2, 8>>))
-ASSUME Drop = "none" =>
+ASSUME Drop = "none" /\ HwPick(1) = 0 /\ GemmMax >= 24 =>
          LET h(e) == LowerTop(WOrdJ(e), "HWGEMM").hw
              r(e) == LowerTop(WOrdI(e), "HWGEMM").hw
              L == LowerTop(WOrdP, "HWGEMM")
          IN  /\ h(3).B.aff /\ ~h(3).C.aff /\ ~h(4).B.aff /\ h(4).C.aff
              /\ r(16).A.aff /\ ~r(16).C.aff /\ ~r(17).A.aff /\ r(17).C.aff
              /\ L.hw.B.aff /\ ~L.hw.C.aff /\ L.hwPair
+
+\* Free labels as batches, all at once: an old batch label 6; B = (4, 2, 3, 5, 6)
+\* is a plain matrix for each 5; K = (2, 3) lies the other way round in A, so A
+\* is packed, one copy for both values of 5. n = 4 > m = 2 sorts K by B; after
+\* the move n = 2, where step 8 would sort it by A.
+WBatch == D(T(0, <<3, 2, 1, 6>>, <<2, 2, 2, 2>>, <<1, 2, 4, 8>>),
+            T(0, <<4, 2, 3, 5, 6>>, <<2, 2, 2, 2, 2>>, <<1, 2, 4, 8, 16>>),
+            T(100, <<4, 1, 5, 6>>, <<2, 2, 2, 2>>, <<1, 2, 4, 8>>))
+ASSUME HwPick(1) = 1 /\ Drop \in {"none", "HwBatchResortK", "HwBatchReadLam", "HwBatchWsB"} =>
+         LET L == LowerTop(WBatch, "HWGEMM")  c == HwCells(WBatch) IN
+         /\ ~L.swap /\ <<L.b, L.m, L.n, L.k>> = <<4, 2, 2, 4>> /\ L.ord["L"] = <<6, 5>>
+         /\ (L.ord["K"] = <<2, 3>>) = (Drop # "HwBatchResortK")
+         /\ Drop # "HwBatchResortK" =>
+              /\ L.hw.B.aff /\ ~L.hw.A.aff /\ c["PB"] = 0
+              /\ (c["PA"] = 2 * 2 * 4) = (Drop # "HwBatchWsB") /\ Cardinality(DOMAIN L.hwA) = 16
+         /\ (L.contrib = Einsum(WBatch).bag) = (Drop # "HwBatchReadLam")
+
+\* The labellings of models batch_k and batch_resort_k, in place of Canon: A has
+\* rank 3, B rank 4, C rank 3; 4 and 5 are J, one of 1..3 is I, the other two are
+\* K. The smallest shape in which a move turns m < n into m >= n with two K labels.
+CanonBatch(sq) ==
+    /\ Len(sq) = 10 /\ sq[1] = 1 /\ sq[2] = 2 /\ sq[3] = 3
+    /\ LET B == {sq[p] : p \in 4..7}  C == {sq[p] : p \in 8..10} IN
+       /\ Cardinality(B) = 4 /\ Cardinality(C) = 3 /\ {4, 5} \subseteq B
+       /\ C = {4, 5} \cup ((1..3) \ B)
 
 -----------------------------------------------------------------------------
 (* IMD_HWGEMM negative models: each Drop's failure pinned to its witness   *)

@@ -2730,15 +2730,16 @@ def cert_design_text():
     return f"log2P OK; kappa/2 slack < 2^-20 at N=8 only for k <= {k_ok} (~2^{math.log2(k_ok):.1f})"
 
 
-def hw_workspace_regions(m, n, k, b, vec, pa, pb, slab=0):
+def hw_workspace_regions(m, n, k, b, vec, pa, pb, slab=0, ba=None, bb=None):
     """DESIGN §6i.2 / §6i.3: the IMD_HWGEMM workspace of a lowered m, n, k, b: [(name, offset,
     end)] and the total. vec: the scatter vectors are in the workspace (needed and not
     plan-resident); pa / pb: the GEMM's A / B is packed. slab: k_slab (0: none); the packs hold
-    one slab of L = min(ceil16(slab), k) columns rounded up to 16 (k-hat of one slab)."""
+    one slab of L = min(ceil16(slab), k) columns rounded up to 16 (k-hat of one slab). ba / bb: the
+    distinct batches of A / B, which a pack holds (default: all b)."""
     L = k if slab <= 0 else min(align_up(slab, 16), k)
     sizes = [("vec", 8 * (2 * m + 2 * n + 2 * k + 3 * b) if vec else 0),
-             ("PA", 8 * b * m * align_up(L, 16) if pa else 0),
-             ("PB", 8 * b * n * align_up(L, 16) if pb else 0)]
+             ("PA", 8 * (ba or b) * m * align_up(L, 16) if pa else 0),
+             ("PB", 8 * (bb or b) * n * align_up(L, 16) if pb else 0)]
     regs, off = [], 0
     for name, nb in sizes:
         if nb:
@@ -2785,7 +2786,11 @@ def cert_hw_workspace():
     #  k_slab 32: PA 8*5*32 = 1280 at 2048 (a multiple of 256); total 3328
     #  (40, 30, 500, b 2), no vectors, both packed, k_slab 64: PA 8*2*40*64 = 40960 at 0;
     #   PB 8*2*30*64 = 30720 at 40960; total 71680
-    worked = [((5, 6, 100, 1, True, True, False, 0), 6656, [("vec", 0, 1800), ("PA", 2048, 6528)]),
+    #  (64, 64, 64, b 6), vectors, A packed with 2 distinct batches:
+    #   vec 8 (3 * 128 + 18) = 3216 -> 3328; PA 8*2*64*64 = 65536; total 68864
+    worked = [((64, 64, 64, 6, True, True, False, 0, 2), 68864,
+               [("vec", 0, 3216), ("PA", 3328, 68864)]),
+              ((5, 6, 100, 1, True, True, False, 0), 6656, [("vec", 0, 1800), ("PA", 2048, 6528)]),
               ((5, 6, 100, 1, True, True, False, 32), 3328, [("vec", 0, 1800), ("PA", 2048, 3328)]),
               ((40, 30, 500, 2, False, True, True, 64), 71680,
                [("PA", 0, 40960), ("PB", 40960, 71680)])]
