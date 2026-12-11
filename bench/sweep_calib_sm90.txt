@@ -67,3 +67,13 @@ h_f58    | abc,dbc->ad | a=672,b=480,c=512,d=64 | packed | 8 | --reps 50 --phase
 h_f59    | abc,dec->daeb | a=42,b=978,c=2244,d=42,e=978 | imd | 8 | --reps 50 --phase-reps 10 --max-seconds 1
 h_f60    | abc,dec->abde | a=32,b=489,c=1122,d=480,e=489 | imd | 6 | --reps 50 --phase-reps 10 --max-seconds 1
 h_f61    | abc,dec->adbe | a=32,b=489,c=1122,d=480,e=489 | imd | 6 | --reps 50 --phase-reps 10 --max-seconds 1
+# v1.23 (DESIGN §6c.12): DRAM-bound skinny GEMMs (n = 64, m k ~ 0.6e9 to 1.1e9, packed A) for the K4 mma.sync classes'
+# DRAM rate on H100 / H200. Without them the fit saw no K4 phase past 1.5e9 bytes and priced such GEMMs 1.3x (eval
+# analysis/20261211-optimizer-study, scripts/k4_coverage.py). Shapes disjoint from the hold-out's h_v00..h_v52.
+h_f62    | ab,cb->ac | a=12000,b=90112,c=64 | packed | 8,14 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
+h_f63    | ab,cb->ac | a=50000,b=21504,c=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
+h_f64    | ab,cb->ac | a=100000,b=10752,c=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
+h_f65    | ab,cb->ac | a=6000,b=180224,c=64 | packed | 8,14 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
+h_f66    | ab,cb->ac | a=3000,b=327680,c=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
+h_f67    | ab,cb->ac | a=24000,b=24576,c=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1
+h_f68    | abc,dac->bd | a=64,b=32760,c=512,d=64 | packed | 8 | --reps 50 --phase-reps 10 --max-seconds 1 --pack A --reuse 1

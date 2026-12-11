@@ -127,6 +127,30 @@ class Sm90Fit(unittest.TestCase):
         self.assertFalse(pf.hopper_records([{"device_cc": 90}, {"device_cc": 89}]))
         self.assertFalse(pf.hopper_records([{"device_cc": 89}]))
 
+    def test_k4_rate_grid(self):
+        """v1.23: the K4 DRAM-rate grid ends at max(2 TB/s, the card's peak): unchanged at or below 2 TB/s."""
+        old = [0.0] + [1.0 / bw for bw in np.geomspace(100e9, 2000e9, 61)]
+        self.assertEqual(pf.k4_rate_grid(), old)
+        self.assertEqual(pf.k4_rate_grid(1008e9), old)  # RTX 4090
+        g = pf.k4_rate_grid(3.35e12)  # H100
+        self.assertEqual((len(g), g[0]), (62, 0.0))
+        self.assertAlmostEqual(1.0 / g[-1] / 3.35e12, 1.0, places=12)
+        self.assertAlmostEqual(1.0 / g[1] / 100e9, 1.0, places=12)
+
+    def test_k4_fit_reaches_past_2_tbs(self):
+        """A DRAM-bound K4 class measured at 2.5 TB/s fits 2.5 TB/s with the H100 grid, the 2 TB/s cap without it."""
+        rng = np.random.default_rng(1)
+        n = 24  # half compute-bound (many rounds, few bytes), half DRAM-bound, as in a sweep
+        X = np.zeros((n, 3))
+        X[:, 0] = np.r_[rng.uniform(500, 2000, n // 2), rng.uniform(1, 50, n // 2)]       # rounds
+        X[:, 1] = np.r_[rng.uniform(1e8, 1e9, n // 2), rng.uniform(1e9, 1.5e10, n // 2)]  # DRAM bytes (byte_col 1)
+        X[:, 2] = rng.uniform(1e6, 1e8, n)                                                # a mac term
+        t = np.maximum(X[:, 0] * 2e-6 + X[:, 2] * 1e-12, X[:, 1] / 2.5e12)
+        th, _ = pf.fit_k4(X, t, 1, pf.k4_rate_grid(3.35e12))
+        self.assertAlmostEqual(1.0 / th[1] / 2.5e12, 1.0, delta=0.03)
+        th0, _ = pf.fit_k4(X, t, 1)
+        self.assertAlmostEqual(1.0 / th0[1] / 2.0e12, 1.0, places=9)
+
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()

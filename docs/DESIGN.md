@@ -3363,7 +3363,8 @@ candidate by appended fields (`struct_size`, `candidate_size`), not by changing 
   `imd_perf_predict` through `host.py` (no feature formula in Python). Per class, θ minimizes
   the relative error `Σ ((θ·x − t)/t)²` over that class's measured phases, subject to θ ≥ 0
   (exact NNLS by enumerating the active sets of ≤ 5 parameters); for K4, a scan over the DRAM
-  rate (bandwidths 0.1–2 TB/s, or none): the round model is fitted on the phases the DRAM term
+  rate (bandwidths 0.1 TB/s to max(2 TB/s, the card's peak DRAM bandwidth), or none; **[v1.23]** the grid ended at
+  2 TB/s on every card, which priced an H100's streaming GEMMs at 2.5 TB/s 1.3x): the round model is fitted on the phases the DRAM term
   does not explain, and the rate with the smallest relative error of the max wins; around it a
   scan of the effective L2 (0–1 × the recorded L2 size) keeps the fraction with the smallest K4
   error. Features are computed under a seed calibration of the measured device (the records'
@@ -7464,3 +7465,11 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Also in host API 22 (its layout not yet released): §6c.13 the DRAM floor, key `l2_physical_bytes`,
   `imd_perf_calib_t.l2_physical_bytes` (3872 to 3880 bytes), `imd_perf_t.floor_s` (2000 to 2008 bytes),
   `Prediction.floor_s`; set in the four shipped tables. Without the key predictions are bit-identical.
+- Also later, no library change: `bench/perf_fit.py` scans the K4 DRAM rate up to max(2 TB/s, the seed's
+  `peak_dram_bytes_per_s`) (`k4_rate_grid`; cards at or below 2 TB/s keep the old grid), and
+  `bench/sweep_calib_sm90.txt` gains seven DRAM-bound skinny GEMMs (h_f62 to h_f68). Reason: on the H100 user-table
+  check (inferno 16960475 / 16960484) the K4 mma.sync phases of the hold-out's skinny packed GEMMs (n = 64, about
+  1e10 bytes) were priced 1.30x (the shipped table: 0.585x); no fit case moved more than 1.5e9 bytes, and the rate
+  fitted to the grid's 2 TB/s cap once such cases were added. With both, a two-fold split of those cases gave
+  held-out median / p90 |error| 5.6-7.0 / 13.7-14.6 % (from 13.1 / 41.4 %), rate 2.5 TB/s; other calls unchanged
+  (eval analysis/20261211-optimizer-study/scripts/k4_coverage.py).

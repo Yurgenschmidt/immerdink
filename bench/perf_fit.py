@@ -496,9 +496,18 @@ def k4_round_monotone(cls_names, used):
     return T
 
 
+def k4_rate_grid(peak=0.0):
+    """The candidate K4 DRAM rates (s per byte): none, or 61 bandwidths from 100 GB/s to
+    max(2 TB/s, peak), peak = the card's peak DRAM bandwidth (bytes/s; 0: unknown). v1.23
+    (DESIGN §6c.12): the grid used to end at 2 TB/s on every card, so on an H100 / H200
+    (3.35 / 4.8 TB/s) a sweep with DRAM-bound GEMMs fitted the cap, and streaming GEMMs that
+    reach 2.5 TB/s were priced 1.3x. Cards with a peak at or below 2 TB/s keep the old grid."""
+    return [0.0] + [1.0 / bw for bw in np.geomspace(100e9, max(2000e9, peak), 61)]
+
+
 def fit_k4(X, t, byte_col, rates=None, T=None):
-    """max(round model, DRAM term) (a roofline): for each candidate DRAM rate (bandwidths from
-    100 GB/s to 2 TB/s, or none) the round model is fitted (NNLS, relative) on the phases the
+    """max(round model, DRAM term) (a roofline): for each candidate DRAM rate (k4_rate_grid;
+    default: the grid of a card at or below 2 TB/s) the round model is fitted (NNLS, relative) on the phases the
     DRAM term does not explain (its time below 90 % of the measured), and the rate with the
     smallest total relative error of the max is kept. T (k4_round_monotone): fit in d with
     theta = T d."""
@@ -509,7 +518,7 @@ def fit_k4(X, t, byte_col, rates=None, T=None):
     xb = X[:, byte_col]
     best, best_err = None, float("inf")
     if rates is None:
-        rates = [0.0] + [1.0 / bw for bw in np.geomspace(100e9, 2000e9, 61)]
+        rates = k4_rate_grid()
     for rate in rates:
         sel = rate * xb < 0.9 * t
         if sel.sum() < len(comp):
@@ -570,9 +579,10 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
     params = {}
     report = []
     shared = None
+    grid = k4_rate_grid(float(seed.meta.get("peak_dram_bytes_per_s", 0) or 0) if seed is not None else 0.0)
     if k4_shared_dram:  # one DRAM rate for the four K4 configurations: the best total
         best = None
-        for rate in [0.0] + [1.0 / bw for bw in np.geomspace(100e9, 2000e9, 61)]:
+        for rate in grid:
             tot = 0.0
             for cls in host.PERF_CLASSES[4:8]:
                 data = rows.get(cls, [])
@@ -604,7 +614,7 @@ def fit(samples, seed, lib=None, verbose=True, worst=0, k4_shared_dram=False, fr
             X[:, j] = 0.0  # a dropped feature: its parameter fits to 0
         kl_full = None
         if is_k4(cls):
-            theta = fit_k4(X, t, used.index(K4_BYTE), None if shared is None else [shared],
+            theta = fit_k4(X, t, used.index(K4_BYTE), grid if shared is None else [shared],
                            k4_round_monotone(names[cls], used))[0]
         elif cls == "kl" and kl_chain:
             Xf = np.array([d[0] for d in data])
