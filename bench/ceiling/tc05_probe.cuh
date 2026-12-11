@@ -6,20 +6,26 @@
 //
 //   tc05_peak:N   one CTA per SM, warp 4 issues tcgen05.mma.cta_group::1.kind::i8 M128 x N x K32 over operands that were loaded
 //                 into shared memory ONCE with ordinary loads (no TMA, no L2 traffic in the loop): the tensor pipe and its
-//                 shared-memory reads alone. Predicted fraction of 16384 ops/clk/SM: min(1, 128 / ((128 + N) * 32 / (N / 8)))
+//                 shared-memory reads alone. One MMA takes 2 x 128 x N x 32 / 16384 = N / 2 clocks at full rate and reads
+//                 (128 + N) x 32 bytes, so the predicted fraction of 16384 ops/clk/SM is min(1, 128 / ((128 + N) x 32 / (N / 2)))
 //                 = 1.00 (N 256, 128), 0.67 (N 64) if the MMA reads shared memory through a 128 B/clk port.
-//   tc05_ld       warps 0-3 loop tcgen05.ld.32x32b.x32 + tcgen05.wait::ld on a TMEM region nothing writes: TMEM read bandwidth
-//                 (B/clk/SM). The model's only figure is a 16 TB/s hint (low reliability); v0's epilogue needs 32 B/clk at k 1024.
+//   tc05_ld       warps 0-3 loop four tcgen05.ld.32x32b.x32 (columns 256-383) and one tcgen05.wait::ld, with a cheap fold, on a
+//                 TMEM region nothing writes: TMEM read bandwidth (B/clk/SM). The model's only figure is a 16 TB/s hint (low
+//                 reliability); v0's epilogue needs 32 B/clk at k 1024.
+//   tc05_ldv0     v0's epilogue pattern instead: one .x32 load, wait, then a fold of ALU work per value. Not a bandwidth: the
+//                 rate v0's own loop structure allows (load latency + work, one warp per sub-partition).
 //   tc05_both:N   tc05_peak:N and, at the same time in warps 0-3 on other TMEM columns, the tc05_ld loop until the MMAs finish:
-//                 does reading TMEM slow the tensor pipe (and the reverse)?
+//                 does reading TMEM slow the tensor pipe (and the reverse)? (Warp 0 shares a sub-partition with the MMA
+//                 issuer, warp 4; the load rate is the sum over the four warps.)
 //
 // Rates are per SM per clock, from clock64() in each CTA (start and end of its loop), so they do not depend on the clock the card
 // holds; the record also carries the wall-clock rate. The accumulators of CTA 0 are checked exactly: A and B hold -1, 0, 1, so
 // after `iters` rounds every element is iters x (A B^T) with no int32 overflow.
 //
 // Safety (spec/TmemAlloc.tla): a cluster of one, one CTA per SM (the dynamic shared memory request leaves room for one), all 512
-// TMEM columns allocated by one warp and freed before exit; no wait on another SM while TMEM is held. Run these in their own
-// process, with no other tcgen05 user on the GPU.
+// TMEM columns allocated by one warp and freed before exit; no wait on another SM while TMEM is held. Its waits are unbounded:
+// run each probe in its own process (one variant per imd_ceiling call) under a wall-clock timeout, with no other tcgen05 user
+// on the GPU. They are not in imd_ceiling's default list for that reason.
 //
 // The MMA setup (shared-memory layouts, descriptors, TiledMMA) follows CUTLASS 4.8 examples/cute/tutorial/blackwell/01_mma_sm100.cu
 // (BSD-3-Clause, NVIDIA); the loop structure, the TMEM load probe and the checks are ours.
@@ -35,10 +41,11 @@
 namespace imd_ceil_sm100 {
 using namespace cute;
 
-enum Mode : int { kMma = 1, kLd = 2, kBoth = 3 };
+enum Mode : int { kMma = 1, kLd = 2, kBoth = 3, kLdV0 = 6 };   // kLdV0 = kLd | 4: the v0-pattern load loop
 constexpr int kThreads = 160;        // warps 0-3: TMEM loads (lanes 32w .. 32w + 31) and the readback; warp 4: allocation and MMA issue
 constexpr int kTileK = 128;          // one 128-byte swizzle atom of int8: four MMAs of K 32 per round
-constexpr int kLdColumn = 256;       // the load probe reads columns 256-287; the accumulator uses 0 .. N-1 (N <= 256)
+constexpr int kLdColumn = 256;       // the load probe reads columns 256-383; the accumulator uses 0 .. N-1 (N <= 256)
+constexpr int kCycSlots = 9;         // per CTA: [0] MMA cycles; [1 + 2w] loads done by warp w, [2 + 2w] its cycles
 constexpr int kSmemRequest = 160 * 1024;  // more than half of an SM's 228 KB: one CTA per SM
 
 template <int N>
@@ -61,10 +68,33 @@ struct Cfg {
 
 struct Out {
   int32_t* D;                         // 128 x N accumulators of CTA 0, row-major
-  long long* cyc;                     // per CTA: [0] MMA loop cycles (issue to completion), [1] load loop cycles, [2] loads done
+  long long* cyc;                     // per CTA, kCycSlots: [0] MMA loop cycles (issue to completion), per load warp w: [1 + 2w]
+                                      // .x32 loads done, [2 + 2w] its loop cycles
   uint32_t* sink;                     // per thread of the load warps: a fold of the loaded values (keeps the loads alive)
 };
 
+#define IMD_TC05_LD32(R, ADDR)                                                                                                \
+  asm volatile(                                                                                                               \
+      "tcgen05.ld.sync.aligned.32x32b.x32.b32 {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "         \
+      "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];\n"                               \
+      : "=r"(R[0]), "=r"(R[1]), "=r"(R[2]), "=r"(R[3]), "=r"(R[4]), "=r"(R[5]), "=r"(R[6]), "=r"(R[7]), "=r"(R[8]), "=r"(R[9]),  \
+        "=r"(R[10]), "=r"(R[11]), "=r"(R[12]), "=r"(R[13]), "=r"(R[14]), "=r"(R[15]), "=r"(R[16]), "=r"(R[17]), "=r"(R[18]),     \
+        "=r"(R[19]), "=r"(R[20]), "=r"(R[21]), "=r"(R[22]), "=r"(R[23]), "=r"(R[24]), "=r"(R[25]), "=r"(R[26]), "=r"(R[27]),     \
+        "=r"(R[28]), "=r"(R[29]), "=r"(R[30]), "=r"(R[31])                                                                      \
+      : "r"(ADDR))
+
+// Bandwidth form: four .x32 loads (128 columns) in flight, one wait, a fold that costs two operations per load. Counts 4 loads.
+__device__ __forceinline__ uint32_t ld128_cheap(uint32_t taddr) {
+  uint32_t a[32], b[32], c[32], d[32];
+  IMD_TC05_LD32(a, taddr);
+  IMD_TC05_LD32(b, taddr + 32u);
+  IMD_TC05_LD32(c, taddr + 64u);
+  IMD_TC05_LD32(d, taddr + 96u);
+  asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
+  return (a[0] ^ a[31]) + (b[0] ^ b[31]) + (c[0] ^ c[31]) + (d[0] ^ d[31]);
+}
+
+// v0's pattern: one load, wait, then ALU work on every value (as v0's fold). Counts 1 load.
 __device__ __forceinline__ uint32_t ld32_fold(uint32_t taddr) {
   uint32_t r[32];
   asm volatile(
@@ -133,25 +163,27 @@ __global__ void __launch_bounds__(kThreads, 1) k_tc05_probe(const int8_t* gA, co
     cute::wait_barrier(s.bar, 0);
     const long long t1 = clock64();
     if (cute::elect_one_sync()) {
-      out.cyc[3 * blockIdx.x + 0] = t1 - t0;
+      out.cyc[kCycSlots * blockIdx.x + 0] = t1 - t0;
       atomicExch(&s.done, 1);
     }
   }
   if (warp < 4 && (mode & kLd)) {
     const uint32_t taddr = tmem + (uint32_t(warp * 32) << 16) + uint32_t(kLdColumn);
     uint32_t f = 0;
-    long long n = 0;
+    long long n = 0;   // .x32 loads done by this warp
     const long long t0 = clock64();
-    if (mode == kLd) {
-      for (; n < ld_iters; ++n) f += ld32_fold(taddr);
+    if (mode == kLdV0) {
+      for (int i = 0; i < ld_iters; ++i, ++n) f += ld32_fold(taddr);
+    } else if (mode == kLd) {
+      for (int i = 0; i < ld_iters; ++i, n += 4) f += ld128_cheap(taddr);
     } else {
-      while (!*reinterpret_cast<volatile int*>(&s.done)) { f += ld32_fold(taddr); ++n; }
+      while (!*reinterpret_cast<volatile int*>(&s.done)) { f += ld128_cheap(taddr); n += 4; }
     }
     const long long t1 = clock64();
     out.sink[blockIdx.x * 128 + threadIdx.x] = f;
-    if (threadIdx.x == 0) {
-      out.cyc[3 * blockIdx.x + 1] = t1 - t0;
-      out.cyc[3 * blockIdx.x + 2] = n;
+    if (threadIdx.x % 32 == 0) {
+      out.cyc[kCycSlots * blockIdx.x + 1 + 2 * warp] = n;
+      out.cyc[kCycSlots * blockIdx.x + 2 + 2 * warp] = t1 - t0;
     }
   }
   if (mode & kMma) {

@@ -13,8 +13,13 @@
 //                   TILE = e.g. 128x256x128, CLUSTER = e.g. 1x2x1, SCHED = coop | ping
 //   sm100:SCHED:TILE:CLUSTER    stock CUTLASS 4.x sm100 GEMM (tcgen05 + TMA), only when built for sm_100a (IMD_CEIL_SM100);
 //                   SCHED = 1sm | 2sm, TILE = the MMA tile (e.g. 128x256x128, 256x256x128), CLUSTER = e.g. 1x1, 2x1, 4x1, 2x2
-//   tc05_peak:N, tc05_ld, tc05_both:N   tcgen05 probes (sm_100a only; bench/ceiling/tc05_probe.cuh): the tensor pipe from shared
-//                   memory without TMA, TMEM load bandwidth, and both at once; rates per SM per clock (shape-independent)
+//   tc05_peak:N, tc05_ld, tc05_ldv0, tc05_both:N   tcgen05 probes (sm_100a only; bench/ceiling/tc05_probe.cuh): the tensor pipe
+//                   from shared memory without TMA, TMEM load bandwidth (and v0's load pattern), and both at once; rates per SM
+//                   per clock (shape-independent). Never in the default list: their waits are unbounded, so run each one alone
+//                   in its own process under a timeout. --tc-iters (MMA rounds, default 20000), --ld-iters (load rounds, 50000)
+//   tma_l2          (sm_100a only; bench/ceiling/tma_l2_probe.cuh) v0's operand stream through TMA with no MMA, at each shape:
+//                   L2 -> SM bandwidth for that pattern, and the K4 rate it allows (l2_cap_tops = bytes/s / 0.00586 B per op).
+//                   Also not in the default list (an mbarrier wait on a failed load does not return): one per process
 //   default list: mma_peak, cublaslt, sm80:128x256, sm80:128x128, and on Hopper builds four hopper variants; on B200 builds
 //                 the probes and the sm100 GEMMs of plan-v2 §5.2 (ceil.tc) instead of the Hopper ones
 //
@@ -57,6 +62,7 @@
 #endif
 #ifdef IMD_CEIL_SM100
 #include "tc05_probe.cuh"
+#include "tma_l2_probe.cuh"
 #endif
 
 #define CU(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw Fail(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
@@ -503,17 +509,31 @@ static void run_tc05_n(const std::string& name, int mode, const Opt& o, int sms,
   std::vector<int8_t> hA(128 * T::kTileK), hB(size_t(N) * T::kTileK);
   for (int i = 0; i < 128; ++i) for (int k = 0; k < T::kTileK; ++k) hA[i * T::kTileK + k] = int8_t(int(mix((1ull << 56) ^ (uint64_t(i) << 24) ^ k) % 3u) - 1);
   for (int j = 0; j < N; ++j) for (int k = 0; k < T::kTileK; ++k) hB[j * T::kTileK + k] = int8_t(int(mix((2ull << 56) ^ (uint64_t(j) << 24) ^ k) % 3u) - 1);
-  Buf A(hA.size()), B(hB.size()), D(size_t(128) * N * 4), cyc(size_t(sms) * 3 * 8), sink(size_t(sms) * 128 * 4);
+  Buf A(hA.size()), B(hB.size()), D(size_t(128) * N * 4), cyc(size_t(sms) * T::kCycSlots * 8), sink(size_t(sms) * 128 * 4);
   CU(cudaMemcpy(A.p, hA.data(), hA.size(), cudaMemcpyHostToDevice));
   CU(cudaMemcpy(B.p, hB.data(), hB.size(), cudaMemcpyHostToDevice));
   auto* fn = &T::k_tc05_probe<N>;
   CU(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, T::kSmemRequest));
+  int per_sm = 0;
+  CU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, T::kThreads, T::kSmemRequest));
+  if (per_sm != 1) throw Fail("tcgen05 probe: " + std::to_string(per_sm) + " CTAs per SM, the probe needs exactly 1");
   T::Out out{D.as<int32_t>(), static_cast<long long*>(cyc.p), static_cast<uint32_t*>(sink.p)};
-  auto launch = [&] {
-    CU(cudaMemset(cyc.p, 0, cyc.bytes));
-    fn<<<sms, T::kThreads, T::kSmemRequest>>>(A.as<int8_t>(), B.as<int8_t>(), out, iters, ld_iters, mode);
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeClusterDimension;   // a cluster of one, explicitly (as the CUTLASS tutorial launches it)
+  attr[0].val.clusterDim.x = 1, attr[0].val.clusterDim.y = 1, attr[0].val.clusterDim.z = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(unsigned(sms));
+  cfg.blockDim = dim3(T::kThreads);
+  cfg.dynamicSmemBytes = T::kSmemRequest;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  const int8_t* pA = A.as<int8_t>();
+  const int8_t* pB = B.as<int8_t>();
+  auto launch = [&] {   // the counters are cleared by the caller, outside any timed window
+    CU(cudaLaunchKernelEx(&cfg, fn, pA, pB, out, iters, ld_iters, mode));
     CU(cudaGetLastError());
   };
+  CU(cudaMemset(cyc.p, 0, cyc.bytes));
   launch();
   CU(cudaDeviceSynchronize());
   cudaEvent_t e0, e1;
@@ -521,8 +541,11 @@ static void run_tc05_n(const std::string& name, int mode, const Opt& o, int sms,
   CU(cudaEventCreate(&e1));
   std::vector<double> t, mma_rate, ld_rate;
   const int reps = std::max(3, std::min(o.reps, 10));
-  std::vector<long long> hc(size_t(sms) * 3);
+  std::vector<long long> hc(size_t(sms) * T::kCycSlots);
   for (int r = 0; r < reps; ++r) {
+    CU(cudaMemset(cyc.p, 0, cyc.bytes));
+    if (r == reps - 1) CU(cudaMemset(D.p, 0xff, D.bytes));   // the checked accumulators come from the last launch
+    CU(cudaDeviceSynchronize());
     CU(cudaEventRecord(e0));
     launch();
     CU(cudaEventRecord(e1));
@@ -532,14 +555,19 @@ static void run_tc05_n(const std::string& name, int mode, const Opt& o, int sms,
     t.push_back(ms * 1e-3);
     CU(cudaMemcpy(hc.data(), cyc.p, hc.size() * 8, cudaMemcpyDeviceToHost));
     for (int b = 0; b < sms; ++b) {
-      if ((mode & T::kMma) && hc[3 * b] > 0) mma_rate.push_back(2.0 * 128 * N * T::kTileK * double(iters) / double(hc[3 * b]));
-      if ((mode & T::kLd) && hc[3 * b + 1] > 0) ld_rate.push_back(4.0 * 32 * 32 * 4 * double(hc[3 * b + 2]) / double(hc[3 * b + 1]));
+      const long long* c = &hc[size_t(b) * T::kCycSlots];
+      if ((mode & T::kMma) && c[0] > 0) mma_rate.push_back(2.0 * 128 * N * T::kTileK * double(iters) / double(c[0]));
+      if (mode & T::kLd) {   // bytes of all four warps over the longest warp's span; one .x32 load = 32 lanes x 32 columns x 4 B
+        long long loads = 0, span = 0;
+        for (int w = 0; w < 4; ++w) loads += c[1 + 2 * w], span = std::max(span, c[2 + 2 * w]);
+        if (span > 0) ld_rate.push_back(32.0 * 32 * 4 * double(loads) / double(span));
+      }
     }
   }
   cudaEventDestroy(e0);
   cudaEventDestroy(e1);
   Rec rec;
-  rec.s("method", "ceiling").s("variant", name).i("n_tile", N).i("iters", iters).i("ld_iters", mode == T::kLd ? ld_iters : 0)
+  rec.s("method", "ceiling").s("variant", name).i("n_tile", N).i("iters", iters).i("ld_iters", (mode & T::kLd) && mode != T::kBoth ? ld_iters : 0)
       .i("ctas", sms).i("reps", reps).n("median_s", median(t));
   if (mode & T::kMma) {
     rec.n("tops", 2.0 * 128 * N * T::kTileK * double(iters) * sms / median(t) / 1e12);
@@ -560,12 +588,71 @@ static void run_tc05_n(const std::string& name, int mode, const Opt& o, int sms,
   rec.s("status", "ok");
   emit(rec);
 }
+static void run_tma_l2(const Problem& P, const Opt& o, int sms) {
+  namespace T = imd_ceil_sm100;
+  if (P.batch != 1 || P.m % T::kTmaBM || P.n % T::kTmaBN || P.k % T::kTmaBK)
+    throw Fail("skipped: tma_l2 needs batch 1, m % 128, n % 256, k % 128 == 0");
+  Buf A(size_t(P.m) * P.k), B(size_t(P.n) * P.k), cyc(size_t(sms) * 2 * 8), sink(size_t(sms) * 4);
+  CU(cudaMemset(A.p, 1, A.bytes));
+  CU(cudaMemset(B.p, 2, B.bytes));
+  CUtensorMap ta, tb;
+  if (T::encode_operand_map(&ta, A.p, uint64_t(P.m), uint64_t(P.k), T::kTmaBM) != CUDA_SUCCESS ||
+      T::encode_operand_map(&tb, B.p, uint64_t(P.n), uint64_t(P.k), T::kTmaBN) != CUDA_SUCCESS)
+    throw Fail("tma_l2: cuTensorMapEncodeTiled failed (not launched)");
+  auto* fn = &T::k_tma_l2;
+  CU(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, T::kTmaSmemRequest));
+  int per_sm = 0;
+  CU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fn, 64, T::kTmaSmemRequest));
+  if (per_sm != 1) throw Fail("tma_l2: " + std::to_string(per_sm) + " CTAs per SM, the probe needs exactly 1 (v0's footprint)");
+  const int tm = int(P.m / T::kTmaBM), tn = int(P.n / T::kTmaBN), kt = int(P.k / T::kTmaBK);
+  auto launch = [&] {
+    fn<<<sms, 64, T::kTmaSmemRequest>>>(ta, tb, tm, tn, kt, static_cast<uint32_t*>(sink.p), static_cast<long long*>(cyc.p));
+    CU(cudaGetLastError());
+  };
+  launch();
+  CU(cudaDeviceSynchronize());
+  cudaEvent_t e0, e1;
+  CU(cudaEventCreate(&e0));
+  CU(cudaEventCreate(&e1));
+  std::vector<double> t, per_clk;
+  std::vector<long long> hc(size_t(sms) * 2);
+  const double bytes = double(tm) * tn * kt * T::kTmaStageBytes;
+  for (int r = 0; r < std::max(3, o.reps); ++r) {
+    CU(cudaMemset(cyc.p, 0, cyc.bytes));
+    CU(cudaDeviceSynchronize());
+    CU(cudaEventRecord(e0));
+    launch();
+    CU(cudaEventRecord(e1));
+    CU(cudaEventSynchronize(e1));
+    float ms = 0;
+    CU(cudaEventElapsedTime(&ms, e0, e1));
+    t.push_back(ms * 1e-3);
+    CU(cudaMemcpy(hc.data(), cyc.p, hc.size() * 8, cudaMemcpyDeviceToHost));
+    for (int b = 0; b < sms; ++b)
+      if (hc[2 * b] > 0) per_clk.push_back(double(hc[2 * b + 1] - 1) * T::kTmaStageBytes / double(hc[2 * b]));
+    double total = 0;
+    for (double x : t) total += x;
+    if (t.size() >= 3 && total > o.max_seconds) break;
+  }
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  const double med = median(t);
+  const double bpo = double(T::kTmaBM + T::kTmaBN) / (2.0 * T::kTmaBM * T::kTmaBN);   // 0.00586 operand bytes per INT8 op
+  Rec rec;
+  rec.s("method", "ceiling").s("variant", "tma_l2").i("m", P.m).i("n", P.n).i("k", P.k).i("ctas", sms).i("reps", (long long)t.size());
+  rec.n("median_s", med).n("spread_pct", 100.0 * (*std::max_element(t.begin(), t.end()) - *std::min_element(t.begin(), t.end())) / med);
+  rec.n("bytes", bytes).n("tb_per_s", bytes / med / 1e12).n("l2_cap_tops", bytes / med / bpo / 1e12);
+  if (!per_clk.empty()) rec.n("bytes_per_clk_sm", median(per_clk));
+  rec.s("status", "ok");
+  emit(rec);
+}
 static void run_tc05(const std::string& v, const Opt& o, int sms, const std::map<std::string, std::string>& a) {
   namespace T = imd_ceil_sm100;
   const int iters = a.count("tc-iters") ? std::stoi(a.at("tc-iters")) : 20000;
   const int ld_iters = a.count("ld-iters") ? std::stoi(a.at("ld-iters")) : 50000;
   int mode = 0, n = 256;
   if (v == "tc05_ld") mode = T::kLd;
+  else if (v == "tc05_ldv0") mode = T::kLdV0;
   else if (v.rfind("tc05_peak:", 0) == 0) { mode = T::kMma; n = std::stoi(v.substr(10)); }
   else if (v.rfind("tc05_both:", 0) == 0) { mode = T::kBoth; n = std::stoi(v.substr(10)); }
   else throw Fail("skipped: unknown tcgen05 probe " + v);
@@ -602,8 +689,8 @@ int main(int argc, char** argv) {
       v += ",hopper:128x256x128:1x2x1:coop,hopper:128x128x128:2x1x1:coop,hopper:128x128x128:1x1x1:ping,hopper:128x256x128:1x1x1:coop";
 #endif
 #ifdef IMD_CEIL_SM100
-      v += ",tc05_peak:256,tc05_peak:128,tc05_peak:64,tc05_ld,tc05_both:256,sm100:1sm:128x256x128:1x1,sm100:1sm:128x256x128:1x2,"
-           "sm100:2sm:256x256x128:2x1,sm100:2sm:256x256x128:4x1,sm100:2sm:256x256x128:2x2";
+      v += ",sm100:1sm:128x256x128:1x1,sm100:1sm:128x256x128:1x2,sm100:2sm:256x256x128:2x1,sm100:2sm:256x256x128:4x1,"
+           "sm100:2sm:256x256x128:2x2";   // not the tc05_* probes: one per process (tc05_probe.cuh)
 #endif
     }
     std::stringstream ss(v);
@@ -665,6 +752,15 @@ int main(int argc, char** argv) {
           pr = it->second(P, ops);
 #else
           throw Fail("skipped: built without Hopper support (needs sm_90a)");
+#endif
+        } else if (v == "tma_l2") {
+#ifdef IMD_CEIL_SM100
+          if (prop.major != 10 || prop.minor != 0) throw Fail("skipped: tma_l2 needs compute capability 10.0");
+          run_tma_l2(P, o, g_sms);
+          cudaDeviceSynchronize();
+          continue;
+#else
+          throw Fail("skipped: built without B200 support (needs sm_100a)");
 #endif
         } else if (v.rfind("sm100:", 0) == 0) {
 #ifdef IMD_CEIL_SM100
