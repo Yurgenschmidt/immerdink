@@ -667,6 +667,10 @@ struct Options {
   // method duel's duel-b record both sides' times of every interleaved pair ("pair_t_a", "pair_t_b"), so the analyzer can
   // compute a paired interval (bench/campaign/stats.py) instead of trusting a median.
   bool keep_samples = false;
+  // Issue 109 (B200 run kit): --hash-every 1 hashes each duel side's whole C after every timed call (outside the timed window)
+  // and counts the calls whose hash differs from that side's first: a race in a new kernel shows up as a mismatch even when the
+  // final call happens to be right. The duel records carry hash_every_checked / hash_every_mismatch per side.
+  bool hash_every = false;
   double sustain_s = 8, sustain_warm_s = 3;
   // Follow-up (hot clock, NOTES-B2 §9): --sustain-trace-s T adds a time series to method
   // sustained's record, one point per T seconds of the window: mean s per call, board power,
@@ -2227,6 +2231,8 @@ struct Bench {
     int32_t k4_run = -1;
     int32_t k4b_run = -1;  // issue 22: the K4 backend the plan tries first (0 mma.sync, 1 wgmma with the floor, 2 wgmma forced)
     mutable int64_t wg_served = 0, wg_declined = 0;  // issue 22: K4 launches this side's calls ran on the Hopper kernel / on mma.sync in its place
+    mutable unsigned long long hash_first = 0;  // issue 109, --hash-every: the side's first timed C hash
+    mutable int64_t hash_checked = 0, hash_mismatch = 0;
     int32_t seq_eff = -1, crt_eff = -1;  // issue 21: the set and CRT the side ran (-1: not read back, non-profiling build), read after its hooks are set
     double create_ms = 0;
     ~DuelPlan() {
@@ -2321,6 +2327,7 @@ struct Bench {
     cudaEvent_t e0, e1;
     CU(cudaEventCreate(&e0));
     CU(cudaEventCreate(&e1));
+    DevBuf hbuf(8);  // issue 109, --hash-every
     auto once = [&](const DuelPlan& p, double* C) {
       set_k5(p);  // host-side switch, outside the timed window
       CU(cudaEventRecord(e0, s));
@@ -2336,6 +2343,15 @@ struct Bench {
         p.wg_served += w[0], p.wg_declined += w[1];
       }
 #endif
+      if (o.hash_every) {  // issue 109: after the timed window
+        CU(cudaMemsetAsync(hbuf.p, 0, 8, s));
+        k_hash_c<<<1024, 256, 0, s>>>(reinterpret_cast<const unsigned long long*>(C), c.C.size, hbuf.as<unsigned long long>());
+        unsigned long long h = 0;
+        CU(cudaMemcpyAsync(&h, hbuf.p, 8, cudaMemcpyDeviceToHost, s));
+        CU(cudaStreamSynchronize(s));
+        if (p.hash_checked++ == 0) p.hash_first = h;
+        else p.hash_mismatch += h != p.hash_first;
+      }
       return double(ms) * 1e-3;
     };
 #ifdef IMD_BENCH_PROFILE
@@ -2389,6 +2405,7 @@ struct Bench {
       e.integer("g", (long long)((p.cfg.g == 0 || p.cfg.g >= p.cfg.N) ? p.cfg.N : p.cfg.g));
       e.integer("k4_rule", p.low.k4_config).integer("k4_config", p.k4_run).integer("k4b_req", p.cfg.k4b).integer("fused_req", p.cfg.fused).integer("k4b_run", p.k4b_run)
           .integer("k4_wgmma_served", p.wg_served).integer("k4_wgmma_declined", p.wg_declined);  // over the timed calls of this side
+      if (o.hash_every) e.integer("hash_every_checked", p.hash_checked).integer("hash_every_mismatch", p.hash_mismatch);
       e.integer("kernel_launches", p.low.kernel_launches);
       if (p.seq_eff >= 0) e.integer("seq_eff", p.seq_eff).str("crt_eff", p.crt_eff ? "f64" : "int");
       e.integer("fused", p.low.fused).integer("fused_large", p.low.fused_large);
@@ -2932,6 +2949,7 @@ void usage() {
           "      acc_vs_dgemm_* fields; default: on when its extra buffers (A+B+2C bytes) fit in min(free/2, 8 GiB); 1 forces it, 0 skips it. The sampled fields\n"
           "      acc_max_relerr_cw etc. (double-double reference at --samples entries) are always written; docs/NOTES-BENCH-ACCURACY.md)\n"
           "  [--keep-samples 0|1] (add the raw per-repetition times: samples_s; duel-b: pair_t_a, pair_t_b)\n"
+          "  [--hash-every 0|1] (duel: hash each side's whole C after every timed call; hash_every_checked / _mismatch per side)\n"
           "  [--energy-warmup 3] [--energy-seconds 10] [--energy-min-calls 50] [--energy-max-seconds 30]\n"
           "  [--energy-idle 3] [--energy-step-ms <counter step period; default: measured>] (method energy)\n"
           "  [--out file.jsonl]\n");
@@ -2952,7 +2970,7 @@ int main(int argc, char** argv) {
                                       "sustain-warm-s", "sustain-trace-s", "k-align",
                                       "energy-warmup", "energy-seconds", "energy-max-seconds",
                                       "energy-idle", "energy-min-calls", "energy-step-ms",
-                                      "keep-samples", "accuracy", "seq", "crt", "k4b", "fused", "xduel-b", "emu", "emu-ws-mib", "ct-ws", "g8mode", "g8fast-N", "g8accu-N", "gemm-view"};
+                                      "keep-samples", "hash-every", "accuracy", "seq", "crt", "k4b", "fused", "xduel-b", "emu", "emu-ws-mib", "ct-ws", "g8mode", "g8fast-N", "g8accu-N", "gemm-view"};
   for (int i = 1; i < argc; ++i) {
     std::string k = argv[i];
     if (k.rfind("--", 0) != 0 || i + 1 >= argc) { usage(); return 2; }
@@ -2987,6 +3005,7 @@ int main(int argc, char** argv) {
       B.o.accuracy = a["accuracy"] == "1";
     }
     if (a.count("keep-samples")) B.o.keep_samples = a["keep-samples"] != "0";
+    if (a.count("hash-every")) B.o.hash_every = a["hash-every"] != "0";
     if (a.count("phase-reps")) B.o.phase_reps = std::stoi(a["phase-reps"]);
     if (a.count("vec")) {
       B.o.vec_modes.clear();
