@@ -15,7 +15,9 @@ What runs where (immerdink-eval analysis/20261210-b200/v2/design-k4-v0.md §4):
   B200 (cc 10.0)   the same comparison is the exactness test of the tcgen05 path, the first thing to run on the hardware: the
                    forced runs must serve launches with the tcgen05 kernel (counter > 0, plan backend 3) and produce the same C bit for
                    bit as the mma.sync run. Declined launches are allowed only where v0 declines them: add-mod launches (K split into
-                   chunks). A cc 10.0 device whose library was built WITHOUT the backend FAILS this test, unless
+                   chunks; a packed operand, whose planes overlap, is declined too, but no case here has one). The host dry runs,
+                   which encode the TMA descriptors there, run FIRST: a descriptor that fails to encode stops the test before any
+                   tcgen05 launch (the launch would refuse it too, and mma.sync would serve it). A cc 10.0 device whose library was built WITHOUT the backend FAILS this test, unless
                    IMD_ALLOW_NO_TCGEN05=1 says it is meant.
 """
 import argparse
@@ -31,7 +33,8 @@ from test_k4_wgmma import BIG_FREE_BYTES, CASES, device_cc, plan_backend  # noqa
 
 TC05 = 3  # request and plan value (host/k4_wgmma.hpp kK4BackendTc05 / kK4BackendTc05Forced)
 
-# Dry-run table (m, nc, kc, zc, k_hat, n_hat, add) -> served?
+# Dry-run table (m, nc, kc, zc, k_hat, n_hat, add) -> served? The operands' batch strides are m * k_hat and n_hat * k_hat
+# (dense planes) unless DRY_BATCH gives them.
 SMS = 148
 DRY = [
     ((4096, 4096, 4096, 14, 4096, 4096, 0), True, "4096^3 batch 14: 32 x 16 tiles per batch"),
@@ -45,7 +48,9 @@ DRY = [
     ((256, 256, 500, 1, 512, 256, 0), False, "K chunk 500 is not a multiple of 16"),
     ((256, 256, 512, 1, 496, 256, 0), False, "the chunk is longer than the row"),
     ((256, 256, 512, 70000, 512, 256, 0), False, "batch part beyond 65535"),
+    ((256, 256, 512, 4, 512, 256, 0), False, "packed operand: A's batch stride 64 x 512 < m x k_hat, overlapping planes"),
 ]
+DRY_BATCH = {(256, 256, 512, 4, 512, 256, 0): (64 * 512, 256 * 512)}
 
 
 def main():
@@ -80,6 +85,26 @@ def main():
     prev = L.imd_test_get_k4_backend()
     n_cmp = n_dry = 0
     try:
+        # ---- first: the host half of a tcgen05 launch (TMA encoding from sm_90 up), on any device of a build with the backend --
+        if built:
+            for (m, nc, kc, zc, k_hat, n_hat, add), served, what in DRY:
+                out = (C.c_int32 * 5)()
+                ba, bb = DRY_BATCH.get((m, nc, kc, zc, k_hat, n_hat, add), (m * k_hat, n_hat * k_hat))
+                rc = L.imd_test_k4_tc05_dry_run(m, nc, kc, zc, k_hat, n_hat, ba, bb, SMS, add, out)
+                n_dry += 1
+                key = (m, nc, kc, zc, k_hat, n_hat, "add" if add else "store")
+                if not served:
+                    if out[0] >= 0 or rc == 0:
+                        bad.append(f"dry run {key} ({what}): served variant {out[0]}, rc {rc}")
+                elif rc != 0 or out[0] != 0 or out[1] != 1:
+                    bad.append(f"dry run {key} ({what}): rc {rc}, variant {out[0]}, can_implement {out[1]}")
+                elif major >= 9:   # the tensor maps are only encoded from sm_90 up; CUTLASS's sm100 scheduler launches one CTA
+                    tiles = -(-m // 128) * -(-nc // 256) * zc   # per tile (CLC hands pending tiles on; cluster 1, no swizzle)
+                    if out[2] * out[3] * out[4] != tiles:
+                        bad.append(f"dry run {key} ({what}): grid {list(out)[2:]} for {tiles} tiles")
+            if tc and bad:   # a B200 whose descriptors or legality disagree: no tcgen05 launch until that is understood
+                bad.append("stopped before any tcgen05 launch")
+                raise StopIteration
         # ---- the plan reports the backend it tries first ----------------------------------------------------------------------------
         probe = CASES[1][0]
         for req, want, what in ((-1, None, "auto"), (0, 0, "mma"), (1, None, "wgmma"), (TC05, TC05 if tc else 0, "tcgen05")):
@@ -133,22 +158,8 @@ def main():
             n_cmp += 1
             if hashes[0] != hashes[TC05]:
                 bad.append(f"{c['name']} ({what}): C hash with mma.sync {hashes[0]}, with the tcgen05 request {hashes[TC05]}")
-        # ---- the host half of a tcgen05 launch, on any device of a build with the backend -----------------------------------------
-        if built:
-            for (m, nc, kc, zc, k_hat, n_hat, add), served, what in DRY:
-                out = (C.c_int32 * 5)()
-                rc = L.imd_test_k4_tc05_dry_run(m, nc, kc, zc, k_hat, n_hat, m * k_hat, n_hat * k_hat, SMS, add, out)
-                n_dry += 1
-                key = (m, nc, kc, zc, k_hat, n_hat, "add" if add else "store")
-                if not served:
-                    if out[0] >= 0 or rc == 0:
-                        bad.append(f"dry run {key} ({what}): served variant {out[0]}, rc {rc}")
-                elif rc != 0 or out[0] != 0 or out[1] != 1:
-                    bad.append(f"dry run {key} ({what}): rc {rc}, variant {out[0]}, can_implement {out[1]}")
-                elif major >= 9:   # the tensor maps are only encoded from sm_90 up; the grid then covers every tile (no swizzle in v0)
-                    tiles = -(-m // 128) * -(-nc // 256) * zc
-                    if out[2] * out[3] * out[4] < 1 or out[2] * out[3] * out[4] > tiles:
-                        bad.append(f"dry run {key} ({what}): grid {list(out)[2:]} for {tiles} tiles")
+    except StopIteration:
+        pass
     finally:
         L.imd_test_set_k4_backend(prev)
         lib.set_limits(0, 0, 0)

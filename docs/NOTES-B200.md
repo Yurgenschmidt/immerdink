@@ -57,9 +57,59 @@ Each step is a working branch `b200/109-<topic>` with a draft PR into the featur
 Rule for every PR: no other card changes. The machine code for sm_89, sm_90a and sm_120a, and the
 host-side decisions for those cards, stay identical unless the PR says why.
 
-First estimate (N = 14, inferred from the datasheet and published B200 INT8 rates): about 147 TFLOPS-eq
-at 8192³ against about 36 TFLOPS for native FP64 GEMM on B200. The estimate is being redone from a
-first-principles model; this page will carry the result.
+## Predictions, before any B200 data
+
+These come from a time model of each kernel. It uses B200 specifications, compiler output for sm_100a,
+our own H100 and H200 profiles, and B200 measurements published by others. Nothing here has run on a
+B200. All numbers assume N = 14 moduli, the Hopper instruction-sequence set on B200, and the planned
+tcgen05 K4 of the plan: a tile shared by two SMs (256 × 256).
+
+Two things learned since lower these numbers, and the table will be redone before it is frozen for a B200
+run. First, published measurements show B200 holding 1.35-1.55 GHz under sustained tensor-core load,
+below the model's central clock of 1.86 GHz; at 1.35 GHz the central values fall by 4-18 %. Second, the
+first tcgen05 K4 actually built (version 0, below) is a one-SM tile, chosen for safety. It runs the tensor
+core at the same rate but needs about 1.5 times the L2 traffic, which may cost up to about 10 % of a call.
+
+The model has uncertain inputs, such as the INT8 rate the K4 really sustains, the L2 bandwidth and the
+epilogue cost. "Range" is the lowest and highest result over every combination of those inputs at
+their low, middle and high values, with the sustained INT8 rate between 2.7 and 3.654 POPS. The last
+column lets that rate fall to 2.25 POPS, the lowest rate published for a large INT8 GEMM on B200.
+
+| shape | TFLOPS-eq (central) | range | lowest if INT8 rate = 2.25 POPS |
+|---|---|---|---|
+| 8192³ | 177 | 134-195 | 118 |
+| 4096³ | 135 | 98-147 | 89 |
+| 2048² × 32768 (long k) | 118 | 93-129 | 84 |
+| 8192² × 1024 (short k) | 99 | 60-111 | 57 |
+| 16384 × 512 × 4096 | 75 | 56-81 | 53 |
+| 16 × 1024³ (batched) | 51 | 33-62 | 32 |
+
+Two reference points:
+* Native FP64 GEMM (cuBLAS) on B200 is published at about 35.6 TFLOPS at 8192³. The prediction is 3.8 to
+  5.5 times that, or 3.3 times if the INT8 rate falls to 2.25 POPS.
+* Other Ozaki-scheme emulators, measured by their authors on B200 at 8192³ with 14 moduli: GEMMul8 about
+  133 TFLOPS-eq (its current version, scaled from a GB200 measurement, about 142-146). EmuGEMM's
+  Ozaki-II scheme: 156.
+
+Using the Hopper sequence set on today's `mma.sync` K4, without the tcgen05 K4, gives 1.1 to 1.5 times
+the current B200 default. Its outputs are bit-identical to the default on sm_89, sm_90 and sm_120 by test;
+sm_100 code generation has not been tested yet. Whether to make it the B200 default before any data
+exist is an open decision, because table-set rows normally arrive with measurements ([NOTES-18.md](NOTES-18.md)).
+
+## Design checks done without hardware
+
+* `spec/Tcgen05Pipeline.tla` models the K4's two hand-offs: the shared-memory stages, and the
+  double-buffered TMEM accumulator between the one MMA thread and the epilogue. The model follows the
+  PTX ISA's completion-order, commit and fence rules. Each of 17 single mistakes, such as a missing
+  wait, a missing fence or freeing TMEM too early, is caught. It also showed that every CTA of a pair
+  must wait for all its stage releases before it exits.
+* `spec/TmemAlloc.tla` asks whether blocking TMEM allocation can deadlock across kernels. It can for
+  any CTA that waits on another SM while it holds TMEM: a 2-SM pair, or one-SM CTAs in a multicast
+  cluster. A foreign kernel small enough to share our SMs (a pair of 16 KB beside the planned 2-SM K4)
+  is enough. A one-SM CTA in a cluster of one never waits on another SM, so it cannot deadlock this way
+  whatever the hardware does; that is why the first K4 built has that shape.
+* `tests/test_tc05_desc.cu` checks CuTe's INT8 MMA instruction descriptors against the PTX ISA's
+  table for every legal INT8 shape.
 
 ## The tcgen05 K4 backend, version 0 (Step 5)
 
@@ -93,14 +143,24 @@ is more L2 traffic. The two-SM tile is the first candidate once a B200 run can m
   reference.
 - `test_tc05_epi_partition`: the epilogue's per-thread partition, on the host. Each thread holds its own
   row, read from the tensor-memory addresses the MMA wrote.
-- `test_tc05_tmem` and `test_tc05_desc` (Step 4): the layout tables from the PTX text.
+- `test_tc05_tmem` and `test_tc05_desc` (Step 4, PR #114) and `spec/TmemAlloc.tla` (PR #113): the layout
+  tables from the PTX text, and the allocation model.
 - `test_k4_tc05_select`: the host rules (device gate, legality, forced-only).
 - `tools/check_k4_tcgen05_sass.sh`: the machine code. It checks 4 MMAs per K step and 8 tensor-memory
   loads; no other tensor-core path; no spills; and the MMA and the epilogue in separate loops.
 - `tools/decision_ident.sh`: no other card's decisions change.
 - `test_k4_tc05`: through the whole library on any device. On a B200 the same test is the first hardware
-  check: every forced launch must be served by the tcgen05 kernel and match `mma.sync` bit for bit.
+  check. It first builds the launch's TMA descriptors for every test shape and stops if one fails. Then
+  every forced launch must be served by the tcgen05 kernel and match `mma.sync` bit for bit.
+- `tools/check_tc05_build.sh`: builds the library with the backend and runs the CPU checks above; nothing
+  else builds it, so run it after any change near the backend.
+
+Launches v0 declines run on `mma.sync`, with the same bytes: add-mod launches (a K split into chunks)
+and contractions with a packed operand (overlapping operand planes). A benchmark that forces tcgen05
+must check the declined counter, or it may be timing `mma.sync`.
 
 **What only a B200 can show.** That the kernel's output is right, its speed, and where it is limited.
-The prediction is 0.59-0.73 of the INT8 peak for K4 on large multi-wave shapes, limited by the tensor
-pipe or by the L2 feed (about 19 TB/s needed against 17-21 TB/s measured on B200).
+The prediction for K4 on large multi-wave shapes is 0.59-0.73 of the INT8 peak at the central inputs,
+0.57-0.79 over the whole range of the uncertain ones, and about 0.5 if the sustained INT8 rate is as low
+as the lowest published for B200. It is limited by the tensor pipe, by the L2 feed (about 19 TB/s needed against 17-21 TB/s measured on B200), or possibly by
+shared-memory bandwidth, if the TMA writes and the MMA reads share it (not known).

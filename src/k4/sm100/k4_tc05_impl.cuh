@@ -17,6 +17,30 @@
 
 #include <cuda_runtime.h>
 
+// A TMA descriptor CUTLASS fails to encode is only printed and asserted (cute/atom/copy_traits_sm90_tma.hpp; this object is
+// built with NDEBUG), and the launch would go ahead with it. Every driver call CUTLASS makes goes through
+// CUTLASS_CUDA_DRIVER_WRAPPER_CALL, so this translation unit routes it through a counter first: launch() and dry_run() compare
+// the count before and after building the parameters and refuse the launch (mma.sync then serves it) instead of launching a
+// bad descriptor. This header must be the first CUTLASS include of its translation unit (k4_tc05_v<i>.cu).
+#include "cutlass/cuda_host_adapter.hpp"
+namespace imd::sm100 {
+inline thread_local unsigned tc05_driver_failures = 0;
+template <class... A>
+CUresult checked_cuTensorMapEncodeTiled(A... a) {
+  const CUresult r = cutlass::call_cuTensorMapEncodeTiled(a...);
+  if (r != CUDA_SUCCESS) ++tc05_driver_failures;
+  return r;
+}
+template <class... A>
+CUresult checked_cuTensorMapEncodeIm2col(A... a) {
+  const CUresult r = cutlass::call_cuTensorMapEncodeIm2col(a...);
+  if (r != CUDA_SUCCESS) ++tc05_driver_failures;
+  return r;
+}
+}  // namespace imd::sm100
+#undef CUTLASS_CUDA_DRIVER_WRAPPER_CALL
+#define CUTLASS_CUDA_DRIVER_WRAPPER_CALL(func) ::imd::sm100::checked_##func
+
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/collective/collective_builder.hpp"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
@@ -92,7 +116,9 @@ struct C {
     imd::sm100::K4Tc05Args ea{};
     ea.W = c.W, ea.ldw = a.n_hat, ea.plane_w = a.plane_w, ea.slot0 = c.slot0, ea.b = c.b, ea.batch0 = c.batch0;
     args.epilogue = ea;
-    args.hw_info.device_id = 0;  // unused: sm_count is given
+    // CUTLASS 4.8's sm100 kernel does not honour a user SM count: its scheduler launches one CTA per output tile and lets
+    // CLC (cluster launch control) hand pending tiles to CTAs that finish early. Passed for completeness only.
+    args.hw_info.device_id = 0;
     args.hw_info.sm_count = a.sms;
     args.scheduler.max_swizzle_size = 1;  // design-k4-v0.md §1: no swizzle (and no rounding of the tile grid) in v0
     return args;
@@ -102,7 +128,9 @@ struct C {
     const auto args = arguments(a, c);
     if (Kernel::can_implement(args) != true) return K4Tc05Ops::kLaunchRefused;  // before anything is encoded or queued
     if (Kernel::get_workspace_size(args) != 0) return K4Tc05Ops::kLaunchRefused;  // v0 passes no workspace
+    const unsigned failures = imd::sm100::tc05_driver_failures;
     const typename Kernel::Params params = Kernel::to_underlying_arguments(args, nullptr);  // the TMA descriptors, on the stack
+    if (imd::sm100::tc05_driver_failures != failures) return K4Tc05Ops::kLaunchRefused;  // a descriptor failed to encode
     cudaLaunchAttribute at{};
     const cudaLaunchConfig_t cfg = config(&at, Kernel::get_grid_shape(params), stream);
     void* kargs[] = {const_cast<typename Kernel::Params*>(&params)};
@@ -114,7 +142,9 @@ struct C {
     const auto args = arguments(a, c);
     if (Kernel::can_implement(args) != true || Kernel::get_workspace_size(args) != 0) return false;
     if (!encode) return true;
+    const unsigned failures = imd::sm100::tc05_driver_failures;
     const typename Kernel::Params params = Kernel::to_underlying_arguments(args, nullptr);
+    if (imd::sm100::tc05_driver_failures != failures) return false;  // a descriptor failed to encode
     const dim3 g = Kernel::get_grid_shape(params);
     *gx = int(g.x), *gy = int(g.y), *gz = int(g.z);
     return true;

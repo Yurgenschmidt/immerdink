@@ -17,7 +17,7 @@ struct K4Tc05Args {
   int m, nc, kc, zc;      // rows, columns of this n-hat part, K of this chunk, batches of this part
   int64_t k_hat, n_hat;   // operand row stride, W row stride
   int64_t plane_w;        // W plane stride
-  int sms;                // the device's SMs (CUTLASS's scheduler sizes its grid by them)
+  int sms;                // the device's SMs (passed on; CUTLASS's sm100 scheduler launches one CTA per tile regardless)
 };
 
 struct K4Tc05Ops {
@@ -26,12 +26,13 @@ struct K4Tc05Ops {
   // (cudaFuncGetAttributes binaryVersion must be 100: the sm_100a image). Any CUDA error: the backend is unavailable.
   cudaError_t (*setup)(int* binary_version);
   // Build the arguments (TMA descriptors included) on the stack and launch, store-mod only (v0). kLaunchRefused: CUTLASS's
-  // can_implement said no, nothing was queued, the caller runs the launch on mma.sync; kLaunchError: the launch failed. Never
+  // can_implement said no, or a TMA descriptor failed to encode; nothing was queued, the caller runs the launch on mma.sync; kLaunchError: the launch failed. Never
   // called for a launch host/k4_tc05.hpp k4_tc05_illegal rejects.
   enum LaunchResult : int { kLaunched = 0, kLaunchRefused = 1, kLaunchError = 2 };
   int (*launch)(const K4Tc05Args& a, const K4Call& call, cudaStream_t stream);
   // Test only: everything `launch` does except the launch: can_implement and, if `encode`, to_underlying_arguments (the host-side
-  // TMA encoding, which the driver refuses below sm_90) and the grid (left 0 without encode). False if can_implement refuses.
+  // TMA encoding, which the driver refuses below sm_90) and the grid (left 0 without encode). False if can_implement refuses or (with
+  // `encode`) a descriptor fails to encode.
   bool (*dry_run)(const K4Tc05Args& a, const K4Call& call, bool encode, int* grid_x, int* grid_y, int* grid_z);
 };
 
