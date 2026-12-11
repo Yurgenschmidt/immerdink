@@ -6190,7 +6190,10 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
   takes the roofline max(bytes / peak DRAM, flops / peak) + launches × `direct.launch`, a
   LOWER bound. `imd_perf_t.uncalibrated_phases` and `imd_perf_candidate_t.uncalibrated_phases`
   (bit i: phase i) say so; such a phase's interval is [t, t]. A ranking that mixes them favours
-  HWGEMM: the caller must look at the bits.
+  HWGEMM: the caller must look at the bits. The shipped tables (`src/host/calib/h200_sm90.calib`
+  and the default) carry `hw_family` but no `hw_*` parameters, so every HWGEMM phase they predict
+  is such a lower bound, flagged in `uncalibrated_phases`; the launch counts (`plan_launches`) are
+  exact (`tests/test_hwgemm.py --shim` compares them with the launches of every call).
 - No power model for HWGEMM (no FP64 tensor-core energy key yet): `power_w` = 0, and SUSTAINED
   resolves to the top clock. Cache terms as for the other modes (the packs and the GEMM's
   affine operands read the inputs first).
@@ -6275,7 +6278,31 @@ instantiates, called the same way (so the sums are the same bits: `tests/test_hw
 (a stride or the λ vector) and a register-only epilogue that stores each accumulator through
 `c_bat[λ] + c_row[i] + c_col[j]` (or C's strides) with §3.7 `store_out`. No C^T swap (the
 store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ (plus the narrow launch) plus K0 and the
-packs. The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
+packs.
+**m16n8k8 main loop** (issue 75 step 5; `src/hwgemm/hw_k8.cuh`). *What:* on sm_90 the own kernel's 128×128 and
+64×128 tiles run a main loop of the library's own instead of CUTLASS's: DMMA m16n8k8 (Hopper's 8-deep FP64
+mma) in place of m16n8k4, 3 shared-memory buffers of 16 K values each filled by `cp.async`, the next group of
+fragments loaded before the current one is multiplied, and the same tile order, batch bases and epilogue as
+`hw_own.cuh`. The 64×64 tile and sm_8x keep `hw_own.cuh`. *Why:* half the mma instructions and fewer
+shared-memory loads per flop. In the library (immerdink-eval `analysis/20261209-k8`, H200 job 16890502 and H100
+job 16891921, loop on against off in one process, 560 W) it is 1-4 % faster: H200 sq8192 +1.8 %, sq4096 +3.5 %,
+sq1536 (64×128) +4.4 %, batchfast +3.1 %; H100 +0.9, +2.2, +4.3, +2.0 %. Per clock the two loops are equal (ncu
+sq8192: DMMA pipe 91.3 % against 92.1 %); the k8 loop issues 24 % fewer instructions, draws less power and so
+holds a higher clock under the power limit. The first build (25757b2) was 2-9 % slower: the operand base was
+recomputed at every step and put two calls of a 64-bit modulo into the loop (short-scoreboard stalls 8 % against
+1 %); each block now finds its batch offsets once (thread 0, into shared memory). m16n8k16 lost in the harness
+(its shared-memory loads stall). *The bits:* each accumulator still adds A(i, h)·B(h, j) for h ascending,
+one FMA each, out-of-range terms as +0, so the sums equal stage 1's and DIRECT's (step-5 gate 2 on H200;
+`tests/test_hwgemm.py` suites `own` and `k8` compare with stage 1 including zero signs). Operands are copied 16
+bytes at a time when the base is 16-byte aligned, ld and the batch stride are even and there is no λ table;
+otherwise 8 bytes at a time. An F operand of A (rows fastest) has mma rows g and g + 8 stand for rows 2g and
+2g + 1 (one 16-byte shared load); the epilogue maps them back. 254-255 registers, no spills: one 128×128 block
+or two 64×128 blocks per SM. A CPU check runs the loop's own code with each GPU thread as a fiber and
+checks every copy and shared access (immerdink-eval `analysis/20261209-k8/emu_k8.cpp`). Hook:
+`imd_test_set_hw_k8` (1 default, 0 the CUTLASS mainloop; the same bits). Fully affine calls still run stage
+1's CUTLASS kernel (m16n8k4) unless `imd_test_set_hw_own` routes them here (routing as a plan-time rule:
+issue 75 step 2, measured per class before it becomes a default).
+The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
 when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles
 along the rows, transposes them in shared memory and writes along K; when K is fastest,
 `hw_pack_kernel` copies in the order it writes, which already reads coalesced. On H100 and H200 the first

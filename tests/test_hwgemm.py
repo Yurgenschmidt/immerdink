@@ -64,6 +64,8 @@ def setup_hooks(lib):
     L.imd_test_plan_hw_stage.restype = C.c_int
     L.imd_test_set_hw_stage_rows.argtypes = [C.c_int64]
     L.imd_test_set_hw_stage_rows.restype = None
+    L.imd_test_set_hw_k8.argtypes = [C.c_int32]
+    L.imd_test_set_hw_k8.restype = None
 
 
 NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
@@ -76,6 +78,7 @@ def plan_narrow(lib, plan):
 
 
 STAGE_SEEN = []  # (case, the plan's batches per staged group, 0: direct store)
+LAUNCHES_SEEN = [0]  # HWGEMM calls whose kernel launches were checked against the plan (--shim)
 
 
 def plan_stage(lib, plan):
@@ -234,6 +237,7 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                     for plan, out, wsb, own_on in runs:
                         cuda.upload(dC, hC0)
                         lib.lib.imd_test_set_hw_own(own_on)
+                        launches0 = lib.launch_count()
                         try:
                             s = lib.contract(plan, alpha, off(dA, ba), off(dB, bb), beta,
                                              off(dC, bc), dW if wsb else None, wsb)
@@ -241,6 +245,15 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                             lib.lib.imd_test_set_hw_own(0)
                         if s != "SUCCESS":
                             raise Fail(f"{name}: contract {s} (alpha {alpha}, beta {beta})")
+                        # the plan's launch count (plan_launches, DESIGN §6i.6) is what the call
+                        # launches: checked with the LD_PRELOAD shim (--shim), alpha != 0
+                        if launches0 is not None and plan is ph and expect == "HWGEMM" and alpha != 0:
+                            seen, said = lib.launch_count() - launches0, lib.plan_kernels(ph)[1]
+                            LAUNCHES_SEEN[0] += 1
+                            if seen != said:
+                                raise Fail(f"{name} tile {TILES.get(got_tile, got_tile)}"
+                                           f"{' own' if own_on else ''}: imd_contract launched {seen} "
+                                           f"kernels, the plan says {said}")
                         cuda.sync()
                         cuda.download(out, dC)
                     bad = bit_mismatches(got, want, exact_zero=exact_zero or own)
@@ -373,7 +386,7 @@ def suite_stage2(lib, cuda, rng, ab, quick, verbose, cc_major):
     zero signs exact), scattered C, multi-mode batches, their combinations, every tile, with
     k on and off the K tile."""
     I1, J1, K1, K2, L = 1, 2, 3, 4, 6
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
     shapes = [(6, 3, 9, 1), (70, 33, 17, 1), (130, 200, 64, 2)]
     if not quick:
@@ -456,7 +469,7 @@ def suite_orders(lib, cuda, rng, ab, quick, verbose, cc_major):
     stride. The workspace must be the vectors alone (no pack). Then INT8 packs given to a HWGEMM
     plan: checked and ignored, whatever order they prescribe."""
     I1, I2, I3, J1, J2, J3, K1, L = 1, 2, 3, 4, 5, 6, 7, 8
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
 
     def vec_only(name, A, B, Cd):
@@ -522,7 +535,7 @@ def suite_batches(lib, cuda, rng, ab, quick, verbose, cc_major):
     shared by the new batches. The workspace, written out by hand, proves that the index moved.
     Then slabs, resident tables, both kernels on a fully affine call, and an INT8 pack whose row
     index is a batch in the plan: its key is that of the descriptors, so it is accepted."""
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     up = lambda x: (x + 255) // 256 * 256  # noqa: E731
     vec = lambda b, m, n, k: up(8 * (2 * (m + n + k) + 3 * b))  # noqa: E731
 
@@ -715,7 +728,7 @@ def suite_slabs(lib, cuda, rng, ab, quick, verbose, cc_major):
     PA / PB, then the own GEMM), against the DIRECT slab chain; k_slab rounded up to 16 and
     a last slab shorter than L."""
     I1, J1, K1, L = 1, 2, 3, 6
-    tiles = (0, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 2) if cc_major == 9 else (2,)
     n = 0
     for (i_, j_, k_, b_) in [(70, 33, 100, 1), (130, 65, 257, 2)][: 1 if quick else 2]:
         def mk(labels, ex, st):
@@ -745,7 +758,7 @@ def suite_own(lib, cuda, rng, ab, quick, verbose, cc_major):
     """The own kernel (hw_own.cuh) on fully affine calls equals stage 1's CUTLASS
     GemmUniversal bit for bit (zero signs included) on every tile and layout pair: the probe
     of the epilogue's accumulator coordinates."""
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
     for (i_, j_, k_, b_) in ((64, 64, 16, 1), (129, 65, 33, 1), (200, 136, 333, 3)):
         for la in "rc":
@@ -765,12 +778,39 @@ def suite_own(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Step 5 (§6i.8): the m16n8k8 loop (hw_k8.cuh: the own kernel's sm_90 128x128 and 64x128
+    tiles) equals stage 1's CUTLASS kernel bit for bit, zero signs included, at every edge: rows
+    and columns past the tile, k mod 16 and k < 16, odd leading dimensions (8-byte copies), every
+    layout pair, batches; and with the loop switched off (hook) the m16n8k4 own kernel. sm_8x: none."""
+    if cc_major != 9:
+        return 0
+    n = 0
+    shapes = [(128, 128, 16, 1, 0), (129, 127, 17, 1, 1), (65, 300, 7, 2, 0), (300, 65, 250, 3, 1),
+              (1, 1, 3, 1, 0), (250, 130, 1000, 1, 2)]  # HWGEMM needs k >= 2
+    for (i_, j_, k_, b_, gap) in shapes:
+        for la in "rc":
+            for lb in "rc":
+                lc = "c" if (la, lb) == ("c", "c") else "r"
+                A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
+                n += run_case(lib, cuda, f"k8 {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb} C{lc}", A, B,
+                              Cd, ab, rng, tiles=(0, 1), own=True, verbose=verbose)
+    lib.lib.imd_test_set_hw_k8(0)
+    try:
+        A, B, Cd = gemm_case(129, 127, 17, 2, "r", "c", "r", batch=True)
+        n += run_case(lib, cuda, "k8 off: own m16n8k4 129x127x17 b2", A, B, Cd, ab, rng,
+                      tiles=(0, 1), own=True, verbose=verbose)
+    finally:
+        lib.lib.imd_test_set_hw_k8(1)
+    return n
+
+
 def suite_resident(lib, cuda, rng, ab, quick, verbose, cc_major):
     """IMD_VEC_RESIDENT: the offset tables live in the plan, not in the workspace. One call per
     reason to need them (packed A, scattered C: workspace 0, several batch modes) and a fully
     affine call, which has none."""
     I1, J1, K1, L = 1, 2, 3, 6
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     kw = dict(vec=hz.VEC_RESIDENT, tiles=tiles, verbose=verbose)
     A0, B0, C0 = (Desc([I1, K1], [70, 33], [33, 1]), Desc([K1, J1], [33, 41], [41, 1]),
                   Desc([I1, J1], [70, 41], [41, 1]))
@@ -792,7 +832,7 @@ def suite_order(lib, cuda, rng, ab, quick, verbose, cc_major):
     tile computed twice, or never, is wrong. C column-major runs as C^T: the row tiles are in strips."""
     I1, J1, K1 = 1, 2, 3
     n = 0
-    for w, tiles in (((64, (2,)), (128, (0, 1))) if cc_major >= 9 else ((64, (2,)),)):
+    for w, tiles in (((64, (2,)), (128, (0, 1))) if cc_major == 9 else ((64, (2,)),)):
         for t in range(1, 18):
             i_, j_, k_ = 2 * w + 5, t * w - (t % 3), 3
             kw = dict(tiles=tiles, verbose=verbose)
@@ -812,7 +852,7 @@ def suite_chunks(lib, cuda, rng, ab, quick, verbose, cc_major):
     latter also through the own kernel on every tile: 65535 * 64 is not a multiple of 128, so a
     128-wide tile straddles the chunk border and must store only its own chunk's columns (with
     beta != 0 a column stored twice is wrong)."""
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
     A, B, Cd = gemm_case(2, 3, 5, 70000, "r", "r", "r", batch=True)
     n += run_case(lib, cuda, "70000 batches", A, B, Cd, [(1.0, 0.0), (3.0, -2.0)], rng,
@@ -832,9 +872,21 @@ def suite_chunks(lib, cuda, rng, ab, quick, verbose, cc_major):
 
 
 def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
-    """Every tile the device has (sm_90+: three; sm_80 / sm_89: 64x64) is bit-identical."""
-    tiles = (0, 1, 2) if cc_major >= 9 else (2,)
+    """Every tile the device has (compute capability 9.x: three; any other: 64x64) is bit-identical."""
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
+    # The plan's own tile (src/api.cpp): 2048^2 is 256 tiles of 128x128, enough for 128x128 on any
+    # SM count up to 512, but only compute capability 9.x has that tile (on sm_120 the Sm90 kernels
+    # failed to launch, PR #100). Then the call runs with it.
+    A, B, Cd = gemm_case(2048, 2048, 16, 1, "r", "r", "r")
+    st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+    if st != "SUCCESS":
+        raise Fail(f"plan tile: HWGEMM plan {st}")
+    got, want = plan_tile(lib, ph), 0 if cc_major == 9 else 2
+    lib.plan_destroy(ph)
+    if got != want:
+        raise Fail(f"plan tile on compute capability {cc_major}: {got}, want {want}")
+    n += run_case(lib, cuda, "the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
     for shape in ((130, 260, 77, 2), (300, 129, 1000, 1)):
         A, B, Cd = gemm_case(*shape, "c", "r", "r", batch=shape[3] > 1)
         n += run_case(lib, cuda, f"tiles {shape}", A, B, Cd, ab, rng, tiles=tiles, verbose=verbose)
@@ -849,12 +901,12 @@ def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
     stage 2 (packed A, scattered C) and K slabs. sm_8x (64x64 only): the hook's mode 2 splits that tile
     too, so the offsets run on every card; the rule never splits there."""
     I1, J1, K1, L = 1, 2, 3, 6
-    tiles = (0, 1) if cc_major >= 9 else (2,)
+    tiles = (0, 1) if cc_major == 9 else (2,)
     n, first = 0, len(NARROW_SEEN)
     abn = [(1.0, 0.0), (3.0, -2.0), (0.0, 0.5)]
     # 1: whenever possible (sm_90: tiles 128x128, 64x128); 2: also a 64-wide tile, so that the
     # split's offsets run on every card (sm_8x: 64x64, then 64x64)
-    lib.lib.imd_test_set_hw_narrow(1 if cc_major >= 9 else 2)
+    lib.lib.imd_test_set_hw_narrow(1 if cc_major == 9 else 2)
     try:
         # (i, j, k, b, C layout): the GEMM's n is j for a row-major C, i for a column-major one
         for (i_, j_, k_, b_, lc) in ((130, 129, 77, 1, "r"), (100, 192, 50, 2, "r"),
@@ -893,7 +945,7 @@ def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
     # the rule (hook -1) never splits where the only tile is 64 wide
     A, B, Cd = gemm_case(128, 700, 64, 3, "r", "c", "r", batch=True)
     n += run_case(lib, cuda, "narrow rule 128x700x64 b3", A, B, Cd, abn[:1], rng, verbose=verbose)
-    if cc_major < 9 and NARROW_SEEN[-1][2] != 0:
+    if cc_major != 9 and NARROW_SEEN[-1][2] != 0:
         raise Fail(f"the rule split on a 64x64-only device: {NARROW_SEEN[-1]}")
     return n
 
@@ -906,7 +958,7 @@ def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
     columns, K slabs (the copy with the slab's beta). Then the rule (hook off): a small call stays
     direct."""
     I1, J1, K1, L1, L2 = 1, 2, 3, 6, 7
-    tiles = (0, 2) if cc_major >= 9 else (2,)
+    tiles = (0, 2) if cc_major == 9 else (2,)
     n, first = 0, len(STAGE_SEEN)
     abn = [(1.0, 0.0), (3.0, -2.0), (-1.5, 1.0)]
 
@@ -938,7 +990,7 @@ def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
         n += run_case(lib, cuda, "staged two batch modes 50x70x30 b5x3", A, B, Cd, abn, rng,
                       affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
         # with the narrow last columns (both side remainders, so the split happens after a swap too)
-        lib.lib.imd_test_set_hw_narrow(1 if cc_major >= 9 else 2)
+        lib.lib.imd_test_set_hw_narrow(1 if cc_major == 9 else 2)
         lib.lib.imd_test_set_hw_stage(3)
         try:
             A, B, Cd = call(140, 136, 20, 7, (1, 0, 2))
@@ -988,8 +1040,12 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--seed", type=int, default=75)
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--shim", help="tests/alloc_shim.c library, already in LD_PRELOAD: every HWGEMM "
+                    "call's kernel launches must equal the plan's count")
     args = ap.parse_args()
     lib = hz.Library(args.lib)
+    if args.shim:
+        lib.load_alloc_shim(args.shim)
     setup_hooks(lib)
     cuda = hz.Cuda()
     cc = device_cc(cuda)
@@ -1003,6 +1059,7 @@ def main():
               ("narrow", lambda *a: suite_narrow(*a, cc_major=cc)),
               ("staged", lambda *a: suite_staged(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
+              ("k8", lambda *a: suite_k8(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),
               ("batches", lambda *a: suite_batches(*a, cc_major=cc)),
@@ -1019,6 +1076,8 @@ def main():
     print(f"test_hwgemm: {'FAIL ' + ', '.join(failed) if failed else 'ok'} "
           f"(sm_{cc}x, {total} elements bit-identical to DIRECT up to the sign of zero; "
           f"{ZERO_SIGN['elements']} zero elements differ in sign)")
+    if args.shim:
+        print(f"launches: {LAUNCHES_SEEN[0]} HWGEMM calls launched the plan's kernel count")
     return 1 if failed else 0
 
 
