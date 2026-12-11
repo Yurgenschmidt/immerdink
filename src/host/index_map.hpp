@@ -154,9 +154,18 @@ struct HwView {
   // pair, also when C's rows or its other column modes are scattered.
   bool c_pair = false;
   bool need_vec = true;         // a pack, C's scatter store or per-lambda offsets need vec
+  // §6i.2 staged C (set by analyze, not by hw_view: it depends on the options): the GEMM writes
+  // groups of `stage` batches into PC, a copy then stores them into C; 0 = the direct store.
+  int64_t stage = 0;
   constexpr bool fully_affine() const { return !need_vec; }
 };
 IMD_HOST_INTERNAL HwView hw_view(const Lowered& lw);
+// §6i.2 staged C: the batches per group if staging C pays (C's fastest index is the first batch
+// mode, extent >= 8; C not affine, no column pairs; the price of one warp store against the copy,
+// for a GEMM K extent of `slab`), else 0. The test hook hw_stage_override: -1 the rule, 0 never,
+// g > 0 whenever C's fastest index is a batch index (any extent), with g batches per group.
+IMD_HOST_INTERNAL int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab);
+IMD_HOST_INTERNAL int64_t& hw_stage_override();
 
 // The tile of a plan, for the device library and the performance model alike. m, n, b: the
 // lowering's. A fully affine call with a column-major C runs as C^T, with m and n swapped.

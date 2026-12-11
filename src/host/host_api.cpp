@@ -108,7 +108,7 @@ imd_status_t imd_workspace_size(const imd_tensor_t* A, const imd_tensor_t* B,
 
 const char* imd_region_name(int32_t region) {
   static const char* const kNames[IMD_REGION_COUNT] = {"sA", "sB", "fA", "fB",
-                                                       "vec", "RA", "RB", "W", "PA", "PB"};
+                                                       "vec", "RA", "RB", "W", "PA", "PB", "PC"};
   return region >= 0 && region < IMD_REGION_COUNT ? kNames[region] : nullptr;
 }
 

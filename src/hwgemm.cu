@@ -2,6 +2,7 @@
 // the tile, chunk, launch. See hwgemm.hpp.
 #include "hwgemm.hpp"
 
+#include <algorithm>
 #include <utility>
 
 #include "hwgemm/hw_gemm.cuh"
@@ -186,6 +187,26 @@ __global__ void __launch_bounds__(kPackThreads) hw_pack_rows_kernel(HwPackTiled 
   }
 }
 
+// §6i.2 staged C: PC -> C (hwgemm_copy_c). C's fastest index is the batch, so a warp takes 4
+// batches x 8 columns: it reads four 64-byte runs of PC and writes eight 32-byte runs of C. A block
+// is 4 batches x 64 columns; grid.x runs over (batch quads) x (column tiles), one division per
+// block; grid.y and a loop over the rows. Same operations as store_out after the GEMM's E.
+__global__ void __launch_bounds__(256) hw_copy_c_kernel(HwCopyCall a) {
+  const int tid = threadIdx.x;
+  const int64_t quads = (a.g + 3) / 4;
+  const int64_t x = blockIdx.x, jt = x / quads, lq = x - jt * quads;
+  const int64_t q = lq * 4 + (tid & 3), j = jt * 64 + (tid >> 2);
+  if (q >= a.g || j >= a.n) return;
+  const int64_t lam = a.z0 + q;
+  const int64_t cbj = (a.c_bat ? a.c_bat[lam] : lam * a.c_bstride) + a.c_col[j];
+  const double* const src = a.src + q * a.m * a.n + j;
+  for (int64_t i = blockIdx.y; i < a.m; i += gridDim.y) {
+    double* const dst = a.C + cbj + a.c_row[i];
+    const double e = src[i * a.n];
+    *dst = a.beta == 0.0 ? e : __fma_rn(a.beta, *dst, e);
+  }
+}
+
 template <class Kernel>
 cudaError_t versions_of(Kernel kernel, int32_t* binary, int32_t* ptx) {
   cudaFuncAttributes a{};
@@ -205,6 +226,7 @@ cudaError_t hw_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) {
     case 4: return hw_own_sm80_versions(binary, ptx);
     case 5: return hw_own_sm90_versions(binary, ptx);
     case 6: return versions_of(hw_pack_rows_kernel, binary, ptx);
+    case 7: return versions_of(hw_copy_c_kernel, binary, ptx);
     default: return cudaErrorInvalidValue;
   }
 }
@@ -330,6 +352,17 @@ imd_status_t hwgemm_pack(const HwPackCall& c, cudaStream_t stream) {
   if (ceil_div(passes, a.iters) > kMaxGrid) a.iters = ceil_div(passes, kMaxGrid);
   hw_pack_kernel<kPackU><<<static_cast<unsigned>(ceil_div(passes, a.iters)), kPackThreads, 0,
                            stream>>>(a);
+  return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
+}
+
+imd_status_t hwgemm_copy_c(const HwCopyCall& c, cudaStream_t stream) {
+  if (c.g == 0 || c.m == 0 || c.n == 0) return IMD_STATUS_SUCCESS;
+  const int64_t blocks = (c.g + 3) / 4 * ((c.n + 63) / 64);  // g <= 65532, n < 2^31: fits
+  if (blocks > INT32_MAX) return IMD_STATUS_INVALID_VALUE;
+  // grid.y over the rows: about 8192 blocks in all (a few waves on any card), at most 65535
+  const int64_t rows = std::min<int64_t>({c.m, (8192 + blocks - 1) / blocks, 65535});
+  const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(rows));
+  hw_copy_c_kernel<<<grid, 256, 0, stream>>>(c);
   return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
 }
 

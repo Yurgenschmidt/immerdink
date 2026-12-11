@@ -287,6 +287,51 @@ def test_narrow(lib):
     print(f"ok    narrow columns ({split} of 300 random shapes split)")
 
 
+def rule_stage(m, n, k, b, sms=132):
+    """DESIGN §6i.2 staged C, for C = i j l with l fastest, b >= 16 and m, n >= 8 (every element
+    of one warp store on its own 128-byte line: lines = 32): the batches per group, 0 = direct."""
+    t = rule_tile(m, n, b, sms)
+    tm, tn = ((128, 128), (64, 128), (64, 64))[t]
+    d = 2 if 3 * (-(-m // tm)) * (-(-n // tn)) >= 132 else 1
+    U = m * n * b
+    if k * U > 80 * ((3 * 32 * d - 32) * U - 2 ** 26):
+        return 0
+    return min(max(4, (2 ** 22 // (m * n)) // 4 * 4), b, 65532)
+
+
+def test_stage(lib):
+    """§6i.2 staged C: C's fastest index a batch. The workspace's PC region (8 G m n), the
+    launches (K0, then per group the GEMM and the copy) and the predicted copy phase, for
+    random shapes against the rule written out above; then batchfast (16 x 1024^3: G = 4)."""
+    rng = random.Random(77)
+    staged = 0
+    for _ in range(200):
+        m, n = (int(2 ** rng.uniform(3, 11)) for _ in range(2))
+        b, k = int(2 ** rng.uniform(4, 9)), int(2 ** rng.uniform(1, 13))
+        spec, ext = "lik,ljk->ijl", dict(l=b, i=m, j=n, k=k)
+        lw = host.lowering(spec, ext, N=8, mode="HWGEMM", lib=lib)
+        G = rule_stage(lw.m, lw.n, k, lw.b)
+        lay = host.workspace_layout(spec, ext, N=8, mode="HWGEMM", lib=lib)
+        pc = lay.regions.get("PC", (0, 0))[1]
+        check(pc == 8 * G * lw.m * lw.n, f"PC of {m} x {n} x {k} ({b}): {pc}, want G {G}")
+        groups = -(-lw.b // G) if G else 0
+        want = 1 + (groups * 2 if G else 1)  # K0, then the GEMMs (and copies)
+        check(lw.kernel_launches == want, f"launches of {m} x {n} x {k} ({b}): {lw.kernel_launches}, want {want}")
+        staged += G > 0
+    check(staged >= 20, f"random shapes staged {staged} times")
+    spec, ext = "lik,ljk->ijl", dict(l=16, i=1024, j=1024, k=1024)
+    lay = host.workspace_layout(spec, ext, N=8, mode="HWGEMM", lib=lib)
+    check(lay.regions["PC"][1] == 32 << 20, f"batchfast PC {lay.regions['PC']}")
+    pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", lib=lib)
+    cp = pr.phase("HWGEMM copy C")
+    check(cp.launches == 4 and pr.phase("HWGEMM gemm").launches == 4 and pr.kernel_launches == 9,
+          f"batchfast launches: copy {cp.launches}, total {pr.kernel_launches}")
+    # beta != 0 and two slabs: the copy runs per slab and group, the GEMM writes PC only
+    pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", beta=True, k_slab=512, lib=lib)
+    check(pr.phase("HWGEMM copy C").launches == 8, f"slabbed copy {pr.phase('HWGEMM copy C').launches}")
+    print(f"ok    staged C ({staged} of 200 random shapes staged)")
+
+
 def test_rank(lib):
     ext = dict(i=40, j=30, k=500)
     strides = ([2, 80], None, None)  # A packed
@@ -339,6 +384,7 @@ def main():
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
               lambda: test_shared(lib),
               lambda: test_calibrated(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
+              lambda: test_stage(lib),
               lambda: test_rank(lib)):
         try:
             t()

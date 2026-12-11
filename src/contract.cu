@@ -2585,9 +2585,32 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
     if (!v.batch_affine) oc.c_bat = at(vo.c_bat);
     oc.alpha = alpha, oc.beta = h0 == 0 ? beta : 1.0;
     oc.tile = p.hw_tile, oc.narrow = p.hw_narrow;
-    const imd_status_t st = hwgemm_own_enqueue(oc, stream);
-    IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
-    if (st != IMD_STATUS_SUCCESS) return st;
+    if (v.stage == 0) {
+      const imd_status_t st = hwgemm_own_enqueue(oc, stream);
+      IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
+      if (st != IMD_STATUS_SUCCESS) return st;
+      continue;
+    }
+    // §6i.2 staged C (spec/HwGemmPipeline.tla CStage): per group of v.stage batches the GEMM writes
+    // E = RN(alpha D) into PC (dense, batch slowest, beta 0), then the copy stores PC into C with
+    // this slab's beta; the next group's GEMM follows the copy on the one stream.
+    double* const pc = region<double>(ws, p, Region::PC);
+    for (int64_t z0 = 0; z0 < p.b; z0 += v.stage) {
+      const int64_t g = std::min(v.stage, p.b - z0);
+      HwOwnCall gc = oc;
+      gc.b = z0 + g, gc.z_begin = z0, gc.c_lam0 = z0;
+      gc.C = pc, gc.c_si = p.n, gc.c_sj = 1, gc.c_bstride = p.m * p.n;
+      gc.c_row = gc.c_col = gc.c_bat = nullptr, gc.c_pair = true;
+      gc.beta = 0.0;
+      if (const imd_status_t st = hwgemm_own_enqueue(gc, stream); st != IMD_STATUS_SUCCESS) return st;
+      IMD_PROF(stream, "HWGEMM gemm");
+      HwCopyCall cc;
+      cc.src = pc, cc.m = p.m, cc.n = p.n, cc.g = g, cc.z0 = z0;
+      cc.C = C, cc.c_row = at(vo.c_row), cc.c_col = at(vo.c_col), cc.c_bat = at(vo.c_bat);
+      cc.c_bstride = v.bstride[2], cc.beta = oc.beta;
+      if (const imd_status_t st = hwgemm_copy_c(cc, stream); st != IMD_STATUS_SUCCESS) return st;
+      IMD_PROF(stream, "HWGEMM copy C");
+    }
   }
   return IMD_STATUS_SUCCESS;
 }
@@ -2986,7 +3009,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 13: return k5f_versions<false>(binary, ptx);
     case 14: return k5f_versions<true, true>(binary, ptx);    // issue 21 k5ro: the FP64-finish twins of 12 and 13 (same module)
     case 15: return k5f_versions<false, true>(binary, ptx);
-    case 16: case 17: case 18: case 19: case 20: case 21: case 22: return hw_kernel_versions(index - 16, binary, ptx);  // DESIGN §6i.7
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: return hw_kernel_versions(index - 16, binary, ptx);  // DESIGN §6i.7
     default: return cudaErrorInvalidValue;
   }
 }

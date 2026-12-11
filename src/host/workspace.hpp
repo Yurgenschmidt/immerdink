@@ -11,7 +11,8 @@
 namespace imd::detail {
 
 // PA, PB (v1.21 §6i.2, stage 2): IMD_HWGEMM's FP64 pack buffers; 0 bytes in the other modes.
-enum class Region : int { sA, sB, fA, fB, vec, RA, RB, W, PA, PB, count };
+// PC (§6i.2 staged C, host API 21): one group of batches of C, dense, batch slowest.
+enum class Region : int { sA, sB, fA, fB, vec, RA, RB, W, PA, PB, PC, count };
 
 struct WorkspaceShape {
   int64_t m = 0, n = 0, k = 0, b = 0;  // lowered GEMM view (after the role swap)
@@ -50,12 +51,13 @@ constexpr int64_t hw_slab_count(int64_t k_slab, int64_t k) {
 // IMD_HWGEMM's workspace when the GEMM runs (non-empty output, k >= 2): vec iff need_vec and
 // not vec_resident (8 (2m + 2n + 2k + 3b) bytes, as §4a, with the FULL k), PA = 8 b m k_hat
 // iff pack_a, PB = 8 b n k_hat iff pack_b (rows unpadded), k_hat = ceil(slab)_16 (§6i.3: the
-// packed regions hold one slab and are reused), at cumulative 256-aligned offsets in the
+// packed regions hold one slab and are reused), PC = 8 stage m n iff C is staged, at cumulative 256-aligned offsets in the
 // region order; every EMULATE region absent. nullopt on uint64 overflow.
 struct HwWorkspaceShape {
   int64_t m = 0, n = 0, k = 0, b = 0;  // lowered GEMM view (post-swap)
   int64_t batches_a = 0, batches_b = 0;  // the operands' distinct batches (HwView::batches)
   int64_t slab = 0;                    // hw_slab_len (0: k)
+  int64_t stage = 0;                   // §6i.2 staged C: batches per group (PC = 8 stage m n), 0 none
   bool need_vec = false, vec_resident = false, pack_a = false, pack_b = false;
 };
 IMD_HOST_INTERNAL std::optional<WorkspaceLayout> hw_workspace_layout(const HwWorkspaceShape& s);
