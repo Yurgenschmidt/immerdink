@@ -62,7 +62,9 @@
 // is a double-double (Dot2) dot product computed on the device; the host holds only the
 // samples (no operand copies), so host RSS is small for every shape. Reported: max |c - r| / |r| and the
 // normwise max |c - r| / (||a_i||_2 ||b_j||_2) of DESIGN §3.8.
+#ifndef IMD_BENCH_NO_BASELINES
 #include <cublas_v2.h>
+#endif
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <sys/resource.h>
@@ -144,12 +146,15 @@ struct Failure : std::runtime_error {
     if (s_ != IMD_STATUS_SUCCESS) throw Failure(std::string(#x) + ": " + imd_status_string(s_)); \
   } while (0)
 
+#define SKIP_NO_BASELINES "skipped: built without baselines (IMMERDINK_BENCH_BASELINES=OFF; the run kit has a bench-base build)"
+#ifndef IMD_BENCH_NO_BASELINES
 #define CB(x)                                                                                \
   do {                                                                                       \
     cublasStatus_t s_ = (x);                                                                 \
     if (s_ != CUBLAS_STATUS_SUCCESS)                                                         \
       throw Failure(std::string(#x) + ": " + cublasGetStatusName(s_));                       \
   } while (0)
+#endif
 
 #ifdef IMD_BENCH_CUTENSOR
 #define CT(x)                                                                                \
@@ -484,6 +489,7 @@ __global__ void k_gather(const double* C, const size_t* idx, size_t ns, double* 
 // Full-matrix comparison (method imd, outside every timed region): x = the emulation's C, y = native cuBLAS DGEMM's C, S = (|A||B|)
 // (a DGEMM on |A|, |B|; its own rounding is irrelevant as a scale). Per entry d = |x - y| / S (entries with S == 0 are skipped);
 // reports the max (as the bits of a positive double, for atomicMax), the sum and the counts.
+#ifndef IMD_BENCH_NO_BASELINES
 __global__ void k_abs(const double* in, double* out, size_t n) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
     out[i] = fabs(in[i]);
@@ -505,6 +511,7 @@ __global__ void k_cw_compare(const double* x, const double* y, const double* S, 
   atomicAdd(cnt, c);
   atomicAdd(nonfin, nf);
 }
+#endif
 
 struct Accuracy {
   double max_rel = 0, max_norm = 0;
@@ -1274,6 +1281,7 @@ struct Bench {
 #ifdef IMD_BENCH_CUTENSOR
     meta.integer("cutensor", (long long)cutensorGetVersion());
 #endif
+#ifndef IMD_BENCH_NO_BASELINES
     meta.integer("cublas_header", CUBLAS_VERSION);  // the cuBLAS the bench was built against
     {
       int mj = 0, mn = 0, pt = 0;  // the runtime cuBLAS (the baselines' library); no handle needed
@@ -1282,6 +1290,10 @@ struct Bench {
       cublasGetProperty(PATCH_LEVEL, &pt);
       meta.integer("cublas", mj * 10000 + mn * 100 + pt);
     }
+    meta.raw("baselines_built", "true");
+#else
+    meta.raw("baselines_built", "false");
+#endif
 #ifdef IMD_BENCH_CUBLAS_EMU
     meta.raw("cublas_emulation_built", "true");
 #else
@@ -1783,6 +1795,7 @@ struct Bench {
 #endif
   }
 
+#ifndef IMD_BENCH_NO_BASELINES
   // A cuBLAS handle of the method's own on the bench stream (emulation settings, math mode and
   // workspace never leak from one method into another).
   struct BlasHandle {
@@ -1816,6 +1829,7 @@ struct Bench {
     g.sc = c.m * c.n;
     return g;
   }
+#endif
   // Method xduel (campaign kit): immerdink and a baseline timed INTERLEAVED. While `xd` is set, run_matrix_family times the
   // baseline against the immerdink call in `imd_run` (writes a second C) and also writes the record "xduel-imd".
   struct XDuel {
@@ -1857,6 +1871,7 @@ struct Bench {
   }
 
   using GemmFn = std::function<void(const double*, const double*, double*)>;
+#ifndef IMD_BENCH_NO_BASELINES
   GemmFn cublas_gemm(cublasHandle_t h, cublasComputeType_t ct) {
     const BlasArgs g = blas_args();
     return [this, h, g, ct](const double* a, const double* bb, double* cc) {
@@ -1921,7 +1936,12 @@ struct Bench {
     record(full, variant, N, T, &acc, flops(), wsb, extra);
     xd_emit(T);
   }
+#endif  // IMD_BENCH_NO_BASELINES (cublas_gemm, run_matrix_family)
 
+#ifdef IMD_BENCH_NO_BASELINES
+  void method_dgemm(bool) { throw Failure(SKIP_NO_BASELINES); }
+  void method_emu(const std::string&, bool) { throw Failure(SKIP_NO_BASELINES); }
+#else
   void method_dgemm(bool energy) {
     BlasHandle H(s);
     CB(cublasSetMathMode(H.h, CUBLAS_PEDANTIC_MATH));
@@ -1969,6 +1989,7 @@ struct Bench {
                   std::to_string(CUBLAS_VER_MINOR) + " without it; build with a CUDA 13 toolkit (IMMERDINK_ENV)");
   }
 #endif
+#endif  // IMD_BENCH_NO_BASELINES
 
   void method_gemmul8(int N, bool fast, bool energy) {
 #ifdef IMD_BENCH_GEMMUL8
@@ -2017,6 +2038,9 @@ struct Bench {
                              " MiB allowed)");
       return;
     }
+#ifdef IMD_BENCH_NO_BASELINES
+    e.str("acc_dgemm", "skipped: built without baselines (no cuBLAS)");
+#else
     BlasHandle H(s);
     CB(cublasSetMathMode(H.h, CUBLAS_PEDANTIC_MATH));
     GemmFn gemm = cublas_gemm(H.h, CUBLAS_COMPUTE_64F_PEDANTIC);
@@ -2043,6 +2067,7 @@ struct Bench {
     e.num("acc_dgemm_max_relerr_cw", ad.max_cw).num("acc_dgemm_max_relerr_elem", ad.max_rel);
     e.integer("acc_vs_dgemm_n", (long long)h[2]).integer("acc_vs_dgemm_nonfinite", (long long)h[3]);
     e.num("acc_vs_dgemm_max_cw", mx).num("acc_vs_dgemm_mean_cw", h[2] ? sm / double(h[2]) : NAN);
+#endif
   }
 
   void method_imd(int N, int vec_mode, int g, int k4 = -1) {

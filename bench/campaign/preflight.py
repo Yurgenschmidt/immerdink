@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Preflight: what this GPU session can be trusted to measure, decided before any experiment runs (issue 109, Step 6).
 
-    preflight.py --out DIR [--build BUILD]          writes DIR/preflight.json; exit 0 = go, 5 = stop
+    preflight.py --out DIR [--build BUILD] [--kit KIT]   writes DIR/preflight.json; exit 0 = go, 5 = stop
 
 The runner calls it (manifest key `preflight_argv`) at the start and at every resume. It gathers facts (compute
 capability, SM count, driver and toolkit versions, MIG, other processes on the GPU, ECC and retired pages, the profiling
@@ -13,6 +13,12 @@ permission) and turns them into *capabilities*, names an experiment can list in 
   exclusive   no other process has a context on the GPU and MIG is off: timings are not shared with anyone
   clean       no uncorrected volatile ECC errors and no pending retired pages / remaps
   counters    ncu may read performance counters (RmProfilingAdminOnly is 0, or we are root)
+  numpy       python3 has numpy (the Python GPU tests need it; the kit itself does not)
+  baselines   cuBLAS, cuBLASLt and cuTENSOR load on this host (the kit's bench-base build and the `base` row)
+
+With --kit (an unpacked run kit, tools/build_kit.sh) the kit's own needs are checked too, and a failure stops the run: the
+host glibc must be at least the kit's glibc_min, and the driver must support the kit's CUDA major version (the CUDA
+runtime in the kit's lib/ needs it; within one major version, minor-version compatibility applies).
 
 A missing capability skips the experiments that need it, with the reason in COMPLETE.json; only a GPU that cannot be
 used at all (no context) stops the run. The facts and the decision are separate functions, so the rules are tested
@@ -33,7 +39,8 @@ import sys
 import time
 
 STOP = 5
-CAPS = ("gpu", "sm100", "tcgen05", "exclusive", "clean", "counters")
+CAPS = ("gpu", "sm100", "tcgen05", "exclusive", "clean", "counters", "numpy", "baselines")
+BASELINE_LIBS = ("libcublas.so.13", "libcublasLt.so.13", "libcutensor.so.2")
 
 
 def _run(argv, timeout=20):
@@ -70,12 +77,43 @@ def _toolkit_version(build):
     return None
 
 
-def gather(build=None):
+def _glibc():
+    try:
+        m = re.search(r"(\d+)\.(\d+)", os.confstr("CS_GNU_LIBC_VERSION") or "")
+        return (int(m.group(1)), int(m.group(2))) if m else None
+    except (ValueError, OSError):
+        return None
+
+
+def _host_extras(kit):
+    """Host facts beyond the GPU: glibc, numpy, the optional baseline libraries, and the kit's needs (kit.json)."""
+    import importlib.util
+    f = {"glibc": _glibc(), "numpy": importlib.util.find_spec("numpy") is not None, "baseline_libs": {}}
+    for lib in BASELINE_LIBS:
+        try:
+            ctypes.CDLL(lib)
+            f["baseline_libs"][lib] = True
+        except OSError:
+            f["baseline_libs"][lib] = False
+    if kit:
+        try:
+            with open(os.path.join(kit, "kit.json")) as fh:
+                k = json.load(fh)
+            g = (k.get("deps") or {}).get("glibc_min")
+            f["kit"] = {"name": k.get("kit"), "commit": k.get("commit"), "driver_min": k.get("driver_min"),
+                        "driver_full": k.get("driver_full"), "glibc_min": tuple(int(x) for x in g.split(".")) if g else None}
+        except (OSError, ValueError, KeyError, AttributeError) as e:
+            f["kit"] = {"error": f"kit.json: {e}"}
+    return f
+
+
+def gather(build=None, kit=None):
     """Facts about device 0 of CUDA_VISIBLE_DEVICES. Every lookup that fails leaves None and a note in `errors`."""
     f = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "errors": [], "is_root": os.geteuid() == 0,
          "toolkit_version": _toolkit_version(build), "spoof_cc": os.environ.get("IMD_KIT_SPOOF_CC")}
-    # The driver API only (libcuda.so.1 comes with every NVIDIA driver): the kit's binaries link cudart statically, so a host
-    # need not have libcudart on its library path (found on the 4090 rehearsal, 2026-12-11).
+    f.update(_host_extras(kit))
+    # The driver API only (libcuda.so.1 comes with every NVIDIA driver): preflight must not depend on the CUDA runtime, which
+    # a bare host lacks (the kit carries its own in lib/; found on the 4090 rehearsal, 2026-12-11).
     f["context"] = False
     try:
         cuda = ctypes.CDLL("libcuda.so.1")
@@ -138,6 +176,18 @@ def decide(f, own_pid=None):
     """Capabilities and notes from the facts. Pure: the tests call it with recorded facts."""
     caps, notes, stop = [], [], None
     own_pid = os.getpid() if own_pid is None else own_pid
+    kit = f.get("kit") or {}
+    if kit.get("error"):
+        return {"capabilities": caps, "notes": notes, "stop": kit["error"]}
+    if kit.get("glibc_min") and f.get("glibc") and tuple(f["glibc"]) < tuple(kit["glibc_min"]):
+        g, k = f["glibc"], kit["glibc_min"]
+        return {"capabilities": caps, "notes": notes,
+                "stop": f"host glibc {g[0]}.{g[1]} is older than the kit needs ({k[0]}.{k[1]}): its binaries cannot start"}
+    drv = f.get("driver_version")
+    if kit.get("driver_min") and drv and drv // 1000 < kit["driver_min"] // 1000:
+        return {"capabilities": caps, "notes": notes,
+                "stop": f"driver supports CUDA {drv // 1000}.{drv % 1000 // 10}; the kit's runtime is CUDA "
+                        f"{kit['driver_min'] // 1000}.x and needs a driver of that major version"}
     if not f.get("context"):
         stop = "no usable CUDA context: " + "; ".join(f.get("errors", [])) if f.get("errors") else "no usable CUDA context"
         return {"capabilities": caps, "notes": notes, "stop": stop}
@@ -180,7 +230,16 @@ def decide(f, own_pid=None):
         caps.append("counters")
     else:
         notes.append(f"performance counters need admin (RmProfilingAdminOnly {pa}): ncu rows are skipped")
-    drv, tk = f.get("driver_version"), f.get("toolkit_version")
+    if f.get("numpy"):
+        caps.append("numpy")
+    elif "numpy" in f:
+        notes.append("python3 has no numpy: the Python GPU tests are skipped")
+    bl = f.get("baseline_libs") or {}
+    if bl and all(bl.values()):
+        caps.append("baselines")
+    elif bl:
+        notes.append("baselines not available (missing: " + ", ".join(k for k, v in bl.items() if not v) + "): the base row is skipped")
+    drv, tk = f.get("driver_version"), f.get("toolkit_version") or kit.get("driver_full")
     if drv and tk and drv < tk:
         notes.append(f"driver supports CUDA {drv // 1000}.{drv % 1000 // 10}, the build is {tk // 1000}.{tk % 1000 // 10}: "
                      "it ran here (minor-version compatibility), but a failure later may be this")
@@ -191,9 +250,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True)
     p.add_argument("--build")
+    p.add_argument("--kit", help="an unpacked run kit: check its glibc and driver needs too")
     a = p.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
-    facts = gather(a.build)
+    facts = gather(a.build, a.kit)
     res = decide(facts)
     rec = {**res, "facts": facts}
     tmp = os.path.join(a.out, ".preflight.json.tmp")

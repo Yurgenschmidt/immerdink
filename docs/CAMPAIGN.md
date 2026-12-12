@@ -115,6 +115,8 @@ first B200 session). A *capability* is a name for something this session can be 
 | `exclusive` | no other process is on the GPU and MIG is off |
 | `clean` | no uncorrected ECC errors or pending page retirement |
 | `counters` | ncu may read performance counters |
+| `numpy` | python3 has numpy (the Python GPU tests need it) |
+| `baselines` | cuBLAS, cuBLASLt and cuTENSOR load on the host (the run kit's `bench-base` build) |
 
 - `preflight_argv` runs `bench/campaign/preflight.py` at every start and resume, before any experiment. Its
   `preflight.json` lists the capabilities granted. An experiment with `requires = [...]` runs only if every capability it
@@ -195,8 +197,20 @@ What is inside, and why:
 - `kit.json`: the commit, the toolkit, the minimum driver, and the paths the kit was built at. `SHA256SUMS` covers every
   file; a `.sha256` of the tarball sits beside it.
 
-The host needs only the NVIDIA driver, nvidia-smi, bash and python3. The CUDA runtime is linked into the binaries, so a
-driver of the toolkit's major version is enough (minor-version compatibility); preflight checks the driver first.
+The host needs only the NVIDIA driver, nvidia-smi, bash and python3. Three things make that true, and the first
+rehearsal kit (2026-12-11) failed all three, which is why each is now checked:
+
+- **glibc.** The kit is compiled against an old C library (a glibc 2.28 "sysroot" in the conda env `immerdink-kit`), so
+  it runs on any Linux with glibc 2.28 or newer. Built in the ordinary env, it needed glibc 2.38, which a common
+  Ubuntu 22.04 image does not have.
+- **Shared libraries.** The CUDA runtime, libstdc++ and libgcc_s come with the kit in `lib/`, and every binary finds them
+  (and its own build's libraries) through paths relative to itself (`$ORIGIN` RPATHs), not through the build machine's
+  paths. The vendor baselines (cuBLAS, cuTENSOR, GEMMul8) are compiled out of every bench build except `bench-base`
+  (`IMMERDINK_BENCH_BASELINES=OFF`), so the main binaries start without them. `tools/kit_deps.py` checks every binary
+  before the tarball is written and fails the build if one needs a library that is neither in the kit nor in the host
+  list (libc, libm, libdl, librt, libpthread, ld-linux, libcuda, libnvidia-ml).
+- **Driver.** The kit's CUDA runtime needs a driver of the same CUDA major version (within a major version, minor-version
+  compatibility applies). `preflight.py --kit DIR` stops the run if the driver or the host glibc is too old.
 There is usually no CMake there, so ctest cannot run the tests. Each test build therefore carries `tests.json`, ctest's own
 description of its tests (`ctest --show-only=json-v1`). `bench/campaign/kit_tests.py` runs it with the build-time paths
 rewritten to where the kit was unpacked:

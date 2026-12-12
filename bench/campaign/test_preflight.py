@@ -9,7 +9,8 @@ import preflight as pf
 B200 = {"context": True, "cc": (10, 0), "sms": 148, "errors": [], "is_root": False, "spoof_cc": None,
         "driver_version": 12090, "toolkit_version": 12090, "profiling_admin_only": 0, "remap_pending": False,
         "compute_apps": [], "smi": {"mig.mode.current": "Disabled", "ecc.errors.uncorrected.volatile.total": "0",
-                                    "retired_pages.pending": "No"}}
+                                    "retired_pages.pending": "No"},
+        "glibc": (2, 35), "numpy": True, "baseline_libs": {l: True for l in pf.BASELINE_LIBS}}
 
 
 def caps(**over):
@@ -71,6 +72,22 @@ class Decide(unittest.TestCase):
         r = caps(driver_version=12080, toolkit_version=12090)
         self.assertIsNone(r["stop"])
         self.assertTrue(any("minor-version" in n for n in r["notes"]))
+
+    def test_kit_needs_glibc_and_driver_major(self):
+        kit = {"name": "k", "driver_min": 13000, "driver_full": 13040, "glibc_min": (2, 28)}
+        self.assertIsNone(caps(kit=kit, driver_version=13020)["stop"])
+        self.assertIn("glibc 2.17", caps(kit=kit, glibc=(2, 17))["stop"])
+        self.assertIn("major version", caps(kit=kit, driver_version=12090)["stop"])
+        r = caps(kit=kit, driver_version=13020, toolkit_version=None)
+        self.assertTrue(any("minor-version" in n for n in r["notes"]), r["notes"])
+        self.assertIn("kit.json", caps(kit={"error": "kit.json: missing"})["stop"])
+
+    def test_numpy_and_baselines_are_capabilities(self):
+        r = caps(numpy=False, baseline_libs={"libcublas.so.13": True, "libcublasLt.so.13": True, "libcutensor.so.2": False})
+        self.assertNotIn("numpy", r["capabilities"])
+        self.assertNotIn("baselines", r["capabilities"])
+        self.assertTrue(any("libcutensor.so.2" in n for n in r["notes"]))
+        self.assertIsNone(r["stop"])
 
     def test_toolkit_version_from_cmake_cache(self):
         import tempfile

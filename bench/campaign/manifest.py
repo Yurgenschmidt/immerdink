@@ -39,7 +39,7 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER = re.compile(r"\b(TBD|TODO|FIXME|XXX)\b|\?\?")
 DEFAULT_MARGIN = 0.25
 PLACEHOLDERS_IN_ARGV = ("src", "build", "out", "class", "exp")
-CAPABILITIES = ("gpu", "sm100", "tcgen05", "exclusive", "clean", "counters")   # granted by preflight.py (issue 109)
+CAPABILITIES = ("gpu", "sm100", "tcgen05", "exclusive", "clean", "counters", "numpy", "baselines")   # granted by preflight.py (issue 109)
 
 
 class Finding:

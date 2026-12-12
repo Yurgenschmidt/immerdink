@@ -45,7 +45,9 @@
 #include <string>
 #include <vector>
 
+#ifndef IMD_CEIL_NO_CUBLASLT
 #include <cublasLt.h>
+#endif
 #include <cuda_runtime.h>
 
 #include "cutlass/cutlass.h"
@@ -127,7 +129,8 @@ __global__ void k_mma_peak(int iters, int32_t* out) {
   }
 }
 
-// --- cuBLASLt
+// --- cuBLASLt (compiled out with IMD_CEIL_NO_CUBLASLT: the run kit's builds without vendor libraries)
+#ifndef IMD_CEIL_NO_CUBLASLT
 struct LtPlan {
   cublasLtHandle_t h = nullptr;
   cublasLtMatmulDesc_t op = nullptr;
@@ -144,6 +147,7 @@ struct LtPlan {
     if (h) cublasLtDestroy(h);
   }
 };
+#endif
 
 // --- CUTLASS sm80 (batched: one problem per modulus, like K4's single launch over all N moduli)
 template <int TM, int TN, bool I8>
@@ -404,6 +408,11 @@ struct Fixture {
   Operands ops() const { return {A.as<int8_t>(), B.as<int8_t>(), C.p}; }
 };
 
+#ifdef IMD_CEIL_NO_CUBLASLT
+static Prepared make_cublaslt(const Problem&, const Operands&) {
+  throw Fail("skipped: built without baselines (IMMERDINK_BENCH_BASELINES=OFF: no cuBLASLt)");
+}
+#else
 static Prepared make_cublaslt(const Problem& P, const Operands& o) {
   if (P.batch != 1 || P.i8out) throw Fail("skipped: the cuBLASLt yardstick is a single int32-output GEMM");
   auto pl = std::make_shared<LtPlan>();
@@ -434,6 +443,7 @@ static Prepared make_cublaslt(const Problem& P, const Operands& o) {
   r.keep = pl;
   return r;
 }
+#endif
 
 static void time_variant(const std::string& name, Prepared& pr, const Problem& P, Fixture& fx, const Opt& o, double ops_override) {
   cudaStream_t s = nullptr;
