@@ -47,7 +47,10 @@ out="$(mkdir -p "${1:-$root/build/kit}" && cd "${1:-$root/build/kit}" && pwd)"
 env_dir="${IMMERDINK_ENV:-$HOME/miniforge3/envs/immerdink-kit}"
 [ -x "$env_dir/bin/nvcc" ] || { echo "no nvcc in $env_dir (set IMMERDINK_ENV)" >&2; exit 2; }
 export PATH="$env_dir/bin:$PATH"
-unset GCC_EXEC_PREFIX COMPILER_PATH
+# A shell with a conda env active exports compiler flags (CXXFLAGS with -isystem <base>/include, LDFLAGS with -rpath
+# <base>/lib) that CMake would read at configure time: the kit's builds must not depend on the shell they start from.
+unset GCC_EXEC_PREFIX COMPILER_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LDFLAGS_LD CUDAFLAGS NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
+command -v patchelf >/dev/null || { echo "no patchelf in $env_dir (conda install -n immerdink-kit -c conda-forge patchelf)" >&2; exit 2; }
 [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ] || { echo "the tree has uncommitted changes: a kit is built from a commit" >&2; exit 2; }
 commit="$(git -C "$root" rev-parse HEAD)"
 short="${commit:0:12}"
@@ -114,6 +117,15 @@ for b in $builds; do
      ! -name 'CMakeCache.txt' ! -name '*.cmake' ! -name '*.a' -print0 | tar --null -T - -cf -) | (mkdir -p "$stage/builds/$b" && tar -x -C "$stage/builds/$b")
   cp "$bdir/$b/CMakeCache.txt" "$stage/builds/$b/CMakeCache.txt"   # for the record: the exact options
 done
+# conda-forge's gcc adds -rpath <env>/lib to every link by itself, so the staged binaries are rewritten to keep only their
+# $ORIGIN-relative entries (the dynamic section only; code and SASS are untouched). kit_deps.py below checks the result.
+while IFS= read -r -d '' f; do
+  [ "$(head -c 4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue
+  rp="$(patchelf --print-rpath "$f" 2>/dev/null)" || continue
+  [ -n "$rp" ] || continue
+  keep="$(tr ':' '\n' <<< "$rp" | grep '^\$ORIGIN' | paste -sd: -)"
+  [ "$keep" = "$rp" ] || patchelf --set-rpath "$keep" "$f"
+done < <(find "$stage/builds" -type f -print0)
 mkdir -p "$stage/lib"
 for l in libcudart.so.13 libstdc++.so.6 libgcc_s.so.1; do   # the runtime libraries the binaries link from the env
   [ -e "$env_dir/lib/$l" ] || { echo "no $env_dir/lib/$l" >&2; exit 1; }
