@@ -690,6 +690,18 @@ int main(int argc, char** argv) {
   if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) { fprintf(stderr, "no CUDA device\n"); return 1; }
   g_gpu = prop.name;
   g_sms = prop.multiProcessorCount;
+  {   // a build for other architectures (e.g. the run kit's sm_100a-only one on an RTX 4090): one clear skip, not an error per row
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, k_fill) != cudaSuccess) {
+      cudaGetLastError();
+      Rec r;
+      r.s("method", "ceiling").s("variant", "(all)")
+          .s("status", "skipped: this imd_ceiling has no code for compute capability " + std::to_string(prop.major) + "." +
+                           std::to_string(prop.minor) + " (built for other architectures)");
+      emit(r);
+      return 0;
+    }
+  }
   std::vector<std::string> variants;
   {
     std::string v = a.count("variants") ? a["variants"] : "";
