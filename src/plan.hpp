@@ -21,7 +21,8 @@ namespace imd::detail {
 // caller when p.swapped). Reads `p` only. Returns SUCCESS or CUDA_ERROR (launch errors
 // only; no sync). v1.7 (DESIGN §6b): packed[x] is the packed buffer of the GEMM's operand x
 // (post-swap) when p.packed has bit x (read only: its sigma, flags and residues at
-// p.pack_off[x]); nullptr otherwise or when it is not read.
+// p.pack_off[x]); nullptr otherwise or when it is not read. §6b.12: A (B) may be null when it
+// is packed and the path is the emulated GEMM: flagged outputs are then NaN.
 imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, const double* B,
                               double beta, double* C, void* ws, cudaStream_t stream,
                               const void* const* packed = nullptr);
@@ -52,7 +53,7 @@ cudaError_t kernel_occupancy_w(int32_t kernel, int32_t w, int32_t* out);
 cudaError_t kernel_versions(int32_t kernel, int32_t w, int32_t* binary, int32_t* ptx);
 // The same for the launches without an IMD_PERF_KERNEL_* id (index 0 .. kExtraKernels - 1; cudaErrorInvalidValue
 // beyond). Their failing_kernel id in imd_device_info_t is IMD_PERF_KERNEL_COUNT + index.
-constexpr int32_t kExtraKernels = 23;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions)
+constexpr int32_t kExtraKernels = 24;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions); 23: k5_nan (§6b.12)
 cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx);
 
 // K0 (contract.cu): write the p.vec_count scatter vectors to `vec` from p.vec_desc, on

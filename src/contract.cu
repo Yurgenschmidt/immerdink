@@ -4,6 +4,7 @@
 //   K1 scale  A rows, B cols: non-finite flags and shifts sigma / tau (int16)
 //   per residue group G:  K2 / K3 pack A, B -> int8 residues;  K4 GEMMs (gemm_k4.cu)
 //   K5 crt    per (lambda, i, j): flagged ? native fma dot : exact CRT, one rounding; alpha/beta
+//   k5_nan    only with a packed operand: NaN where K5 lacked the FP64 data (DESIGN §6b.12)
 // Fused variants (chosen at plan time, analysis.hpp): KF (v1.4, k_hat <= 1024) = K0 + K1 +
 // group 1's packs in one launch; KL (v1.6, per operand, k_hat > 1024) = K1 + group 1's pack
 // of that operand in one launch (one DRAM read of the operand instead of two).
@@ -1069,6 +1070,39 @@ __global__ void __launch_bounds__(kThreads) k_direct(OutArgs a) {
        idx += int64_t{gridDim.x} * blockDim.x) {
     const int64_t j = idx % a.n, t = idx / a.n, i = t % a.m, lam = t / a.m;
     store_out(a, a.c_bat[lam] + a.c_row[i] + a.c_col[j], native_dot(a, lam, i, j));
+  }
+}
+
+// §6b.12: NaN for the outputs of every A row and B column whose flag has a bit of `mask`; runs
+// after K5, in calls with a packed operand. A row's flag byte: 0 finite, 1 holds Inf or NaN, 2
+// begun but never packed. mask = 2: the native path has served the rows with flag 1; mask = 3: it
+// could not, an operand's FP64 data is missing (K5 was given k = 0, so it read none and wrote a
+// placeholder). A NaN product makes C NaN whatever alpha (not 0 here) and beta are, so C is not
+// read. This is a kernel of its own because K5's speed is sensitive to any change of its code (the
+// compiler orders its plane loads differently: up to 36 % slower on the RTX 4090).
+// A block takes 256 rows at a time, b m rows of A and then b n of B, and writes a hit row with all
+// its threads. An output with both rows hit is written twice, with the same value.
+constexpr unsigned kFlagNonFinite = 1, kFlagNeverPacked = 2;
+__global__ void __launch_bounds__(kThreads) k5_nan(OutArgs a, unsigned mask) {
+  __shared__ bool s_hit[kThreads];
+  const int64_t rows_a = a.b * a.m, rows = rows_a + a.b * a.n;
+  const double nan = __longlong_as_double(0x7FF8000000000000LL);
+  for (int64_t t0 = blockIdx.x * int64_t{kThreads}; t0 < rows; t0 += int64_t{gridDim.x} * kThreads) {
+    const int64_t t = t0 + threadIdx.x;
+    const unsigned f = t >= rows ? 0u : t < rows_a ? a.fA[t] : a.fB[t - rows_a];
+    const bool hit = (f & mask) != 0;
+    s_hit[threadIdx.x] = hit;
+    if (__syncthreads_or(hit) == 0) continue;  // the usual case
+    for (int r = 0; r < kThreads; ++r) {
+      if (!s_hit[r]) continue;
+      const bool is_a = t0 + r < rows_a;
+      const int64_t q = is_a ? t0 + r : t0 + r - rows_a, len = is_a ? a.m : a.n;
+      const int64_t lam = q / len, x = q % len, other = is_a ? a.n : a.m;
+      const int64_t base = a.c_bat[lam] + (is_a ? a.c_row[x] : a.c_col[x]);
+      const int64_t* v = is_a ? a.c_col : a.c_row;
+      for (int64_t y = threadIdx.x; y < other; y += kThreads) a.C[base + v[y]] = nan;
+    }
+    __syncthreads();  // s_hit is rewritten by the next iteration
   }
 }
 
@@ -2779,7 +2813,13 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
 
   // K5
   out.sA = sA, out.sB = sB, out.fA = fA, out.fB = fB, out.W = W;
+  // §6b.12: without the FP64 data of a packed operand the native path must not read: no k-bar.
+  const bool has_data = A != nullptr && B != nullptr;
+  if (!has_data) out.k = 0;
   if (!launch_k5_for(p, out, stream)) return IMD_STATUS_CUDA_ERROR;  // unreachable: N in 2..20
+  if (p.packed != 0)
+    k5_nan<<<blocks_for(p.b * (p.m + p.n)), kThreads, 0, stream>>>(
+        out, has_data ? kFlagNeverPacked : kFlagNeverPacked | kFlagNonFinite);
   IMD_PROF(stream, "K5 crt");
   return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
 }
@@ -2986,6 +3026,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 14: return k5f_versions<true, true>(binary, ptx);    // issue 21 k5ro: the FP64-finish twins of 12 and 13 (same module)
     case 15: return k5f_versions<false, true>(binary, ptx);
     case 16: case 17: case 18: case 19: case 20: case 21: case 22: return hw_kernel_versions(index - 16, binary, ptx);  // DESIGN §6i.7
+    case 23: return versions_of(k5_nan, binary, ptx);   // issue 82: NaN for flagged outputs of a packed call
     default: return cudaErrorInvalidValue;
   }
 }

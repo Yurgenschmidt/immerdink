@@ -153,6 +153,18 @@
 (*               semantic invariant depends on them); the models show the  *)
 (*               enumerated space distinguishes every adjacent pair.       *)
 (*                                                                         *)
+(* Packed operands without their FP64 data (DESIGN §6b.12): the null rule  *)
+(* of imd_contract_packed; nul x mode x alpha = 0 (ExNoData), k = 0 and     *)
+(* empty outputs, C apart from A and B or on A's memory:                   *)
+(*  pos_pack_nodata_a / _b / _ab   A / B / both packed                      *)
+(*  neg_nodata_inline  Drop "NoDataInline": a null in-line operand is       *)
+(*               accepted: NoNullDeref.                                     *)
+(*  neg_nodata_direct  Drop "NoDataDirect": a null packed operand accepted  *)
+(*               in mode DIRECT: NoNullDeref.                               *)
+(*  neg_nodata_strict  Drop "NoDataStrict": always rejected: StatusCorrect. *)
+(*  neg_witness_reuse_tile  NeverReusesTile (pos_pack_nodata_a: C is        *)
+(*               accepted on the memory of the dropped tile).               *)
+(*                                                                         *)
 (* D1 packed operands (DESIGN §6b; every model above has Packing = "none", *)
 (* PackEnum = "plan"). Witnesses "pk_*" at the end of this module.         *)
 (*  pos_pack_a      A packed, ranks <= 2, ColRow, every order of the plan's *)
@@ -263,6 +275,12 @@ ExOrder   == {Ex("EMULATE", nl, ms, wp, dw) :
                 dw \in {-1, 0}}
              \cup {ExA0("EMULATE", nl, Mis0, <<"far", "after", 0>>, 0) :
                     nl \in {{}, {"A"}, {"B"}, {"A", "B"}, {"ws"}}}
+\* §6b.12: which pointers are null x mode x alpha = 0.
+ExNoData  == {[Ex(md, nl, Mis0, <<"far", "after", 0>>, 0) EXCEPT !.a0 = a] :
+                md \in {"EMULATE", "DIRECT"}, a \in BOOLEAN,
+                nl \in {{}, {"A"}, {"B"}, {"A", "B"}, {"C"}, {"ws"}}}
+C0100     == {0, 100}
+B50       == {50}
 \* §3.2 kappa policy: mode x rounding (rn) x symbolic T (tn).
 ExK(md, r, t) == [XDef EXCEPT !.mode = md, !.rn = r, !.tn = t]
 ExKappa   == {ExK("EMULATE", TRUE, t) : t \in 1..3}

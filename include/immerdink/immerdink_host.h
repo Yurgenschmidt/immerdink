@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 19 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 24 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -84,7 +84,14 @@ extern "C" {
                                       IMD_PERF_MARK_*;
                                   18: not in this library: kept for packing in pieces (issue 82);
                                   19: 16 and 17 in one library, nothing else new. A version of 19
-                                      does not mean that 18's functions exist */
+                                      does not mean that 18's functions exist;
+                                  20-23: not in this library (issue 75's batch index and staged C,
+                                      the user-table line, the B200 line);
+                                  24: 19 plus contracting a packed operand without its FP64 data
+                                      (§6b.12: imd_contract_packed accepts data = NULL for a packed
+                                      slot of an IMD_EMULATE plan; flags 1 and 2 give NaN there),
+                                      IMD_FEATURE_PACKED_NO_DATA. A version of 24 does not mean
+                                      that 18's or 20-23's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -317,7 +324,8 @@ IMD_API imd_status_t imd_lowering(const imd_tensor_t* A, const imd_tensor_t* B,
  * k_hat = ceil(k)_16; format 2, host API 9: k_hat = ceil(k)_64; a pack's format is that of
  * its k, 2 iff k > 96, §4b):
  *   sig   int16 sigma of row (lambda, rho) at index lambda r + rho
- *   flag  u8 flag, same index
+ *   flag  u8 flag, same index: 0 finite, 1 the row holds an Inf or NaN (2, never packed, is
+ *         reserved for packing in pieces, DESIGN §6b.12; a contraction gives NaN for it)
  *   res   int8 residue of plane l, row (lambda, rho), k-bar at l b r k_hat + (lambda r + rho)
  *         k_hat + k-bar; zero K padding; a zeroed tail of (ceil(r)_16 - r) k_hat bytes
  * regions at 256-aligned offsets, every byte written (gaps 0). imd_pack (immerdink.h) writes
@@ -450,7 +458,8 @@ IMD_API imd_status_t imd_workspace_layout_packed(const imd_tensor_t* A, const im
 /* imd_lowering of the packed plan (imd_plan_create_packed): the same statuses as
  * imd_workspace_size_packed, then the §3.2 RN acceptance (kappa >= T -> NOT_SUPPORTED, last).
  * workspace_bytes, fused, fused_large, kernel_launches and the plan bytes describe the packed
- * plan (no K1 or pack launch for a packed operand; KF / KL work on the in-line operand only);
+ * plan (no K1 or pack launch for a packed operand; KF / KL work on the in-line operand only;
+ * one more launch after K5, see data = NULL in immerdink.h);
  * version 5 adds packed (caller's operands) and pack_mismatch (the reason of PACK_MISMATCH,
  * with lowered = 1 and the summary fields valid as for NOT_SUPPORTED). */
 IMD_API imd_status_t imd_lowering_packed(const imd_tensor_t* A, const imd_tensor_t* B,

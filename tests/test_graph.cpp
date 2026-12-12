@@ -113,10 +113,13 @@ void run(const char* name, std::vector<int64_t> eA, std::vector<int32_t> lA, std
 // v1.7 (DESIGN §6b.7): imd_pack + imd_contract_packed captured into ONE graph (the pack
 // rewritten, then read, per replay) and replayed twice; each replay bit-identical to the
 // uncaptured plain imd_contract (imd_pack_desc_for packs reproduce it bit for bit).
-// `which`: bit 0 / 1 = pack the caller's A / B.
+// `which`: bit 0 / 1 = pack the caller's A / B. `drop` (DESIGN §6b.12): the graph overwrites the
+// packed operands' FP64 memory right after the packs, and the contraction gets data = NULL for
+// them; the outputs that are not finite in the plain call are then NaN.
 void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> lA,
                 std::vector<int64_t> eB, std::vector<int32_t> lB, std::vector<int64_t> eC,
-                std::vector<int32_t> lC, int N, int g, int which, int vec, imd_handle_t h) {
+                std::vector<int32_t> lC, int N, int g, int which, int vec, imd_handle_t h,
+                bool drop = false) {
   const auto sA = dense(eA), sB = dense(eB), sC = dense(eC);
   const imd_tensor_t A{int32_t(eA.size()), eA.data(), sA.data(), lA.data()};
   const imd_tensor_t B{int32_t(eB.size()), eB.data(), sB.data(), lB.data()};
@@ -163,13 +166,17 @@ void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> 
   CHECK(cudaStreamSynchronize(s) == cudaSuccess);
   CHECK(cudaMemcpy(ref.data(), dC, nC * 8, cudaMemcpyDeviceToHost) == cudaSuccess);
   // capture: the packs, then the packed contraction, on one stream (stream order is RAW)
-  const imd_operand_t opA = {dA, dP[0], pb[0], hp[0]}, opB = {dB, dP[1], pb[1], hp[1]};
+  const bool dropA = drop && hp[0] != nullptr, dropB = drop && hp[1] != nullptr;
+  const imd_operand_t opA = {dropA ? nullptr : dA, dP[0], pb[0], hp[0]};
+  const imd_operand_t opB = {dropB ? nullptr : dB, dP[1], pb[1], hp[1]};
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t exec = nullptr;
   imd_status_t st[3] = {IMD_STATUS_SUCCESS, IMD_STATUS_SUCCESS, IMD_STATUS_SUCCESS};
   CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal) == cudaSuccess);
   for (int x = 0; x < 2; ++x)
     if (hp[x]) st[x] = imd_pack(hp[x], x == 0 ? dA : dB, dP[x], pb[x], dPw[x], pw[x], s);
+  if (dropA) CHECK(cudaMemsetAsync(dA, 0x3F, nA * 8, s) == cudaSuccess);  // other finite numbers
+  if (dropB) CHECK(cudaMemsetAsync(dB, 0x3F, nB * 8, s) == cudaSuccess);
   st[2] = imd_contract_packed(packed, 1.0, &opA, &opB, 0.5, dC, ws, wsp, s);
   CHECK(cudaStreamEndCapture(s, &graph) == cudaSuccess);
   CHECK(st[0] == IMD_STATUS_SUCCESS && st[1] == IMD_STATUS_SUCCESS && st[2] == IMD_STATUS_SUCCESS);
@@ -177,6 +184,8 @@ void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> 
   for (int replay = 0; replay < 2; ++replay) {
     CHECK(cudaMemcpyAsync(dC, c0.data(), nC * 8, cudaMemcpyHostToDevice, s) == cudaSuccess);
     CHECK(cudaMemsetAsync(ws, 0xA5, wsp, s) == cudaSuccess);
+    if (dropA) CHECK(cudaMemcpyAsync(dA, a.data(), nA * 8, cudaMemcpyHostToDevice, s) == cudaSuccess);
+    if (dropB) CHECK(cudaMemcpyAsync(dB, b.data(), nB * 8, cudaMemcpyHostToDevice, s) == cudaSuccess);
     for (int x = 0; x < 2; ++x)  // the graph must rewrite every packed byte it reads
       if (hp[x]) CHECK(cudaMemsetAsync(dP[x], 0xA5, pb[x], s) == cudaSuccess);
     CHECK(cudaGraphLaunch(exec, s) == cudaSuccess);
@@ -184,6 +193,12 @@ void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> 
       std::fprintf(stderr, "%s vec_mode %d replay %d: %s\n", name, vec, replay, cudaGetErrorString(e));
     CHECK(cudaGetLastError() == cudaSuccess);
     CHECK(cudaMemcpy(got.data(), dC, nC * 8, cudaMemcpyDeviceToHost) == cudaSuccess);
+    if (drop) {  // a flagged output must be NaN; then compare the others
+      int64_t flagged = 0;
+      for (int64_t i = 0; i < nC; ++i)
+        if (!std::isfinite(ref[i]) && std::isnan(got[i])) got[i] = ref[i], ++flagged;
+      CHECK(flagged > 0 && flagged < nC);
+    }
     if (std::memcmp(got.data(), ref.data(), nC * 8) != 0) {
       std::fprintf(stderr, "FAIL %s vec_mode %d: packed replay %d differs from the plain call\n",
                    name, vec, replay);
@@ -191,7 +206,7 @@ void run_packed(const char* name, std::vector<int64_t> eA, std::vector<int32_t> 
     }
   }
   std::printf("  ok  %s, vec_mode %d: imd_pack + imd_contract_packed captured, replayed twice, "
-              "bit-identical to imd_contract\n", name, vec);
+              "bit-identical to imd_contract%s\n", name, vec, drop ? " (flagged outputs: NaN)" : "");
   cudaGraphExecDestroy(exec);
   cudaGraphDestroy(graph);
   cudaStreamDestroy(s);
@@ -247,6 +262,10 @@ int main() {
                {3, 2}, {200, 40}, {1, 2}, 8, 3, 2, vec, h);
     run_packed("packed A, batched lik,lkj->ilj N=9", {4, 64, 200}, {4, 1, 3}, {4, 200, 48},
                {4, 3, 2}, {64, 4, 48}, {1, 4, 2}, 9, 0, 1, vec, h);
+    run_packed("packed A without its FP64 data, matrix 300x200x700 N=14 g=5", {300, 700}, {1, 3},
+               {700, 200}, {3, 2}, {300, 200}, {1, 2}, 14, 5, 1, vec, h, true);
+    run_packed("packed A and B without their FP64 data, matrix 300x200x700 N=8", {300, 700}, {1, 3},
+               {700, 200}, {3, 2}, {300, 200}, {1, 2}, 8, 0, 3, vec, h, true);
   }
   imd_destroy(h);
   if (const char* r = std::getenv("IMD_TEST_REQUIRE_K5FIN"); r != nullptr && std::atoi(r) != 0) {

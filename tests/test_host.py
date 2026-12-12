@@ -662,7 +662,8 @@ def check_packed(direct, descs, opts, rng, what):
             pa, pb = (0 if pbits & 1 else 1), (0 if pbits & 2 else 1 + zr)
             head = 1 if fused else k0 + (0 if pbits & 1 else 1) + (0 if pbits & 2 else 1)
             group1 = 0 if fused else (0 if fl & 1 else pa) + (0 if fl & 2 else pb)
-            want_l = head + (low["num_groups"] - 1) * (pa + pb) + group1 + low["gemm_launches"] + 1
+            want_l = head + (low["num_groups"] - 1) * (pa + pb) + group1 + low["gemm_launches"] + 1 \
+                + (1 if pbits else 0)          # K5; §6b.12: and k5_nan
             if low["kernel_launches"] != want_l or low["fused"] != int(fused) or \
                     low["fused_large"] != fl:
                 raise Fail(f"{what}: packed launches {low['kernel_launches']} fused "
@@ -2829,6 +2830,11 @@ def suite_perf(args):
     p = host.predict(spec, ext, N=14, packing=(pa, None))
     if p.phase("KL A") is not None or p.phase("KL B") is None or p.phase("K2 pack A"):
         raise Fail(f"packed A: {[q.name for q in p.phases]}")
+    if p.phase("call").x[1] != p.kernel_launches - 1:  # §6b.12: k5_nan is not in the call term
+        raise Fail(f"packed A: call {p.phase('call').x}, {p.kernel_launches} launches")
+    p0 = host.predict(spec, ext, N=14, packing=(pa, None), alpha_zero=True)  # K0 and beta only
+    if p0.phase("call").x[1] != p0.kernel_launches:
+        raise Fail(f"packed A, alpha = 0: call {p0.phase('call').x}, {p0.kernel_launches} launches")
     pp = host.predict_pack(pa)
     lay = host.pack_layout(pa)
     if [q.name for q in pp.phases] != ["pack prep", "pack KL", "call"] or \

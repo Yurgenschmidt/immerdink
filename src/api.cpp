@@ -437,13 +437,17 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
       return IMD_STATUS_PACK_MISMATCH;  // host-only compare of O(rank) words
     }
   }
-  // §6 null rule with `data`; a packed slot's buffer whenever it is read.
+  // §6 null rule with `data`; a packed slot's buffer whenever it is read. §6b.12: a packed
+  // operand of an EMULATE plan may come without its FP64 data (flagged outputs are then NaN).
+  // Only the mode and the slot decide that. No such plan takes the native kernel: a pack has k != 1.
   const bool reads_ab = alpha != 0.0 && e.k != 0;
   const bool reads_pack = reads_ab && imd::detail::emulates(e);
   const uint64_t need = e.layout.total;
-  if (C == nullptr || (reads_ab && (A->data == nullptr || B->data == nullptr)) ||
-      (need > 0 && ws == nullptr))
-    return IMD_STATUS_INVALID_VALUE;
+  if (C == nullptr || (need > 0 && ws == nullptr)) return IMD_STATUS_INVALID_VALUE;
+  for (int x = 0; x < 2; ++x)
+    if (reads_ab && op[x]->data == nullptr &&
+        (plan->slot_key[x].empty() || plan->options.mode != IMD_EMULATE))
+      return IMD_STATUS_INVALID_VALUE;
   for (int x = 0; x < 2; ++x)
     if (!plan->slot_key[x].empty() && reads_pack && e.pack_bytes[role[x]] > 0 &&
         op[x]->packed == nullptr)
