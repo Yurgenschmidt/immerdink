@@ -48,6 +48,7 @@ class KitTests(unittest.TestCase):
             T("gpu_hang", [PY, "-c", "import time; time.sleep(30)"], TIMEOUT=0.5),
             T("needs_cmake", ["/build-host/env/bin/cmake", "-P", SRC + "/x.cmake"]),
             T("gone", [BUILDS + "/t/not_built"]),
+            T("pytest_gone", [PY, "-m", "surely_not_a_module_xyz", "-q"]),
         ]
         rc, r = self.run_kit(tests)
         self.assertEqual(rc, 1)
@@ -57,6 +58,7 @@ class KitTests(unittest.TestCase):
         self.assertLess(r["gpu_hang"]["seconds"], 10)
         self.assertEqual(r["needs_cmake"]["status"], "skipped")
         self.assertIn("not in the kit", r["gone"]["reason"])
+        self.assertIn("surely_not_a_module_xyz", r["pytest_gone"]["reason"])
 
     def test_gpu_only_and_env(self):
         tests = [T("host_a", [PY, "-c", "pass"]), T("gpu_ok", [PY, SRC + "/tests/ok.py"])]

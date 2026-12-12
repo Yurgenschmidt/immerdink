@@ -18,6 +18,7 @@ JSON line per test: name, status (passed / failed / timeout / skipped), rc, seco
 failed or timed out, 1 otherwise, 2 on a usage error.
 """
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -71,6 +72,9 @@ def prepare(test, meta, kit, python, build, default_timeout):
     for c in cmd:
         if meta["paths"].get("cmake") and c == meta["paths"]["cmake"]:
             return {"skip": "needs cmake, not on the host"}
+    for i, c in enumerate(cmd[:-1]):   # python -m <module>: a module the host python lacks (pytest) is a skip, not a failure
+        if c == "-m" and cmd[0] == python and importlib.util.find_spec(cmd[i + 1]) is None:
+            return {"skip": f"needs the python module {cmd[i + 1]}, not on the host"}
     exe = cmd[0]
     if os.path.isabs(exe) and not os.path.exists(exe):
         return {"skip": f"{exe} is not in the kit"}

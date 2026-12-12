@@ -1182,7 +1182,8 @@ struct Bench {
     Json j;
     j.str("method", method).str("variant", variant).integer("N", N);
     if (energy) j.str("bench_mode", "energy");  // so the energy tables list the failure
-    j.str("status", "error: " + why);
+    // a deliberate skip (e.g. a baseline compiled out of the run kit's builds) stays a skip, as in imd_ceiling
+    j.str("status", why.rfind("skipped:", 0) == 0 ? why : "error: " + why);
     emit(j);
   }
 
