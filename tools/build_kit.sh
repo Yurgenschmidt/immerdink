@@ -25,7 +25,7 @@
 #   - glibc: the build env compiles against a glibc 2.28 sysroot (env immerdink-kit: conda sysroot_linux-64=2.28), so the
 #     binaries need glibc >= 2.28, not the build machine's (2.43 here: the immerdink env's 2.39 sysroot gave GLIBC_2.38).
 #   - shared libraries: lib/ carries libcudart, libstdc++ and libgcc_s from the env; binaries find it and their own build's
-#     libraries through $ORIGIN-relative RPATHs. A check after staging fails the kit if any binary needs a library that is
+#     libraries through $ORIGIN-relative RPATHs only (an absolute one is an error of the check below). A check after staging fails the kit if any binary needs a library that is
 #     neither in the kit nor in the host list (libc, libm, libdl, librt, libpthread, ld-linux, libcuda, libnvidia-ml); for
 #     bench-base, cuBLAS / cuBLASLt / cuTENSOR are allowed and recorded as that build's host requirements.
 # Not built yet (later commits): the progress-recorder build, the instruction-counter build, the kit-only K4 variants.
@@ -69,7 +69,11 @@ common=(-DCMAKE_BUILD_TYPE=Release -DIMMERDINK_WERROR=ON -DIMMERDINK_CUTLASS_DIR
         -DCMAKE_C_COMPILER="$env_dir/bin/gcc" -DCMAKE_CXX_COMPILER="$env_dir/bin/g++"
         -DCMAKE_CUDA_COMPILER="$env_dir/bin/nvcc" -DCMAKE_CUDA_HOST_COMPILER="$env_dir/bin/g++"
         -DPython3_EXECUTABLE="$env_dir/bin/python3"
-        -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON '-DCMAKE_BUILD_RPATH=$ORIGIN/../../lib;$ORIGIN/../../../lib')
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF
+        '-DCMAKE_INSTALL_RPATH=$ORIGIN;$ORIGIN/..;$ORIGIN/immerdink;$ORIGIN/../../lib;$ORIGIN/../../../lib')
+# Only $ORIGIN-relative RPATHs: the binary's own directory, its parent (tests/ next to the library), immerdink/ (the bench's
+# library), and the kit's lib/ two or three levels up (builds/<b>/x, builds/<b>/tests/x). No absolute path of this machine:
+# CMake's default build RPATH also lists the link directories (the conda env), which would hide a missing kit library here.
 command -v ninja >/dev/null && common+=(-G Ninja)
 
 build_one() {   # name source-dir archs tcgen05 extra-cuda-flags baselines targets...

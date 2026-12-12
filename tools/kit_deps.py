@@ -7,8 +7,8 @@ the NVIDIA driver? Runs on the build machine (needs binutils' readelf), before t
 For every ELF file under STAGE/builds and STAGE/lib:
   - each NEEDED library must be in the kit (STAGE/lib, or a shared library of the same build) or on the host list below;
     for the bench-base build, cuBLAS / cuBLASLt / cuTENSOR are allowed and reported as that build's host requirements;
-  - no RPATH / RUNPATH entry may point into the build tree (it would be the build machine's path; build_kit.sh makes the
-    build-tree entries $ORIGIN-relative);
+  - every RPATH / RUNPATH entry must be $ORIGIN-relative: an absolute one is a path of the build machine (its build tree or
+    conda env), which on the build machine itself would hide a library missing from the kit;
   - the highest GLIBC symbol version is reported as glibc_min (the oldest host glibc that can run the kit); above
     KIT_GLIBC_MAX (default 2.28, the build env's sysroot) it is an error: the kit was built with the wrong env.
 """
@@ -75,8 +75,9 @@ def check(stage, build_roots=()):
                     continue
                 errors.append(f"{rel}: needs {lib}, which is neither in the kit nor on the host list")
             for r in rpath:
-                if any(r == b or r.startswith(b.rstrip("/") + "/") for b in build_roots):
-                    errors.append(f"{rel}: RPATH {r} points into the build tree")
+                if not r.startswith("$ORIGIN"):
+                    where = " (the build tree)" if any(r == b or r.startswith(b.rstrip("/") + "/") for b in build_roots) else ""
+                    errors.append(f"{rel}: RPATH {r} is an absolute path of the build machine{where}")
     have_cxx = set()
     if "libstdc++.so.6" in kit_lib:
         out = subprocess.run(["readelf", "-VW", os.path.join(stage, "lib", "libstdc++.so.6")], capture_output=True, text=True).stdout
