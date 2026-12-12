@@ -19,7 +19,8 @@
 #                          bench/GEMMUL8_PIN); without it that method is compiled out
 #   (cuBLAS is always linked: methods dgemm and, with a CUDA 13 cuBLAS, emu)
 #   IMMERDINK_LIBRARY      link this prebuilt libimmerdink.so instead of building one
-#   WITH_CEILING=1         also build imd_ceiling (INT8 ceilings, bench/ceiling; a Hopper build compiles it for sm_90a)
+#   WITH_CEILING=1         also build imd_ceiling (INT8 ceilings, bench/ceiling; a Hopper build compiles it for sm_90a,
+#                          a build for cc 10.0 for sm_100a with the B200 probes, and then imd_ceiling_sm90 if 90 is listed too)
 #   IMMERDINK_K4_TCGEN05   ON / OFF: build the B200 tcgen05 K4 backend (issue 109; forced-only, --k4b tcgen05). Default: ON when
 #                          the architectures include 100 (a B200 build: a benchmark there must be able to force it), else OFF
 # The build is CPU-heavy: it runs under nice and takes the machine-wide benchmark lock,
@@ -82,7 +83,11 @@ exec 9>"${TLC_LOCK:-$rt/immerdink-tlc.lock}"
 flock 9
 cmake "${cfg[@]}"
 targets=(--target imd_bench)
-if [ "${WITH_CEILING:-0}" = 1 ]; then targets+=(--target imd_ceiling); fi    # issue 16: the INT8 ceilings (bench/ceiling)
+if [ "${WITH_CEILING:-0}" = 1 ]; then    # issue 16: the INT8 ceilings (bench/ceiling); issue 109: imd_ceiling_sm90 beside a B200 one
+  targets+=(--target imd_ceiling)
+  if ninja -C "$build" -t targets all 2>/dev/null | grep -q '^imd_ceiling_sm90:' || \
+     grep -q '^imd_ceiling_sm90:' "$build/Makefile" 2>/dev/null; then targets+=(--target imd_ceiling_sm90); fi
+fi
 nice -n 19 "$root/tools/memcap.sh" cmake --build "$build" "${targets[@]}" -j "$(( ${JOBS:-4} < 4 ? ${JOBS:-4} : 4 ))"
 echo "built: $build/imd_bench"
-if [ "${WITH_CEILING:-0}" = 1 ]; then echo "built: $build/imd_ceiling"; fi
+if [ "${WITH_CEILING:-0}" = 1 ]; then echo "built: $build/imd_ceiling"; [ -x "$build/imd_ceiling_sm90" ] && echo "built: $build/imd_ceiling_sm90"; fi

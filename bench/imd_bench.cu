@@ -62,7 +62,9 @@
 // is a double-double (Dot2) dot product computed on the device; the host holds only the
 // samples (no operand copies), so host RSS is small for every shape. Reported: max |c - r| / |r| and the
 // normwise max |c - r| / (||a_i||_2 ||b_j||_2) of DESIGN §3.8.
+#ifndef IMD_BENCH_NO_BASELINES
 #include <cublas_v2.h>
+#endif
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <sys/resource.h>
@@ -144,12 +146,15 @@ struct Failure : std::runtime_error {
     if (s_ != IMD_STATUS_SUCCESS) throw Failure(std::string(#x) + ": " + imd_status_string(s_)); \
   } while (0)
 
+#define SKIP_NO_BASELINES "skipped: built without baselines (IMMERDINK_BENCH_BASELINES=OFF; the run kit has a bench-base build)"
+#ifndef IMD_BENCH_NO_BASELINES
 #define CB(x)                                                                                \
   do {                                                                                       \
     cublasStatus_t s_ = (x);                                                                 \
     if (s_ != CUBLAS_STATUS_SUCCESS)                                                         \
       throw Failure(std::string(#x) + ": " + cublasGetStatusName(s_));                       \
   } while (0)
+#endif
 
 #ifdef IMD_BENCH_CUTENSOR
 #define CT(x)                                                                                \
@@ -484,6 +489,7 @@ __global__ void k_gather(const double* C, const size_t* idx, size_t ns, double* 
 // Full-matrix comparison (method imd, outside every timed region): x = the emulation's C, y = native cuBLAS DGEMM's C, S = (|A||B|)
 // (a DGEMM on |A|, |B|; its own rounding is irrelevant as a scale). Per entry d = |x - y| / S (entries with S == 0 are skipped);
 // reports the max (as the bits of a positive double, for atomicMax), the sum and the counts.
+#ifndef IMD_BENCH_NO_BASELINES
 __global__ void k_abs(const double* in, double* out, size_t n) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
     out[i] = fabs(in[i]);
@@ -505,6 +511,7 @@ __global__ void k_cw_compare(const double* x, const double* y, const double* S, 
   atomicAdd(cnt, c);
   atomicAdd(nonfin, nf);
 }
+#endif
 
 struct Accuracy {
   double max_rel = 0, max_norm = 0;
@@ -667,6 +674,10 @@ struct Options {
   // method duel's duel-b record both sides' times of every interleaved pair ("pair_t_a", "pair_t_b"), so the analyzer can
   // compute a paired interval (bench/campaign/stats.py) instead of trusting a median.
   bool keep_samples = false;
+  // Issue 109 (B200 run kit): --hash-every 1 hashes each duel side's whole C after every timed call (outside the timed window)
+  // and counts the calls whose hash differs from that side's first: a race in a new kernel shows up as a mismatch even when the
+  // final call happens to be right. The duel records carry hash_every_checked / hash_every_mismatch per side.
+  bool hash_every = false;
   double sustain_s = 8, sustain_warm_s = 3;
   // Follow-up (hot clock, NOTES-B2 §9): --sustain-trace-s T adds a time series to method
   // sustained's record, one point per T seconds of the window: mean s per call, board power,
@@ -1171,7 +1182,8 @@ struct Bench {
     Json j;
     j.str("method", method).str("variant", variant).integer("N", N);
     if (energy) j.str("bench_mode", "energy");  // so the energy tables list the failure
-    j.str("status", "error: " + why);
+    // a deliberate skip (e.g. a baseline compiled out of the run kit's builds) stays a skip, as in imd_ceiling
+    j.str("status", why.rfind("skipped:", 0) == 0 ? why : "error: " + why);
     emit(j);
   }
 
@@ -1270,6 +1282,7 @@ struct Bench {
 #ifdef IMD_BENCH_CUTENSOR
     meta.integer("cutensor", (long long)cutensorGetVersion());
 #endif
+#ifndef IMD_BENCH_NO_BASELINES
     meta.integer("cublas_header", CUBLAS_VERSION);  // the cuBLAS the bench was built against
     {
       int mj = 0, mn = 0, pt = 0;  // the runtime cuBLAS (the baselines' library); no handle needed
@@ -1278,6 +1291,10 @@ struct Bench {
       cublasGetProperty(PATCH_LEVEL, &pt);
       meta.integer("cublas", mj * 10000 + mn * 100 + pt);
     }
+    meta.raw("baselines_built", "true");
+#else
+    meta.raw("baselines_built", "false");
+#endif
 #ifdef IMD_BENCH_CUBLAS_EMU
     meta.raw("cublas_emulation_built", "true");
 #else
@@ -1779,6 +1796,7 @@ struct Bench {
 #endif
   }
 
+#ifndef IMD_BENCH_NO_BASELINES
   // A cuBLAS handle of the method's own on the bench stream (emulation settings, math mode and
   // workspace never leak from one method into another).
   struct BlasHandle {
@@ -1812,6 +1830,7 @@ struct Bench {
     g.sc = c.m * c.n;
     return g;
   }
+#endif
   // Method xduel (campaign kit): immerdink and a baseline timed INTERLEAVED. While `xd` is set, run_matrix_family times the
   // baseline against the immerdink call in `imd_run` (writes a second C) and also writes the record "xduel-imd".
   struct XDuel {
@@ -1853,6 +1872,7 @@ struct Bench {
   }
 
   using GemmFn = std::function<void(const double*, const double*, double*)>;
+#ifndef IMD_BENCH_NO_BASELINES
   GemmFn cublas_gemm(cublasHandle_t h, cublasComputeType_t ct) {
     const BlasArgs g = blas_args();
     return [this, h, g, ct](const double* a, const double* bb, double* cc) {
@@ -1917,7 +1937,12 @@ struct Bench {
     record(full, variant, N, T, &acc, flops(), wsb, extra);
     xd_emit(T);
   }
+#endif  // IMD_BENCH_NO_BASELINES (cublas_gemm, run_matrix_family)
 
+#ifdef IMD_BENCH_NO_BASELINES
+  void method_dgemm(bool) { throw Failure(SKIP_NO_BASELINES); }
+  void method_emu(const std::string&, bool) { throw Failure(SKIP_NO_BASELINES); }
+#else
   void method_dgemm(bool energy) {
     BlasHandle H(s);
     CB(cublasSetMathMode(H.h, CUBLAS_PEDANTIC_MATH));
@@ -1965,6 +1990,7 @@ struct Bench {
                   std::to_string(CUBLAS_VER_MINOR) + " without it; build with a CUDA 13 toolkit (IMMERDINK_ENV)");
   }
 #endif
+#endif  // IMD_BENCH_NO_BASELINES
 
   void method_gemmul8(int N, bool fast, bool energy) {
 #ifdef IMD_BENCH_GEMMUL8
@@ -2013,6 +2039,9 @@ struct Bench {
                              " MiB allowed)");
       return;
     }
+#ifdef IMD_BENCH_NO_BASELINES
+    e.str("acc_dgemm", "skipped: built without baselines (no cuBLAS)");
+#else
     BlasHandle H(s);
     CB(cublasSetMathMode(H.h, CUBLAS_PEDANTIC_MATH));
     GemmFn gemm = cublas_gemm(H.h, CUBLAS_COMPUTE_64F_PEDANTIC);
@@ -2039,6 +2068,7 @@ struct Bench {
     e.num("acc_dgemm_max_relerr_cw", ad.max_cw).num("acc_dgemm_max_relerr_elem", ad.max_rel);
     e.integer("acc_vs_dgemm_n", (long long)h[2]).integer("acc_vs_dgemm_nonfinite", (long long)h[3]);
     e.num("acc_vs_dgemm_max_cw", mx).num("acc_vs_dgemm_mean_cw", h[2] ? sm / double(h[2]) : NAN);
+#endif
   }
 
   void method_imd(int N, int vec_mode, int g, int k4 = -1) {
@@ -2228,6 +2258,8 @@ struct Bench {
     int32_t k4_run = -1;
     int32_t k4b_run = -1;  // issue 22: the K4 backend the plan tries first (0 mma.sync, 1 wgmma with the floor, 2 wgmma forced)
     mutable int64_t wg_served = 0, wg_declined = 0;  // issue 22: K4 launches this side's calls ran on the Hopper kernel / on mma.sync in its place
+    mutable unsigned long long hash_first = 0;  // issue 109, --hash-every: the side's first timed C hash
+    mutable int64_t hash_checked = 0, hash_mismatch = 0;
     int32_t seq_eff = -1, crt_eff = -1;  // issue 21: the set and CRT the side ran (-1: not read back, non-profiling build), read after its hooks are set
     double create_ms = 0;
     ~DuelPlan() {
@@ -2322,6 +2354,7 @@ struct Bench {
     cudaEvent_t e0, e1;
     CU(cudaEventCreate(&e0));
     CU(cudaEventCreate(&e1));
+    DevBuf hbuf(8);  // issue 109, --hash-every
     auto once = [&](const DuelPlan& p, double* C) {
       set_k5(p);  // host-side switch, outside the timed window
       CU(cudaEventRecord(e0, s));
@@ -2337,6 +2370,15 @@ struct Bench {
         p.wg_served += w[0], p.wg_declined += w[1];
       }
 #endif
+      if (o.hash_every) {  // issue 109: after the timed window
+        CU(cudaMemsetAsync(hbuf.p, 0, 8, s));
+        k_hash_c<<<1024, 256, 0, s>>>(reinterpret_cast<const unsigned long long*>(C), c.C.size, hbuf.as<unsigned long long>());
+        unsigned long long h = 0;
+        CU(cudaMemcpyAsync(&h, hbuf.p, 8, cudaMemcpyDeviceToHost, s));
+        CU(cudaStreamSynchronize(s));
+        if (p.hash_checked++ == 0) p.hash_first = h;
+        else p.hash_mismatch += h != p.hash_first;
+      }
       return double(ms) * 1e-3;
     };
 #ifdef IMD_BENCH_PROFILE
@@ -2390,6 +2432,7 @@ struct Bench {
       e.integer("g", (long long)((p.cfg.g == 0 || p.cfg.g >= p.cfg.N) ? p.cfg.N : p.cfg.g));
       e.integer("k4_rule", p.low.k4_config).integer("k4_config", p.k4_run).integer("k4b_req", p.cfg.k4b).integer("fused_req", p.cfg.fused).integer("k4b_run", p.k4b_run)
           .integer("k4_wgmma_served", p.wg_served).integer("k4_wgmma_declined", p.wg_declined);  // over the timed calls of this side
+      if (o.hash_every) e.integer("hash_every_checked", p.hash_checked).integer("hash_every_mismatch", p.hash_mismatch);
       e.integer("kernel_launches", p.low.kernel_launches);
       if (p.seq_eff >= 0) e.integer("seq_eff", p.seq_eff).str("crt_eff", p.crt_eff ? "f64" : "int");
       e.integer("fused", p.low.fused).integer("fused_large", p.low.fused_large);
@@ -2933,6 +2976,7 @@ void usage() {
           "      acc_vs_dgemm_* fields; default: on when its extra buffers (A+B+2C bytes) fit in min(free/2, 8 GiB); 1 forces it, 0 skips it. The sampled fields\n"
           "      acc_max_relerr_cw etc. (double-double reference at --samples entries) are always written; docs/NOTES-BENCH-ACCURACY.md)\n"
           "  [--keep-samples 0|1] (add the raw per-repetition times: samples_s; duel-b: pair_t_a, pair_t_b)\n"
+          "  [--hash-every 0|1] (duel: hash each side's whole C after every timed call; hash_every_checked / _mismatch per side)\n"
           "  [--energy-warmup 3] [--energy-seconds 10] [--energy-min-calls 50] [--energy-max-seconds 30]\n"
           "  [--energy-idle 3] [--energy-step-ms <counter step period; default: measured>] (method energy)\n"
           "  [--out file.jsonl]\n");
@@ -2953,7 +2997,7 @@ int main(int argc, char** argv) {
                                       "sustain-warm-s", "sustain-trace-s", "k-align",
                                       "energy-warmup", "energy-seconds", "energy-max-seconds",
                                       "energy-idle", "energy-min-calls", "energy-step-ms",
-                                      "keep-samples", "accuracy", "seq", "crt", "k4b", "fused", "xduel-b", "emu", "emu-ws-mib", "ct-ws", "g8mode", "g8fast-N", "g8accu-N", "gemm-view"};
+                                      "keep-samples", "hash-every", "accuracy", "seq", "crt", "k4b", "fused", "xduel-b", "emu", "emu-ws-mib", "ct-ws", "g8mode", "g8fast-N", "g8accu-N", "gemm-view"};
   for (int i = 1; i < argc; ++i) {
     std::string k = argv[i];
     if (k.rfind("--", 0) != 0 || i + 1 >= argc) { usage(); return 2; }
@@ -2988,6 +3032,7 @@ int main(int argc, char** argv) {
       B.o.accuracy = a["accuracy"] == "1";
     }
     if (a.count("keep-samples")) B.o.keep_samples = a["keep-samples"] != "0";
+    if (a.count("hash-every")) B.o.hash_every = a["hash-every"] != "0";
     if (a.count("phase-reps")) B.o.phase_reps = std::stoi(a["phase-reps"]);
     if (a.count("vec")) {
       B.o.vec_modes.clear();

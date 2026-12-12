@@ -144,7 +144,7 @@ if(Python3_FOUND)
   # guard), the manifest lint (gate G1), the resumable runner (kill -9, resume, time limits, copy-back) and the analyzer
   # (a damaged folder gives INVALID; the issue-11 folders reproduce their tables when they are on this machine).
   # CPU only, standard library, about 25 s in all.
-  foreach(t stats manifest runner analyze archgate summarize_tests)
+  foreach(t stats manifest runner analyze archgate summarize_tests preflight kit_tests)
     add_test(NAME campaign_${t}_selftest
              COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/bench/campaign/test_${t}.py")
   endforeach()
@@ -609,8 +609,10 @@ if(Python3_FOUND)
     add_test(NAME ${name}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_phases.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
+    # IMMERDINK_LIB too: test_phases.py imports the immerdink package, which otherwise loads the library from its default
+    # path (<source>/build/), a different file in any other build directory (found by the issue 109 run-kit rehearsal).
     set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
-                         ENVIRONMENT "LD_PRELOAD=${shim}")
+                         ENVIRONMENT "LD_PRELOAD=${shim};IMMERDINK_LIB=$<TARGET_FILE:immerdink>")
   endforeach()
   # F3 under compute-sanitizer memcheck: every allocation exactly sized, clean; a pack
   # allocation 16 bytes short must be reported (tests/memcheck_pack_extent.sh).

@@ -15,6 +15,16 @@ What it guarantees (the layout is in results.py):
   * copy-back: after every experiment, every --sync-min minutes, on SIGUSR1 (Slurm --signal=B:USR1@300) and at the end.
   * SIGTERM: the running experiment's process group is killed, the folder is synced, exit 143.
   * every experiment records the GPU clocks / power before and after (the cluster cannot lock clocks).
+  * health (issue 109): after an experiment fails (exit code, timeout, missing output), the runner checks the GPU before
+    anything else runs: nvidia-smi must answer, and the manifest's [campaign] health_argv (a known-answer command, run with
+    health_timeout_min, default 2) must exit 0. The result goes to health/<n>.json and the journal. If the check fails,
+    every later experiment marked timing = true is skipped (its numbers could not be trusted); if nvidia-smi does not answer
+    at all (the GPU is lost), every later experiment is skipped. Without health_argv only nvidia-smi is checked.
+  * preflight (issue 109): with [campaign] preflight_argv, the runner runs it (bench/campaign/preflight.py) at every start
+    and resume, before any experiment; it writes preflight/<n>/preflight.json with the capabilities this session grants
+    (gpu, sm100, tcgen05, exclusive, clean, counters). An experiment with requires = [...] runs only if all are granted,
+    else it is skipped with the missing ones named. A preflight that says stop (no usable GPU), fails or times out ends
+    the run before any experiment (exit 5).
 Experiment kinds: probe (built in: env, clocks, tools, limits), cmd (argv with {src} {build} {out} {class} {exp}),
 sweep (bench/run_sweep.sh on a sweep file of the pinned source).
 """
@@ -198,6 +208,10 @@ class Run:
         self.want_sync = threading.Event()
         self.terminated = False
         self.cls = None
+        self.unhealthy = None       # reason a health check failed: later timing experiments are skipped
+        self.gpu_lost = None        # nvidia-smi stopped answering: every later experiment is skipped
+        self.health_log = []
+        self.caps = None            # capabilities from the latest preflight (None: no preflight configured)
         self.t0 = time.time()
         if a.deadline_epoch is not None:
             self.deadline = a.deadline_epoch
@@ -354,6 +368,100 @@ class Run:
         self.sync()
         return status
 
+    def preflight(self):
+        """Run [campaign] preflight_argv; returns 0, or 5 if the run must stop."""
+        av = self.m.data["campaign"].get("preflight_argv")
+        if not av:
+            return 0
+        root = os.path.join(self.out, "preflight")
+        os.makedirs(root, exist_ok=True)
+        n = len([x for x in os.listdir(root) if x.isdigit()]) + 1
+        d = os.path.join(root, f"{n:02d}")
+        os.makedirs(d)
+        argv = [x.replace("{src}", self.a.src).replace("{build}", self.a.build).replace("{out}", d)
+                .replace("{class}", self.cls) for x in av]
+        reason = ""
+        with open(os.path.join(d, "stdout.log"), "wb") as so, open(os.path.join(d, "stderr.log"), "wb") as se:
+            try:
+                r = subprocess.run([sys.executable, "-I", LAUNCH] + argv, cwd=d, stdout=so, stderr=se, stdin=subprocess.DEVNULL,
+                                   timeout=180, start_new_session=True)
+                rc = r.returncode
+            except subprocess.TimeoutExpired:
+                rc, reason = None, "preflight timed out after 3 min"
+            except OSError as ex:
+                rc, reason = None, f"cannot start preflight: {ex}"
+        pj = os.path.join(d, "preflight.json")
+        try:
+            rec = rs.read_json(pj) if os.path.exists(pj) else None
+        except (OSError, ValueError) as ex:
+            rec, reason = None, f"unreadable preflight.json: {ex}"
+        if rec is None and not reason:
+            reason = f"preflight exit code {rc} and no preflight.json"
+        elif rec is not None and rec.get("stop"):
+            reason = f"preflight says stop: {rec['stop']}"
+        elif rc not in (0, None) and not reason:
+            reason = f"preflight exit code {rc}"
+        if reason:
+            rs.append_journal(self.out, "preflight", n=n, ok=False, reason=reason)
+            log(f"{reason}; stopping before any experiment")
+            self.sync()
+            return 5
+        self.caps = list(rec.get("capabilities", []))
+        rs.append_journal(self.out, "preflight", n=n, ok=True, capabilities=self.caps, notes=rec.get("notes", []))
+        log(f"preflight {n}: {' '.join(self.caps) or '(no capabilities)'}")
+        for note in rec.get("notes", []):
+            log(f"  preflight note: {note}")
+        return 0
+
+    def health(self, after):
+        """The health check after a failed experiment (issue 109). Returns True if the GPU looks usable."""
+        n = len(self.health_log) + 1
+        d = os.path.join(self.out, "health", f"{n:02d}-after-{after}")
+        os.makedirs(d, exist_ok=True)
+        fake = os.environ.get("CAMPAIGN_HEALTH_SMI")            # tests only: "ok" or "lost" instead of asking nvidia-smi
+        sample = {"error": "fake: lost"} if fake == "lost" else ({"name": "fake"} if fake == "ok" else smi())
+        rec = {"after": after, "time": time.time(), "smi": sample, "ok": True, "reason": ""}
+        if "error" in sample:
+            rec.update(ok=False, reason=f"nvidia-smi does not answer: {sample['error']}", lost=True)
+        else:
+            if shutil.which("nvidia-smi") and fake is None:
+                rec["retired_pages"] = run_text(["nvidia-smi", "-q", "-d", "PAGE_RETIREMENT,ROW_REMAPPER"], timeout=30)
+            av = self.m.data["campaign"].get("health_argv")
+            if av:
+                argv = [x.replace("{src}", self.a.src).replace("{build}", self.a.build).replace("{out}", d)
+                        .replace("{class}", self.cls) for x in av]
+                limit = float(self.m.data["campaign"].get("health_timeout_min", 2.0))
+                rec["argv"] = argv
+                with open(os.path.join(d, "stdout.log"), "wb") as so, open(os.path.join(d, "stderr.log"), "wb") as se:
+                    try:
+                        self.child = subprocess.Popen([sys.executable, "-I", LAUNCH] + argv, cwd=d, stdout=so, stderr=se,
+                                                      stdin=subprocess.DEVNULL, start_new_session=True)
+                        try:
+                            rec["rc"] = self.child.wait(timeout=limit * 60.0)
+                        except subprocess.TimeoutExpired:
+                            self.kill_child()
+                            self.child.wait()
+                            rec["rc"] = None
+                            rec.update(ok=False, reason=f"known-answer command timed out after {limit:.1f} min")
+                        finally:
+                            self.child = None
+                    except OSError as ex:
+                        rec.update(ok=False, reason=f"cannot start the known-answer command: {ex}")
+                if rec["ok"] and rec.get("rc") != 0:
+                    rec.update(ok=False, reason=f"known-answer command exit code {rec.get('rc')}")
+        rs.write_json_atomic(os.path.join(self.out, "health", f"{n:02d}.json"), rec)
+        rs.append_journal(self.out, "health", after=after, ok=rec["ok"], reason=rec["reason"])
+        self.health_log.append(rec)
+        if not rec["ok"]:
+            if rec.get("lost"):
+                self.gpu_lost = f"after {after}: {rec['reason']}"
+            self.unhealthy = self.unhealthy or f"after {after}: {rec['reason']}"
+            log(f"health check after {after} FAILED: {rec['reason']}")
+        else:
+            log(f"health check after {after}: ok")
+        self.sync()
+        return rec["ok"]
+
     def kill_child(self):
         c = self.child
         if c is None or c.poll() is not None:
@@ -371,6 +479,9 @@ class Run:
     def run(self):
         a = self.a
         rc = self.setup()
+        if rc:
+            return rc
+        rc = self.preflight()
         if rc:
             return rc
         plan = self.m.plan(self.cls)
@@ -400,6 +511,18 @@ class Run:
                     rs.append_journal(self.out, "exp-skipped", id=eid, reason=skipped[eid])
                     log(f"{eid}: skipped, {skipped[eid]}")
                     continue
+                missing = [x for x in e.get("requires", []) if self.caps is None or x not in self.caps]
+                if missing:
+                    skipped[eid] = f"preflight did not grant {', '.join(missing)}"
+                    rs.append_journal(self.out, "exp-skipped", id=eid, reason=skipped[eid])
+                    log(f"{eid}: skipped, {skipped[eid]}")
+                    continue
+                if self.gpu_lost or (self.unhealthy and e.get("timing")):
+                    why = self.gpu_lost or self.unhealthy
+                    skipped[eid] = f"GPU health check failed {why}" + ("" if self.gpu_lost else " (a timing experiment)")
+                    rs.append_journal(self.out, "exp-skipped", id=eid, reason=skipped[eid])
+                    log(f"{eid}: skipped, {skipped[eid]}")
+                    continue
                 need = e["est_min"] * (1.0 if e["priority"] == "P0" else 1.0 + self.m.margin)
                 if self.remaining_min() < need:
                     skipped[eid] = f"not enough time: {self.remaining_min():.1f} min left before the copy-back reserve, needs {need:.1f}"
@@ -407,6 +530,8 @@ class Run:
                     log(f"{eid}: skipped, {skipped[eid]}")
                     continue
                 states[eid] = self.run_experiment(e)
+                if states[eid] == "failed" and e["kind"] != "probe":
+                    self.health(eid)
         except Terminated:
             rs.append_journal(self.out, "terminated")
             log("terminated; syncing")
@@ -420,6 +545,8 @@ class Run:
         rs.write_json_atomic(os.path.join(self.out, rs.COMPLETE),
                              {"campaign": self.m.id, "class": self.cls, "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                               "states": states, "skipped": skipped, "counts": counts,
+                              "health": [{k: h[k] for k in ("after", "ok", "reason")} for h in self.health_log],
+                              "capabilities": self.caps,
                               "planned": [e["id"] for e in plan]})
         rs.append_journal(self.out, "complete", counts=counts)
         self.sync()

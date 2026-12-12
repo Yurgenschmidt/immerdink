@@ -48,6 +48,21 @@ if(NOT IMMERDINK_LIBRARY)
 endif()
 set_target_properties(imd_bench PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
+# IMMERDINK_BENCH_BASELINES=OFF (issue 109, the run kit): no vendor library at all, so imd_bench and imd_ceiling start on a
+# host with only the NVIDIA driver. cuBLAS, cuTENSOR and GEMMul8 are compiled out and their methods (dgemm, emu, cutensor,
+# cutensor-emu, gemmul8, the energy- forms, xduel baselines, the acc_dgemm cross-check, imd_ceiling's cublaslt) report
+# "skipped: built without baselines". The kit ships a separate build with them for hosts that have the libraries.
+option(IMMERDINK_BENCH_BASELINES "build imd_bench / imd_ceiling with the cuBLAS, cuTENSOR and GEMMul8 baselines" ON)
+if(NOT IMMERDINK_BENCH_BASELINES)
+  target_compile_definitions(imd_bench PRIVATE IMD_BENCH_NO_BASELINES)
+  # The baselines' shared helpers (GEMM-view permutations, timing, xduel bookkeeping) are then unreferenced; that is this
+  # configuration's intent, not dead code, so nvcc's "declared but never referenced" (177) is silenced here only.
+  target_compile_options(imd_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-diag-suppress=177>)
+  message(STATUS "IMMERDINK_BENCH_BASELINES=OFF: no cuBLAS, cuTENSOR or GEMMul8 (baseline methods report a skip)")
+  if(GEMMUL8_DIR OR DEFINED ENV{GEMMUL8_DIR})
+    message(FATAL_ERROR "GEMMUL8_DIR needs IMMERDINK_BENCH_BASELINES=ON (GEMMul8 calls cuBLAS)")
+  endif()
+endif()
 # Optional baselines: methods cutensor / cutensor-emu (native and INT8-emulated FP64 cuTENSOR contractions).
 # Found via CUTENSOR_ROOT / CUTENSOR_DIR / CUTENSOR_HOME (cmake variable or environment), the CUDA
 # toolkit, or CONDA_PREFIX; without it the methods are compiled out.
@@ -57,7 +72,7 @@ find_path(CUTENSOR_INCLUDE cutensor.h HINTS ${_ct_hints} ${CUDAToolkit_INCLUDE_D
           PATH_SUFFIXES include include/libcutensor libcutensor/include)
 find_library(CUTENSOR_LIB cutensor HINTS ${_ct_hints} ${CUDAToolkit_LIBRARY_DIR}
              PATH_SUFFIXES lib lib64 lib/x86_64-linux-gnu libcutensor/lib libcutensor/lib64)
-if(CUTENSOR_INCLUDE AND CUTENSOR_LIB)
+if(IMMERDINK_BENCH_BASELINES AND CUTENSOR_INCLUDE AND CUTENSOR_LIB)
   message(STATUS "cuTENSOR: ${CUTENSOR_LIB} (${CUTENSOR_INCLUDE}): methods cutensor, cutensor-emu enabled")
   target_compile_definitions(imd_bench PRIVATE IMD_BENCH_CUTENSOR)
   target_include_directories(imd_bench PRIVATE "${CUTENSOR_INCLUDE}")
@@ -86,7 +101,7 @@ int main() {
 }" IMD_CUBLAS_HAS_EMULATION)
 set(CMAKE_REQUIRED_INCLUDES "${_save_inc}")
 unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
-if(IMD_CUBLAS_HAS_EMULATION)
+if(IMD_CUBLAS_HAS_EMULATION AND IMMERDINK_BENCH_BASELINES)
   message(STATUS "cuBLAS FP64 emulation API found: method emu enabled")
   target_compile_definitions(imd_bench PRIVATE IMD_BENCH_CUBLAS_EMU)
 else()
@@ -137,7 +152,9 @@ else()
 endif()
 # cuBLAS goes AFTER the static GEMMul8 library, which needs it (a linker with --as-needed drops a shared
 # library listed before the archive that uses it).
-target_link_libraries(imd_bench PRIVATE CUDA::cublas)
+if(IMMERDINK_BENCH_BASELINES)
+  target_link_libraries(imd_bench PRIVATE CUDA::cublas)
+endif()
 # v1.10: method sustained samples NVML (dlopen) in a host thread.
 target_link_libraries(imd_bench PRIVATE immerdink CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
 
@@ -152,14 +169,42 @@ if(IMD_CUTLASS_INCLUDE)
   set_target_properties(imd_ceiling PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
   target_include_directories(imd_ceiling SYSTEM PRIVATE "${IMD_CUTLASS_INCLUDE}")
   target_compile_options(imd_ceiling PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -diag-suppress=20012>)
-  target_link_libraries(imd_ceiling PRIVATE CUDA::cublasLt CUDA::cudart)
+  if(IMMERDINK_BENCH_BASELINES)
+    target_link_libraries(imd_ceiling PRIVATE CUDA::cublasLt)
+  else()
+    target_compile_definitions(imd_ceiling PRIVATE IMD_CEIL_NO_CUBLASLT)
+  endif()
+  target_link_libraries(imd_ceiling PRIVATE CUDA::cudart)
   set(_imd_has90 FALSE)
+  set(_imd_has100 FALSE)
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     if(_a MATCHES "^90")    # 90, 90a, 90-real, 90a-real
       set(_imd_has90 TRUE)
     endif()
+    if(_a MATCHES "^100")   # 100, 100a, 100-real, 100a-real (B200 / GB200; not 101, 103, 120)
+      set(_imd_has100 TRUE)
+    endif()
   endforeach()
-  if(_imd_has90)
+  if(_imd_has100)
+    # Issue 109: on a build for cc 10.0 imd_ceiling is the B200 one (sm_100a: tcgen05 probes, stock CUTLASS sm100 GEMMs,
+    # bench/ceiling/tc05_probe.cuh); the Hopper variants, if 90 is listed too, go to imd_ceiling_sm90.
+    set_target_properties(imd_ceiling PROPERTIES CUDA_ARCHITECTURES "100a-real")
+    target_compile_definitions(imd_ceiling PRIVATE IMD_CEIL_SM100)
+    message(STATUS "imd_ceiling: B200 (sm_100a) variants enabled")
+    if(_imd_has90)
+      add_executable(imd_ceiling_sm90 ceiling/int8_ceiling.cu)
+      set_target_properties(imd_ceiling_sm90 PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "90a-real")
+      target_include_directories(imd_ceiling_sm90 SYSTEM PRIVATE "${IMD_CUTLASS_INCLUDE}")
+      target_compile_options(imd_ceiling_sm90 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -diag-suppress=20012>)
+      if(IMMERDINK_BENCH_BASELINES)
+        target_link_libraries(imd_ceiling_sm90 PRIVATE CUDA::cublasLt)
+      else()
+        target_compile_definitions(imd_ceiling_sm90 PRIVATE IMD_CEIL_NO_CUBLASLT)
+      endif()
+      target_link_libraries(imd_ceiling_sm90 PRIVATE CUDA::cudart)
+      target_compile_definitions(imd_ceiling_sm90 PRIVATE IMD_CEIL_HOPPER)
+    endif()
+  elseif(_imd_has90)
     set_target_properties(imd_ceiling PROPERTIES CUDA_ARCHITECTURES "90a-real")
     target_compile_definitions(imd_ceiling PRIVATE IMD_CEIL_HOPPER)
     message(STATUS "imd_ceiling: Hopper (sm_90a) variants enabled")

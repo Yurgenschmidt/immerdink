@@ -211,6 +211,122 @@ class Resume(RunnerBase):
         self.assertEqual(rs.verify_exp(os.path.join(self.out, "exp", "flaky"))[0], "ok")
 
 
+class Health(RunnerBase):
+    """Issue 109: the health check after a failed experiment, and what it skips."""
+
+    def run_with(self, health_code, smi="ok", timeout_min=None):
+        extra = ""
+        if health_code is not None:
+            extra = f"health_argv = {fx.toml_val([fx.PY, '-I', '-c', health_code])}\n"
+            if timeout_min is not None:
+                extra += f"health_timeout_min = {timeout_min}\n"
+        m = self.manifest([fx.py_exp("hang", "import time; time.sleep(60)", est=0.02, timeout_min=0.03),
+                           fx.py_exp("t1", fx.WRITE_OK, timing=True), fx.py_exp("c1", fx.WRITE_OK),
+                           fx.py_exp("t2", fx.WRITE_OK, prio="P1", timing=True)], extra_campaign=extra)
+        rc, o, e = run_runner(m, self.out, self.src, env={**ENV, "CAMPAIGN_HEALTH_SMI": smi})
+        self.assertEqual(rc, 0, e)
+        return rs.read_json(os.path.join(self.out, rs.COMPLETE))
+
+    def test_healthy_after_a_hang_runs_everything(self):
+        c = self.run_with("import sys; sys.exit(0)")
+        self.assertEqual(c["states"], {"hang": "failed", "t1": "ok", "c1": "ok", "t2": "ok"})
+        self.assertEqual(c["health"], [{"after": "hang", "ok": True, "reason": ""}])
+        h = rs.read_json(os.path.join(self.out, "health", "01.json"))
+        self.assertEqual((h["after"], h["rc"]), ("hang", 0))
+        self.assertTrue(any(j["event"] == "health" for j in journal(self.out)))
+
+    def test_failed_known_answer_skips_timing_rows_only(self):
+        c = self.run_with("import sys; sys.exit(1)")
+        self.assertEqual(c["states"], {"hang": "failed", "c1": "ok"})
+        self.assertEqual(sorted(c["skipped"]), ["t1", "t2"])
+        self.assertIn("exit code 1", c["skipped"]["t1"])
+        self.assertFalse(c["health"][0]["ok"])
+
+    def test_hanging_known_answer_times_out_and_counts_as_unhealthy(self):
+        t0 = time.time()
+        c = self.run_with("import time; time.sleep(60)", timeout_min=0.03)
+        self.assertLess(time.time() - t0, 40)
+        self.assertEqual(sorted(c["skipped"]), ["t1", "t2"])
+        self.assertIn("timed out", c["health"][0]["reason"])
+
+    def test_lost_gpu_skips_everything_after(self):
+        c = self.run_with("import sys; sys.exit(0)", smi="lost")
+        self.assertEqual(c["states"], {"hang": "failed"})
+        self.assertEqual(sorted(c["skipped"]), ["c1", "t1", "t2"])
+
+    def test_no_failure_no_health_check(self):
+        m = self.manifest([fx.py_exp("a", fx.WRITE_OK, timing=True)], extra_campaign="health_argv = ['false']\n")
+        rc, o, e = run_runner(m, self.out, self.src, env={**ENV, "CAMPAIGN_HEALTH_SMI": "ok"})
+        self.assertEqual(rc, 0, e)
+        c = rs.read_json(os.path.join(self.out, rs.COMPLETE))
+        self.assertEqual((c["states"], c["health"]), ({"a": "ok"}, []))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "health")))
+
+    def test_lint_of_the_new_keys(self):
+        import manifest as mf
+        m = mf.load(self.manifest([fx.py_exp("a", fx.WRITE_OK, timing="yes")],
+                                  extra_campaign="health_argv = ['{build}/x', '{exp}']\nhealth_timeout_min = 0\n"))
+        errs = " | ".join(str(f) for f in mf.lint(m, self.src) if f.level == "error")
+        self.assertIn("timing must be true or false", errs)
+        self.assertIn("unknown placeholder {exp}", errs)
+        self.assertIn("health_timeout_min", errs)
+
+
+class Preflight(RunnerBase):
+    """Issue 109: capabilities from the preflight and the experiments that require them."""
+
+    def fake(self, caps, stop=None, rc=0):
+        code = ("import json, sys; json.dump({'capabilities': %r, 'notes': ['fake'], 'stop': %r}, open('preflight.json', 'w')); "
+                "sys.exit(%d)") % (caps, stop, rc)
+        return f"preflight_argv = {fx.toml_val([fx.PY, '-I', '-c', code])}\n"
+
+    def run_with(self, extra, exps=None):
+        exps = exps or [fx.py_exp("any", fx.WRITE_OK), fx.py_exp("tc", fx.WRITE_OK, requires=["tcgen05"]),
+                        fx.py_exp("timed", fx.WRITE_OK, requires=["gpu", "exclusive"])]
+        m = self.manifest(exps, extra_campaign=extra)
+        return run_runner(m, self.out, self.src)
+
+    def test_missing_capability_skips_with_reason(self):
+        rc, o, e = self.run_with(self.fake(["gpu", "exclusive"]))
+        self.assertEqual(rc, 0, e)
+        c = rs.read_json(os.path.join(self.out, rs.COMPLETE))
+        self.assertEqual(c["states"], {"any": "ok", "timed": "ok"})
+        self.assertEqual(c["skipped"], {"tc": "preflight did not grant tcgen05"})
+        self.assertEqual(c["capabilities"], ["gpu", "exclusive"])
+        self.assertTrue(os.path.exists(os.path.join(self.out, "preflight", "01", "preflight.json")))
+
+    def test_stop_ends_the_run_before_any_experiment(self):
+        rc, o, e = self.run_with(self.fake([], stop="no usable CUDA context", rc=5))
+        self.assertEqual(rc, 5, e)
+        self.assertFalse(os.path.exists(os.path.join(self.out, rs.COMPLETE)))
+        self.assertFalse(os.listdir(os.path.join(self.out, "exp")))
+        self.assertTrue(any(j["event"] == "preflight" and not j["ok"] for j in journal(self.out)))
+
+    def test_preflight_without_output_stops(self):
+        rc, o, e = self.run_with(f"preflight_argv = {fx.toml_val([fx.PY, '-I', '-c', 'pass'])}\n")
+        self.assertEqual(rc, 5, e)
+        self.assertIn("no preflight.json", e)
+
+    def test_reruns_on_resume(self):
+        extra = self.fake(["gpu"])
+        m = self.manifest([fx.py_exp("any", fx.WRITE_OK)], extra_campaign=extra)
+        self.assertEqual(run_runner(m, self.out, self.src)[0], 0)
+        self.assertEqual(run_runner(m, self.out, self.src)[0], 0)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.out, "preflight"))), ["01", "02"])
+
+    def test_lint_requires(self):
+        import manifest as mf
+        m = mf.load(self.manifest([fx.py_exp("a", fx.WRITE_OK, requires=["tcgen05"])]))
+        self.assertTrue(any("requires needs [campaign] preflight_argv" in str(f) for f in mf.lint(m, self.src)))
+        m = mf.load(self.manifest([fx.py_exp("a", fx.WRITE_OK, requires=["warp9"])], extra_campaign=self.fake([])))
+        self.assertTrue(any("unknown capability 'warp9'" in str(f) for f in mf.lint(m, self.src)))
+
+    def test_capability_list_matches_preflight(self):
+        import manifest as mf
+        import preflight as pf
+        self.assertEqual(mf.CAPABILITIES, pf.CAPS)
+
+
 class CopyBack(RunnerBase):
     def test_copy_back_after_each_experiment_and_complete_last(self):
         dest = os.path.join(self.tmp, "dest")
