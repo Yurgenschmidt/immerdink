@@ -309,6 +309,9 @@ struct HwK8 {
 
 #ifndef IMD_K8_EMU
   static cudaError_t occupancy(int32_t* out, int32_t* binary, int32_t* ptx);
+  // the code versions of hw_k8_kernel<HwK8>: loads its module, for imd_device_info's device-status check
+  // (hw_own_sm90_versions; docs/NOTES-18.md D4, tests/check_kernel_sites.py)
+  static cudaError_t versions(int32_t* binary, int32_t* ptx);
   static imd_status_t launch(const imd::detail::HwOwnCall& c, cudaStream_t stream);
 #endif
 };
@@ -317,6 +320,15 @@ struct HwK8 {
 template <class K>
 __global__ void __launch_bounds__(K::kThreads) hw_k8_kernel(typename K::Params p) {
   K::run(p);
+}
+
+template <int TM, bool AK, bool BK>
+cudaError_t HwK8<TM, AK, BK>::versions(int32_t* binary, int32_t* ptx) {
+  cudaFuncAttributes a{};
+  const cudaError_t e = cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8>);
+  if (e != cudaSuccess) return e;
+  *binary = a.binaryVersion, *ptx = a.ptxVersion;
+  return cudaSuccess;
 }
 
 template <int TM, bool AK, bool BK>
