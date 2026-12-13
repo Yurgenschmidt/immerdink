@@ -46,6 +46,12 @@ if re.search(r"return hw_kernel_versions\(index - \d+,", contract):
     if "cudaFuncGetAttributes(&a, hw_own_kernel<HwOwn>)" in own and \
             "hw_own_sm80_versions(binary, ptx)" in hw and "hw_own_sm90_versions(binary, ptx)" in hw:
         checked.add("hw_own_kernel")
+    # the k8 loop (src/hwgemm/hw_k8.cuh, issue 75 step 5): HwK8::versions queries hw_k8_kernel<HwK8>, called from
+    # hw_own_sm90_versions (src/hwgemm/hw_own_sm90.cu)
+    k8 = read("src/hwgemm/hw_k8.cuh")
+    if "HwK8<TM, AK, BK>::versions" in k8 and "cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8>)" in k8 and \
+            re.search(r"hw_own_sm90_versions\([^)]*\)\s*\{[^}]*K8<\d+, (?:true|false), (?:true|false)>::versions\(", read("src/hwgemm/hw_own_sm90.cu")):
+        checked.add("hw_k8_kernel")
 checked |= {"k4_kernel"} if "k4_kernel<G, false>" in read("src/k4/k4_cfg.cuh") and \
     "cudaFuncGetAttributes(&a, store)" in read("src/k4/k4_cfg.cuh") else set()
 
