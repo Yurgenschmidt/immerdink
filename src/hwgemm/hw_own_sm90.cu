@@ -32,6 +32,9 @@ imd_status_t run_tile(const HwOwnCall& c, cudaStream_t s) {
 }  // namespace
 
 cudaError_t hw_own_sm90_versions(int32_t* binary, int32_t* ptx) {
+  // the k8 loop's kernels (step 5) are in this module too: loading one checks it, as for the CUTLASS-mainloop kernel
+  const cudaError_t e = K8<128, true, true>::versions(binary, ptx);
+  if (e != cudaSuccess) return e;
   return O<64, 64, 32, 32, RM, RM>::versions(binary, ptx);
 }
 
