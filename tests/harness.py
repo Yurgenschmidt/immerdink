@@ -217,16 +217,16 @@ class Library:
                 raise RuntimeError("IMD_TEST_K5_CRT is set but the library has no test hooks (imd_test_set_k5_crt)")
             if self.lib.imd_test_set_k5_crt(int(env_crt)) != 0 or self.lib.imd_test_get_k5_crt() != int(env_crt):
                 raise RuntimeError(f"IMD_TEST_K5_CRT={env_crt}: the library did not take that CRT variant")
-        # Issue 22: IMD_TEST_K4=mma|wgmma|auto runs the whole process with the K4 backend forced (wgmma: every legal launch, the profitability
+        # Issue 22 / 109: IMD_TEST_K4=mma|wgmma|tcgen05|auto runs the whole process with the K4 backend forced (wgmma: every legal launch, the profitability
         # floor lifted) instead of the device class's rule. On a device or build without the backend a forced wgmma is mma.sync (the plan
         # reports it: plan_k4_backend); the override itself must read back, or the run fails.
         env_k4 = os.environ.get("IMD_TEST_K4")
         if env_k4 not in (None, ""):
             if not self.has_test_hooks:
                 raise RuntimeError("IMD_TEST_K4 is set but the library has no test hooks (imd_test_set_k4_backend)")
-            want = {"auto": -1, "mma": 0, "wgmma": 1}.get(env_k4)
+            want = {"auto": -1, "mma": 0, "wgmma": 1, "tcgen05": 3}.get(env_k4)
             if want is None:
-                raise RuntimeError(f"IMD_TEST_K4={env_k4}: expected mma, wgmma or auto")
+                raise RuntimeError(f"IMD_TEST_K4={env_k4}: expected mma, wgmma, tcgen05 or auto")
             if self.lib.imd_test_set_k4_backend(want) != 0 or self.lib.imd_test_get_k4_backend() != want:
                 raise RuntimeError(f"IMD_TEST_K4={env_k4}: the library did not take that backend")
         self.shim = None
