@@ -301,8 +301,9 @@ if(Python3_FOUND)
   # layout, tile, chunking, specials, the stage-1 NOT_SUPPORTED cases).
   add_test(NAME hwgemm_vs_direct
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hwgemm.py"
-                   --lib "$<TARGET_FILE:immerdink>")
-  set_tests_properties(hwgemm_vs_direct PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
+                   --lib "$<TARGET_FILE:immerdink>" --shim "${shim}")
+  set_tests_properties(hwgemm_vs_direct PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                       ENVIRONMENT "LD_PRELOAD=${shim}")
   foreach(suite api stages e2e tensor bigk replay every_n k_align pad_mutation eps)
     add_test(NAME contract_${suite}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract.py"

@@ -37,7 +37,7 @@ class Options(C.Structure):
     _fields_ = [("struct_size", C.c_uint32), ("num_moduli", C.c_int32),
                 ("residue_group", C.c_int32), ("rounding", C.c_int32), ("mode", C.c_int32),
                 ("vec_mode", C.c_int32), ("k4_tune", C.c_int32), ("dtype", C.c_int32),
-                ("compute", C.c_int32), ("reserved0", C.c_int32), ("k_slab", C.c_int64)]
+                ("compute", C.c_int32), ("hw_store", C.c_int32), ("k_slab", C.c_int64)]
 
     def __init__(self, *args, **kw):
         super().__init__(C.sizeof(type(self)), *args, **kw)

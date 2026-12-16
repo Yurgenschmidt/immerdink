@@ -23,6 +23,7 @@ The expected numbers are written from the definitions, not from the library's ow
 import argparse
 import math
 import os
+import random
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -122,6 +123,21 @@ def test_packed_slabs(lib, cal):
     print("ok    packed + slabs")
 
 
+def test_shared(lib):
+    """Free indices as batches (§6i.2): xay is packed once for the b = 3 batches of j and read from
+    memory once; jxyi, in place, has its three batches."""
+    ext = dict(x=8, y=8, a=64, i=64, j=3)
+    b, m, n, k = 3, 64, 64, 64
+    pr = host.predict("xay,jxyi->aji", ext, N=8, mode="HWGEMM", regime="BURST", lib=lib)
+    names = [q.name for q in pr.phases]
+    check(names == ["K0 vec", "HWGEMM pack A", "HWGEMM gemm"], f"shared phases {names}")
+    check(pr.flops_eq == 2 * b * m * n * k, "shared flops_eq")
+    check(pr.phase("HWGEMM pack A").x[2] == 8 * m * k, "one copy of the shared operand")
+    want = 8 * m * k + 8 * b * n * k + 8 * b * m * n
+    check(close(pr.phase("HWGEMM gemm").bytes, want), f"gemm {pr.phase('HWGEMM gemm').bytes}, want {want}")
+    print("ok    shared operand")
+
+
 def calibrated(lib):
     """The shipped calibration plus HW keys (hw_family 90)."""
     text = host.Calibration.default(lib).format()
@@ -148,25 +164,205 @@ def test_calibrated(lib):
                       calib=cal, lib=lib)
     check(pr.uncalibrated_phases == 0, f"calibrated bits {pr.uncalibrated_phases}")
     sms = cal.meta["sm_count"]
-    # family 90: 2 * ceil(200/128) ceil(300/128) = 12 >= sms? -> 128x128 else 64x128
-    ctas = math.ceil(m / 128) * math.ceil(n / 128)
-    tile, tm, tn = (1, 64, 128) if 2 * ctas < sms else (0, 128, 128)
-    check(pr.hw_tile == tile, f"tile {pr.hw_tile}, want {tile}")
-    occ = cal.kernels[["hw_gemm_128x128", "hw_gemm_64x128"][tile]][0]
+    # family 90: every tile needs one round, so the smallest wins
+    tm = tn = 64
+    check(pr.hw_tile == 2, f"tile {pr.hw_tile}, want 2")
     tiles = math.ceil(m / tm) * math.ceil(n / tn)
     hat = up16(k)
     flop = tiles * 2 * tm * tn * hat
-    slots = sms * occ
-    idle = (math.ceil(tiles / slots) * slots - tiles) * 2 * tm * tn * hat
+    idle = (math.ceil(tiles / sms) * sms - tiles) * 2 * tm * tn * hat
     nbytes = 8 * (m * k + n * k) + 8 * m * n
     ns = p["hw_gemm.launch"] + p["hw_gemm.call"] + max(
-        p["hw_gemm.flop"] * flop + p["hw_gemm.wave"] * idle, p["hw_gemm.byte"] * nbytes)
+        p["hw_gemm.flop"] * 1.172 * flop + p["hw_gemm.wave"] * idle, p["hw_gemm.byte"] * nbytes)
     g = pr.phases[0]
     check(close(g.time_s, ns * 1e-9), f"calibrated gemm {g.time_s}, want {ns * 1e-9}")
     check(close(g.lo_s, 0.9 * g.time_s) and close(g.hi_s, 1.2 * g.time_s), "hw_gemm band")
     check(close(g.bound_s, max(nbytes / cal.meta["peak_dram_bytes_per_s"], flop / 6.7e13)),
           "bound with the FP64 tensor-core peak")
+    check(close(g.ops, flop), "the tile's time factor is not part of the work")
     print("ok    calibrated")
+
+
+def test_route(lib):
+    """§6i.7 routing on family 90: a fully affine call runs the own kernel, and so pays the own
+    feature (hw_gemm.own x the tile flops), exactly when k >= 1024 (and the tile is 128x128 or
+    64x128). Two calibrations that differ only in hw_gemm.own: the times differ by that much
+    times the flops at k = 1024, 2048, and not at k = 1008, 512."""
+    cal = calibrated(lib)
+    text = cal.format()
+    check("hw_gemm.own = 1e-06" in text or "hw_gemm.own = 1e-6" in text, "own key formatted")
+    key = "hw_gemm.own = 1e-06" if "hw_gemm.own = 1e-06" in text else "hw_gemm.own = 1e-6"
+    cal2 = host.Calibration.parse(text.replace(key, "hw_gemm.own = 3e-06"), lib)
+    m = n = 2048
+    for k, routed in ((512, False), (1008, False), (1024, True), (2048, True)):
+        t = []
+        for c in (cal, cal2):
+            pr = host.predict("ik,jk->ij", dict(i=m, j=n, k=k), N=8, mode="HWGEMM", regime="BURST",
+                              calib=c, lib=lib)
+            t.append((pr.phases[0].time_s, pr.hw_tile))
+        tile = t[0][1]
+        check(tile in (0, 1), f"tile {tile} of 2048 x 2048 on family 90")
+        tm, tn = (128, 128) if tile == 0 else (64, 128)
+        flop = -(-m // tm) * -(-n // tn) * 2 * tm * tn * up16(k)
+        want = 2e-6 * flop * 1e-9 if routed else 0.0
+        check(close(t[1][0] - t[0][0], want, 1e-6) if routed else t[1][0] == t[0][0],
+              f"k {k}: own term {t[1][0] - t[0][0]}, want {want}")
+    print("ok    route")
+
+
+def rule_tile(m, n, b, sms):
+    """DESIGN §6i.7's tile rule, from its text."""
+    cost = []
+    for tm, tn, clock, power in ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22)):
+        tiles = -(-m // tm) * -(-n // tn) * b
+        x = -(-tiles // sms) * sms * tm * tn * 1024 // (m * n * b)
+        y = tiles * tm * tn * 1024 // (m * n * b)
+        cost.append(x * max(2 * clock * x, power * (y + 1024)))
+    return cost.index(min(cost))
+
+
+def test_tiles(lib):
+    """The tile of the family-90 rule on 132 SMs (H100, H200): the measured shapes, a C stored
+    column by column (no other tile than the same C stored by rows: the lowering puts C's fastest
+    index on n), and random shapes against the rule written out above."""
+    text = calibrated(lib).format()
+    sms = host.Calibration.parse(text, lib).meta["sm_count"]
+    cal = host.Calibration.parse(text.replace(f"sm_count = {sms}\n", "sm_count = 132\n"), lib)
+    check(cal.meta["sm_count"] == 132, "sm_count 132")
+
+    def tile(m, n, b=1, k=2048, spec=None):
+        spec = spec or ("lik,ljk->lij" if b > 1 else "ik,jk->ij")
+        ext = dict(i=m, j=n, k=k, **(dict(l=b) if b > 1 else {}))
+        return host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib).hw_tile
+
+    for m, n, b, want in ((1536, 1536, 1, 1), (1024, 1024, 1, 1), (256, 256, 1, 2), (4096, 4096, 1, 0),
+                          (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 2), (1024, 1024, 16, 0),
+                          (89, 85, 463, 0)):
+        check(tile(m, n, b) == want, f"tile of {m} x {n} ({b}): {tile(m, n, b)}, want {want}")
+    check(tile(589824, 64, spec="ik,jk->ji") == 1, "C stored by columns: the GEMM is 64 x 589824")
+    rng = random.Random(75)
+    seen = set()
+    for _ in range(300):
+        m, n, b = (int(2 ** rng.uniform(1, top)) for top in (13, 13, 8))  # no extent 1: see below
+        got = tile(m, n, b, k=16)
+        seen.add(got)
+        check(got == rule_tile(m, n, b, 132), f"tile of {m} x {n} ({b}): {got}")
+    # n = 1: j is dropped, C's fastest index is i, so the lowering swaps the operands
+    check(tile(704, 1, 44, k=16) == rule_tile(1, 704, 44, 132) != rule_tile(704, 1, 44, 132), "n = 1")
+    check(seen == {0, 1, 2}, f"random shapes reach every tile: {seen}")
+    print("ok    tile rule")
+
+
+TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22))
+
+
+def rule_narrow(m, n, b, tile, sms):
+    """DESIGN §6i.7's narrow last columns, from its text: r = n mod 128 (128-wide tile,
+    n >= 128, 0 < r <= 64, more than one round), split iff sqrt(a) + sqrt(b) < 63/64 sqrt(c)
+    with the tile rule's T^2 per launch."""
+    tm, tn = TILE_SHAPES[tile][:2]
+    r = n % 128
+    if tn != 128 or n < 128 or r == 0 or r > 64 or -(-m // tm) * -(-n // tn) * b <= sms:
+        return 0
+    U = m * n * b
+
+    def cost(t, cols):
+        sm, sn, clock, power = TILE_SHAPES[t]
+        tiles = -(-m // sm) * -(-cols // sn) * b
+        x = -(-tiles // sms) * sms * sm * sn * 1024 // U
+        y = tiles * sm * sn * 1024 // U
+        u = m * cols * b * 1024 // U
+        return x * max(2 * clock * x, power * (y + u))
+
+    a, bb = 4096 * cost(tile, n - r), 4096 * cost(2, r)
+    d = 3969 * cost(tile, n) - a - bb
+    return r if d > 0 and 4 * a * bb < d * d else 0
+
+
+def test_narrow(lib):
+    """§6i.7 the narrow last columns on 132 SMs (family 90): one more GEMM launch in the
+    prediction and in the lowering for the H100 table; the GEMM phase's work is the two
+    launches' tiles. Random shapes against the rule written out above."""
+    text = calibrated(lib).format()
+    sms = host.Calibration.parse(text, lib).meta["sm_count"]
+    cal = host.Calibration.parse(text.replace(f"sm_count = {sms}\n", "sm_count = 132\n"), lib)
+    b, m, n, k = 700, 128, 700, 64  # freebatch's GEMM: 5 columns of 128x128, then 60 of 64x64
+    spec, ext = "lik,ljk->lij", dict(l=b, i=m, j=n, k=k)
+    pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib)
+    g = pr.phase("HWGEMM gemm")
+    check(pr.hw_tile == 0 and pr.kernel_launches == 2 and g.launches == 2,
+          f"narrow: tile {pr.hw_tile}, launches {pr.kernel_launches} / {g.launches}")
+    flop = (b * 5 * 2 * 128 * 128 + b * 2 * 2 * 64 * 64) * up16(k)
+    check(close(g.ops, flop), f"narrow gemm work {g.ops}, want {flop}")
+    lw = host.lowering(spec, ext, N=8, mode="HWGEMM", table_id=1, sm_count=132, lib=lib)
+    l0 = host.lowering(spec, ext, N=8, mode="HWGEMM", lib=lib)
+    check(lw.kernel_launches == 2 and l0.kernel_launches == 1,
+          f"lowering launches {lw.kernel_launches} (H100 table) / {l0.kernel_launches} (RTX 4090)")
+    rng = random.Random(76)
+    split = 0
+    for _ in range(300):
+        m, n, b = (int(2 ** rng.uniform(1, top)) for top in (12, 12, 9))
+        n = n // 128 * 128 + rng.choice((1, 17, 60, 64, 65, 100)) if n >= 128 else n
+        spec = "lik,ljk->lij" if b > 1 else "ik,jk->ij"
+        ext = dict(i=m, j=n, k=16, **(dict(l=b) if b > 1 else {}))
+        lw = host.lowering(spec, ext, N=8, mode="HWGEMM", table_id=1, sm_count=132, lib=lib)
+        want = rule_narrow(lw.m, lw.n, lw.b, rule_tile(lw.m, lw.n, lw.b, 132), 132)
+        split += want > 0
+        check(lw.kernel_launches == 1 + (want > 0),
+              f"launches of {m} x {n} ({b}): {lw.kernel_launches}, narrow {want}")
+    check(split >= 10, f"random shapes split {split} times")
+    print(f"ok    narrow columns ({split} of 300 random shapes split)")
+
+
+def rule_stage(m, n, k, b, sms=132):
+    """DESIGN §6i.2 staged C, for C = i j l with l fastest, b >= 16 and m, n >= 8 (every element
+    of one warp store on its own 128-byte line: lines = 32): (batches, rows) per group, (0, 0) = direct.
+    Groups: multiples of 16 batches (C's 128-byte line) with G m n <= 2^22, else 16 batches with all rows
+    while 16 m n <= 2^24, else 16 batches x R rows, R a multiple of 128 with 16 R n <= 2^22 (at least 128)."""
+    t = rule_tile(m, n, b, sms)
+    tm, tn = ((128, 128), (64, 128), (64, 64))[t]
+    d = 2 if 3 * (-(-m // tm)) * (-(-n // tn)) >= 132 else 1
+    U = m * n * b
+    if k * U > 80 * ((3 * 32 * d - 32) * U - 2 ** 26):
+        return 0, 0
+    if 16 * m * n <= 2 ** 22:
+        return min(2 ** 22 // (m * n) // 16 * 16, 65520, b), m
+    if 16 * m * n <= 2 ** 24:
+        return min(16, b), m
+    return min(16, b), min(max(128, 2 ** 22 // (16 * n) // 128 * 128), m)
+
+
+def test_stage(lib):
+    """§6i.2 staged C: C's fastest index a batch. The workspace's PC region (8 G R n), the
+    launches (K0, then per group the GEMM and the copy) and the predicted copy phase, for
+    random shapes against the rule written out above; then batchfast (16 x 1024^3: 16 batches, all rows, PC 128 MiB)."""
+    rng = random.Random(77)
+    staged = 0
+    for _ in range(200):
+        m, n = (int(2 ** rng.uniform(3, 11)) for _ in range(2))
+        b, k = int(2 ** rng.uniform(4, 9)), int(2 ** rng.uniform(1, 13))
+        spec, ext = "lik,ljk->ijl", dict(l=b, i=m, j=n, k=k)
+        lw = host.lowering(spec, ext, N=8, mode="HWGEMM", lib=lib)
+        G, R = rule_stage(lw.m, lw.n, k, lw.b)
+        lay = host.workspace_layout(spec, ext, N=8, mode="HWGEMM", lib=lib)
+        pc = lay.regions.get("PC", (0, 0))[1]
+        check(pc == 8 * G * R * lw.n, f"PC of {m} x {n} x {k} ({b}): {pc}, want G {G} x R {R}")
+        groups = -(-lw.b // G) * -(-lw.m // R) if G else 0
+        want = 1 + (groups * 2 if G else 1)  # K0, then the GEMMs (and copies)
+        check(lw.kernel_launches == want, f"launches of {m} x {n} x {k} ({b}): {lw.kernel_launches}, want {want}")
+        staged += G > 0
+    check(staged >= 20, f"random shapes staged {staged} times")
+    spec, ext = "lik,ljk->ijl", dict(l=16, i=1024, j=1024, k=1024)
+    lay = host.workspace_layout(spec, ext, N=8, mode="HWGEMM", lib=lib)
+    check(lay.regions["PC"][1] == 128 << 20, f"batchfast PC {lay.regions['PC']}")  # one group: 16 batches, all rows
+    pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", lib=lib)
+    cp = pr.phase("HWGEMM copy C")
+    check(cp.launches == 1 and pr.phase("HWGEMM gemm").launches == 1 and pr.kernel_launches == 3,
+          f"batchfast launches: copy {cp.launches}, total {pr.kernel_launches}")
+    # beta != 0 and two slabs: the copy runs per slab and group, the GEMM writes PC only
+    pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", beta=True, k_slab=512, lib=lib)
+    check(pr.phase("HWGEMM copy C").launches == 2, f"slabbed copy {pr.phase('HWGEMM copy C').launches}")
+    print(f"ok    staged C ({staged} of 200 random shapes staged)")
 
 
 def test_rank(lib):
@@ -219,7 +415,10 @@ def main():
     lib = host.load(a.host_lib)
     cal = host.Calibration.default(lib)
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
-              lambda: test_calibrated(lib), lambda: test_rank(lib)):
+              lambda: test_shared(lib),
+              lambda: test_calibrated(lib), lambda: test_route(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
+              lambda: test_stage(lib),
+              lambda: test_rank(lib)):
         try:
             t()
         except (AssertionError, host.ImmerdinkError, KeyError, StopIteration) as e:

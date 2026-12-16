@@ -447,10 +447,46 @@ IMD_API int imd_test_plan_hw_tile(imd_plan_t plan, int32_t* tile) {
 IMD_API void imd_test_set_hw_own(int32_t on) { imd::detail::hw_own_override() = on != 0; }
 // The own kernel's paired 16-byte C store (hwgemm.hpp hw_own_vec2): 1 default, 0 off (timing).
 IMD_API void imd_test_set_hw_own_vec2(int32_t on) { imd::detail::hw_own_vec2() = on != 0; }
+// Step 5 (hwgemm.hpp hw_k8): 1 (default) the m16n8k8 loop for the own kernel's sm_90 128x128 and
+// 64x128 tiles, 0 the CUTLASS m16n8k4 mainloop. Applies to launches from then on.
+IMD_API void imd_test_set_hw_k8(int32_t on) { imd::detail::hw_k8() = on != 0; }
+// Step 2 routing (hwgemm.hpp hw_route_kmin): fully affine HWGEMM plans created afterwards with
+// k >= kmin (on the Sm90 family, row-major C, tile 128x128 / 64x128) run through the own kernel;
+// -1: the default (kHwRouteKmin, hw_rules.hpp); -2: never. imd_test_plan_hw_route: whether a plan
+// does (0 / 1; -1 without HWGEMM).
+IMD_API void imd_test_set_hw_route(int64_t kmin) {
+  imd::detail::hw_route_kmin() = kmin == -1 ? imd::detail::kHwRouteKmin : kmin < -1 ? -1 : kmin;
+}
+IMD_API int imd_test_plan_hw_route(imd_plan_t plan, int32_t* route) {
+  if (plan == nullptr || route == nullptr) return 1;
+  *route = plan->exec.path == imd::detail::Path::kHwGemm ? (plan->exec.hw_route ? 1 : 0) : -1;
+  return 0;
+}
 
 IMD_API int imd_test_set_hw_tile(int32_t tile) {
   if (tile < -1 || tile >= imd::detail::kHwTileCount) return 1;
   imd::detail::hw_tile_override() = tile;
+  return 0;
+}
+// §6i.2 staged C (index_map.hpp hw_stage_override) for plans and sizes computed afterwards: -1 the
+// rule, 0 never, g > 0 whenever C's fastest index is a batch index, g batches per group.
+IMD_API void imd_test_set_hw_stage(int64_t g) { imd::detail::hw_stage_override() = g < -1 ? -1 : g; }
+// ... rows per group (-1: the rule; with the hook's g > 0, -1 means all m rows)
+IMD_API void imd_test_set_hw_stage_rows(int64_t r) { imd::detail::hw_stage_rows_override() = r < -1 ? -1 : r; }
+IMD_API int imd_test_plan_hw_stage(imd_plan_t plan, int64_t* g) {
+  if (plan == nullptr || g == nullptr) return 1;
+  *g = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw.stage : 0;
+  return 0;
+}
+// §6i.7 twins of imd_prof_plan_hw_narrow / imd_prof_set_hw_narrow (tests/test_hwgemm.py).
+IMD_API int imd_test_plan_hw_narrow(imd_plan_t plan, int64_t* cols) {
+  if (plan == nullptr || cols == nullptr) return 1;
+  *cols = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw_narrow : 0;
+  return 0;
+}
+IMD_API int imd_test_set_hw_narrow(int32_t mode) {
+  if (mode < -1 || mode > 2) return 1;
+  imd::detail::hw_narrow_override() = mode;
   return 0;
 }
 

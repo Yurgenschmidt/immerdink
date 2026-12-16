@@ -25,7 +25,7 @@
 #   TLC_HEAP     JVM heap per model, MiB or with g/m suffix (default 2g); the
 #                off-heap fingerprint set gets the same. Raise for a big model.
 #   TLC_WORKERS  TLC worker threads per model (default 1; raise for big models)
-#   TLC_TIMEOUT  seconds per model before it is reported as TIMEOUT (default 900)
+#   TLC_TIMEOUT  seconds per model before it is reported as TIMEOUT (default 1800)
 # The whole run sits inside tools/memcap.sh's shared memory budget. Without a
 # heap cap each JVM defaulted to 1/4 of RAM, and TLC_JOBS=16 crashed the machine
 # (2026-10-03).
@@ -58,7 +58,7 @@ run_one() {  # cfg -> writes $tmp/<base>.verdict
   module="${base%%__*}"; kind="${base#*__}"
   dl="-deadlock"; grep -q '^\\\* CHECK_DEADLOCK' "$cfg" && dl=""
   t0=$SECONDS
-  out="$(timeout "${TLC_TIMEOUT:-900}" java -Xmx"${heap_mb}m" -XX:MaxDirectMemorySize="${heap_mb}m" -XX:+UseParallelGC -XX:ParallelGCThreads=2 -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-1}" $dl \
+  out="$(timeout "${TLC_TIMEOUT:-1800}" java -Xmx"${heap_mb}m" -XX:MaxDirectMemorySize="${heap_mb}m" -XX:+UseParallelGC -XX:ParallelGCThreads=2 -cp "$JAR" tlc2.TLC -workers "${TLC_WORKERS:-1}" $dl \
          -noGenerateSpecTE -metadir "$tmp/meta-$base" -config "$cfg" "$module.tla" 2>&1)"
   local rc=$?
   dt=$((SECONDS - t0))

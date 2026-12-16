@@ -2554,19 +2554,20 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
         pc.src = src, pc.bat = bat;
         pc.row = at(x == 0 ? vo.a_row : vo.b_col);
         pc.kk = at(x == 0 ? vo.a_k : vo.b_k) + h0;  // the slab's K offsets
-        pc.rows = rows, pc.k = len, pc.k_hat = k_hat, pc.b = p.b;
+        pc.rows = rows, pc.k = len, pc.k_hat = k_hat;
+        pc.b = v.batches[x];  // the first batches[x] entries of bat are all of its offsets
         pc.pad = x == 0 ? -0.0 : 0.0;
         pc.along_rows = p.pack_along_rows[x], pc.radix = p.pack_radix[x];
         pc.dst = region<double>(ws, p, x == 0 ? Region::PA : Region::PB);
         if (const imd_status_t st = hwgemm_pack(pc, stream); st != IMD_STATUS_SUCCESS) return st;
         IMD_PROF(stream, x == 0 ? "HWGEMM pack A" : "HWGEMM pack B");
-        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr};
+        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr, pc.b < p.b ? pc.b : 0};
       } else {
         // in place, from the slab's first K position; a multi-mode batch reads its per-lambda
         // offsets from the vectors
         const int64_t k_step = v.acc[x].row ? 1 : v.acc[x].ld;
         op[x] = {src + h0 * k_step, v.acc[x].ld, v.acc[x].row, v.bstride[x],
-                 v.batch_affine ? nullptr : bat};
+                 v.batch_affine ? nullptr : bat, 0};
       }
     }
     HwOwnCall oc;
@@ -2583,10 +2584,37 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
     oc.c_bstride = v.bstride[2], oc.c_pair = v.c_pair;
     if (!v.batch_affine) oc.c_bat = at(vo.c_bat);
     oc.alpha = alpha, oc.beta = h0 == 0 ? beta : 1.0;
-    oc.tile = p.hw_tile;
-    const imd_status_t st = hwgemm_own_enqueue(oc, stream);
-    IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
-    if (st != IMD_STATUS_SUCCESS) return st;
+    oc.tile = p.hw_tile, oc.narrow = p.hw_narrow;
+    if (v.stage == 0) {
+      const imd_status_t st = hwgemm_own_enqueue(oc, stream);
+      IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
+      if (st != IMD_STATUS_SUCCESS) return st;
+      continue;
+    }
+    // §6i.2 staged C (spec/HwGemmPipeline.tla CStage): per group of v.stage batches the GEMM writes
+    // E = RN(alpha D) into PC (dense, batch slowest, beta 0), then the copy stores PC into C with
+    // this slab's beta; the next group's GEMM follows the copy on the one stream.
+    double* const pc = region<double>(ws, p, Region::PC);
+    const int64_t R = v.stage_rows;  // rows per group (copy v2: groups are batches x row blocks)
+    for (int64_t z0 = 0; z0 < p.b; z0 += v.stage) {
+      for (int64_t r0 = 0; r0 < p.m; r0 += R) {
+        const int64_t g = std::min(v.stage, p.b - z0), rr = std::min(R, p.m - r0);
+        HwOwnCall gc = oc;
+        gc.b = z0 + g, gc.z_begin = z0, gc.c_lam0 = z0;
+        gc.m = r0 + rr, gc.i_begin = r0, gc.c_i0 = r0;
+        gc.C = pc, gc.c_si = p.n, gc.c_sj = 1, gc.c_bstride = rr * p.n;
+        gc.c_row = gc.c_col = gc.c_bat = nullptr, gc.c_pair = true;
+        gc.beta = 0.0;
+        if (const imd_status_t st = hwgemm_own_enqueue(gc, stream); st != IMD_STATUS_SUCCESS) return st;
+        IMD_PROF(stream, "HWGEMM gemm");
+        HwCopyCall cc;
+        cc.src = pc, cc.m = rr, cc.n = p.n, cc.g = g, cc.z0 = z0, cc.r0 = r0;
+        cc.C = C, cc.c_row = at(vo.c_row), cc.c_col = at(vo.c_col), cc.c_bat = at(vo.c_bat);
+        cc.c_bstride = v.bstride[2], cc.beta = oc.beta;
+        if (const imd_status_t st = hwgemm_copy_c(cc, stream); st != IMD_STATUS_SUCCESS) return st;
+        IMD_PROF(stream, "HWGEMM copy C");
+      }
+    }
   }
   return IMD_STATUS_SUCCESS;
 }
@@ -2597,7 +2625,7 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
                               double beta, double* C, void* ws, cudaStream_t stream,
                               const void* const* packed) {
   if (p.path == Path::kNoop) return IMD_STATUS_SUCCESS;
-  if (p.path == Path::kHwGemm && (!p.hw.fully_affine() || hw_own_override()))
+  if (p.path == Path::kHwGemm && (!p.hw.fully_affine() || p.hw_route || hw_own_override()))
     return enqueue_hwgemm_own(p, alpha, A, B, beta, C, ws, stream);
   if (p.path == Path::kHwGemm) {  // v1.21 §6i stage 1: fully affine, no workspace, no K0
     HwGemmCall hc;
@@ -2607,7 +2635,7 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
     hc.C = C, hc.ldc = p.hw.acc[2].ld, hc.c_j_contig = p.hw.acc[2].row;
     hc.c_bstride = p.hw.bstride[2];
     hc.alpha = alpha, hc.beta = beta;
-    hc.tile = p.hw_tile;
+    hc.tile = p.hw_tile, hc.narrow = p.hw_narrow;
     IMD_PROF(stream, "begin");
     if (alpha == 0.0) {
       const imd_status_t st = hwgemm_beta(hc, stream);
@@ -2985,7 +3013,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 13: return k5f_versions<false>(binary, ptx);
     case 14: return k5f_versions<true, true>(binary, ptx);    // issue 21 k5ro: the FP64-finish twins of 12 and 13 (same module)
     case 15: return k5f_versions<false, true>(binary, ptx);
-    case 16: case 17: case 18: case 19: case 20: case 21: case 22: return hw_kernel_versions(index - 16, binary, ptx);  // DESIGN §6i.7
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: return hw_kernel_versions(index - 16, binary, ptx);  // DESIGN §6i.7
     default: return cudaErrorInvalidValue;
   }
 }

@@ -54,6 +54,41 @@ def setup_hooks(lib):
     L.imd_test_set_hw_own.restype = None
     L.imd_test_set_hw_own_vec2.argtypes = [C.c_int32]
     L.imd_test_set_hw_own_vec2.restype = None
+    L.imd_test_set_hw_narrow.argtypes = [C.c_int32]
+    L.imd_test_set_hw_narrow.restype = C.c_int
+    L.imd_test_plan_hw_narrow.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
+    L.imd_test_plan_hw_narrow.restype = C.c_int
+    L.imd_test_set_hw_stage.argtypes = [C.c_int64]
+    L.imd_test_set_hw_stage.restype = None
+    L.imd_test_plan_hw_stage.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
+    L.imd_test_plan_hw_stage.restype = C.c_int
+    L.imd_test_set_hw_stage_rows.argtypes = [C.c_int64]
+    L.imd_test_set_hw_stage_rows.restype = None
+    L.imd_test_set_hw_k8.argtypes = [C.c_int32]
+    L.imd_test_set_hw_k8.restype = None
+    L.imd_test_set_hw_route.argtypes = [C.c_int64]
+    L.imd_test_set_hw_route.restype = None
+    L.imd_test_plan_hw_route.argtypes = [C.c_void_p, C.POINTER(C.c_int32)]
+    L.imd_test_plan_hw_route.restype = C.c_int
+
+
+NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
+
+
+def plan_narrow(lib, plan):
+    r = C.c_int64(-9)
+    assert lib.lib.imd_test_plan_hw_narrow(plan, C.byref(r)) == 0
+    return r.value
+
+
+STAGE_SEEN = []  # (case, the plan's batches per staged group, 0: direct store)
+LAUNCHES_SEEN = [0]  # HWGEMM calls whose kernel launches were checked against the plan (--shim)
+
+
+def plan_stage(lib, plan):
+    g = C.c_int64(-9)
+    assert lib.lib.imd_test_plan_hw_stage(plan, C.byref(g)) == 0
+    return g.value
 
 
 def plan_tile(lib, plan):
@@ -193,6 +228,8 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                         raise Fail(f"{name}: resident tables at {dev}, {entries} entries, plan "
                                    f"device bytes {nbytes}, {'fully affine' if affine else 'needed'}")
                 got_tile = plan_tile(lib, ph)
+                NARROW_SEEN.append((name, got_tile, plan_narrow(lib, ph)))
+                STAGE_SEEN.append((name, plan_stage(lib, ph)))
                 if expect == "HWGEMM" and tile >= 0 and got_tile != tile:
                     raise Fail(f"{name}: plan tile {got_tile}, want {tile}")
                 if expect != "HWGEMM" and got_tile != -1:
@@ -204,6 +241,7 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                     for plan, out, wsb, own_on in runs:
                         cuda.upload(dC, hC0)
                         lib.lib.imd_test_set_hw_own(own_on)
+                        launches0 = lib.launch_count()
                         try:
                             s = lib.contract(plan, alpha, off(dA, ba), off(dB, bb), beta,
                                              off(dC, bc), dW if wsb else None, wsb)
@@ -211,6 +249,15 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                             lib.lib.imd_test_set_hw_own(0)
                         if s != "SUCCESS":
                             raise Fail(f"{name}: contract {s} (alpha {alpha}, beta {beta})")
+                        # the plan's launch count (plan_launches, DESIGN §6i.6) is what the call
+                        # launches: checked with the LD_PRELOAD shim (--shim), alpha != 0
+                        if launches0 is not None and plan is ph and expect == "HWGEMM" and alpha != 0:
+                            seen, said = lib.launch_count() - launches0, lib.plan_kernels(ph)[1]
+                            LAUNCHES_SEEN[0] += 1
+                            if seen != said:
+                                raise Fail(f"{name} tile {TILES.get(got_tile, got_tile)}"
+                                           f"{' own' if own_on else ''}: imd_contract launched {seen} "
+                                           f"kernels, the plan says {said}")
                         cuda.sync()
                         cuda.download(out, dC)
                     bad = bit_mismatches(got, want, exact_zero=exact_zero or own)
@@ -392,6 +439,24 @@ def suite_stage2(lib, cuda, rng, ab, quick, verbose, cc_major):
     Cd = Desc([I1, I2, J1], [5, 7, 6], [42, 6, 1])
     n += run_case(lib, cuda, "A packed along its 2nd row mode (radix 7)", A, B, Cd, ab, rng,
                   affine=False, tiles=tiles, verbose=verbose)
+    # large packs, K fastest (over 8 * 256 elements per SM: several elements per thread in flight):
+    # long rows, and rows so short that one step of 256 elements crosses rows and batches
+    for what, j_, k_, b_ in (("long rows", 1100, 1001, 1), ("short rows", 3, 9, 7001)):
+        A = Desc([L, I1, K1], [b_, 5, k_], strides([b_, 5, k_], [2, 1, 0]))
+        B = Desc([L, J1, K1], [b_, j_, k_], [(3 * k_ + 2) * j_ + 5, 3 * k_ + 2, 3])
+        Cd = Desc([L, I1, J1], [b_, 5, j_], strides([b_, 5, j_], [2, 1, 0]))
+        n += run_case(lib, cuda, f"large pack, {what}", A, B, Cd, [(1.0, 0.0), (3.0, -2.0)], rng,
+                      affine=False, tiles=tiles, verbose=verbose)
+    # the tiled pack's tile fitted to the operand: 2, 3 or 16 batches as the fastest index (2 x 512
+    # ... 16 x 64), and a short K with many rows (64 x 16); K on and off the tile, several tiles
+    for b_, i_, k_ in ((2, 37, 1040), (3, 37, 1001), (16, 21, 333), (1, 300, 9), (70, 33, 5)):
+        A = Desc([I1, K1, L], [i_, k_, b_], strides([i_, k_, b_], [2, 1, 0]))
+        if b_ == 1:
+            A = Desc([I1, K1, L], [i_, k_, b_], [2, 2 * i_ + 1, 1])
+        B = Desc([K1, J1, L], [k_, 35, b_], strides([k_, 35, b_], [2, 1, 0]))
+        Cd = Desc([I1, J1, L], [i_, 35, b_], strides([i_, 35, b_], [2, 1, 0]))
+        n += run_case(lib, cuda, f"tiled pack, {b_} batches fastest, {i_}x35x{k_}", A, B, Cd, ab, rng,
+                      affine=False, tiles=tiles, verbose=verbose)
     # multi-mode batch beyond one grid.z
     A = Desc([L, L + 1, I1, K1], [7, 10001, 2, 3], [1, 8, 7 * 10001 * 8, 7 * 10001 * 8 * 2 + 1])
     B = Desc([L, L + 1, K1, J1], [7, 10001, 3, 2], strides([7, 10001, 3, 2], [3, 2, 1, 0]))
@@ -466,6 +531,63 @@ def suite_orders(lib, cuda, rng, ab, quick, verbose, cc_major):
     B = Desc([J1, K1], [34, 45], strides([34, 45], [1, 0]))
     Cd = Desc([I1, I2, J1], [6, 7, 34], [7 * 68, 68, 2])
     n += run_ignored_pack(lib, cuda, A, B, Cd, [K1], [I1, I2], rng)
+    return n
+
+
+def suite_batches(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Free indices as batches (§6i.2): the operand is read in place, a pack of the other one is
+    shared by the new batches. The workspace, written out by hand, proves that the index moved.
+    Then slabs, resident tables, both kernels on a fully affine call, and an INT8 pack whose row
+    index is a batch in the plan: its key is that of the descriptors, so it is accepted."""
+    tiles = (0, 1, 2) if cc_major == 9 else (2,)
+    up = lambda x: (x + 255) // 256 * 256  # noqa: E731
+    vec = lambda b, m, n, k: up(8 * (2 * (m + n + k) + 3 * b))  # noqa: E731
+
+    def dense(spec, ext, gap=0):
+        """Three descriptors, the last index fastest; gap: unused elements between A's rows."""
+        a, rest = spec.split(",")
+        b, c = rest.split("->")
+        out = []
+        for x, labels in enumerate((a, b, c)):
+            e = [ext[q] for q in labels]
+            st = strides(e, list(range(len(e)))[::-1], gap={len(e) - 2: gap} if gap and x == 0 else None)
+            out.append(Desc([ord(q) for q in labels], e, st))
+        return out
+
+    n = 0
+    s = dict(x=8, y=8, a=64, i=64, j=3)
+    for name, spec, ext, gap, ws in (
+            ("one batch", "ijk,jr->irk", dict(i=3, j=45, k=64, r=64), 0, 0),
+            ("one batch, partial tiles", "ijk,jr->irk", dict(i=5, j=45, k=113, r=61), 7, 0),
+            ("shared pack", "xay,jxyi->aji", s, 0, vec(3, 64, 64, 64) + up(8 * 64 * 64)),
+            ("shared pack, old batch", "wxay,wjxyi->waji", dict(s, w=2), 0,
+             vec(6, 64, 64, 64) + up(8 * 2 * 64 * 64)),
+            # n = 192 > m = 64 sorts K by B; after the move m = n = 64 would sort it by A
+            ("K keeps its order", "waxy,wjyxi->wjai", dict(s, w=2), 0,
+             vec(6, 64, 64, 64) + up(8 * 2 * 64 * 64)),
+            ("both operands", "aki,bkj->abij", dict(a=3, b=2, i=64, j=64, k=33), 0, vec(6, 64, 64, 33))):
+        A, B, Cd = dense(spec, ext, gap)
+        st, got = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+        if st != "SUCCESS" or got != ws:
+            raise Fail(f"batches, {name}: workspace {st} {got}, want {ws}")
+        kw = dict(tiles=tiles, specials=True, verbose=verbose, affine=ws == 0)
+        n += run_case(lib, cuda, f"batches, {name}", A, B, Cd, ab, rng, **kw)
+        n += run_case(lib, cuda, f"batches, {name}, resident", A, B, Cd, ab[:2], rng,
+                      vec=hz.VEC_RESIDENT, **kw)
+        if ws == 0:
+            n += run_case(lib, cuda, f"batches, {name}, own kernel", A, B, Cd, ab[:2], rng, own=True, **kw)
+    # slabs: A = rk at stride 2 stays packed and shared, B = ikj gives up i
+    A = Desc([ord("r"), ord("k")], [64, 100], [2, 131])
+    B, Cd = dense("ikj,r->irj", dict(i=3, k=100, j=64, r=64))[0::2]
+    for k_slab, L in ((0, 100), (16, 16), (40, 48)):
+        st, got = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM, k_slab=k_slab)
+        want = vec(3, 64, 64, 100) + up(8 * 64 * ((L + 15) // 16 * 16))
+        if st != "SUCCESS" or got != want:
+            raise Fail(f"batches, slabs {k_slab}: workspace {st} {got}, want {want}")
+        n += run_slab_case(lib, cuda, "batches, shared pack in slabs", A, B, Cd, (1, 1), k_slab, L, ab,
+                           rng, tiles=tiles, verbose=verbose)
+    A, B, Cd = dense("ijk,jr->irk", dict(i=3, j=45, k=64, r=64))
+    n += run_ignored_pack(lib, cuda, A, B, Cd, [ord("j")], [ord("i"), ord("k")], rng)
     return n
 
 
@@ -566,6 +688,7 @@ def run_slab_case(lib, cuda, name, A, B, Cd, kmode, k_slab, L, alphas_betas, rng
             lib.lib.imd_test_set_hw_tile(-1)
             if st != "SUCCESS":
                 raise Fail(f"{name}: HWGEMM plan (k_slab {k_slab}) {st}")
+            STAGE_SEEN.append((name, plan_stage(lib, ph)))
             try:
                 for alpha, beta in alphas_betas:
                     want, got = np.empty(lc), np.empty(lc)
@@ -659,6 +782,102 @@ def suite_own(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Step 5 (§6i.7): the m16n8k8 loop (hw_k8.cuh: the own kernel's sm_90 128x128 and 64x128
+    tiles) equals stage 1's CUTLASS kernel bit for bit, zero signs included, at every edge: rows
+    and columns past the tile, k mod 16 and k < 16, odd leading dimensions (8-byte copies), every
+    layout pair, batches; and with the loop switched off (hook) the m16n8k4 own kernel. sm_8x: none."""
+    if cc_major != 9:
+        return 0
+    n = 0
+    shapes = [(128, 128, 16, 1, 0), (129, 127, 17, 1, 1), (65, 300, 7, 2, 0), (300, 65, 250, 3, 1),
+              (1, 1, 3, 1, 0), (250, 130, 1000, 1, 2)]  # HWGEMM needs k >= 2
+    for (i_, j_, k_, b_, gap) in shapes:
+        for la in "rc":
+            for lb in "rc":
+                lc = "c" if (la, lb) == ("c", "c") else "r"
+                A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
+                n += run_case(lib, cuda, f"k8 {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb} C{lc}", A, B,
+                              Cd, ab, rng, tiles=(0, 1), own=True, verbose=verbose)
+    lib.lib.imd_test_set_hw_k8(0)
+    try:
+        A, B, Cd = gemm_case(129, 127, 17, 2, "r", "c", "r", batch=True)
+        n += run_case(lib, cuda, "k8 off: own m16n8k4 129x127x17 b2", A, B, Cd, ab, rng,
+                      tiles=(0, 1), own=True, verbose=verbose)
+    finally:
+        lib.lib.imd_test_set_hw_k8(1)
+    return n
+
+
+def plan_route(lib, A, B, Cd, tile):
+    """Whether a HWGEMM plan for (A, B, C) on this tile (-1: the rule) runs through the own kernel."""
+    lib.lib.imd_test_set_hw_tile(tile)
+    st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+    lib.lib.imd_test_set_hw_tile(-1)
+    if st != "SUCCESS":
+        raise Fail(f"route: HWGEMM plan {st}")
+    r = C.c_int32(-9)
+    assert lib.lib.imd_test_plan_hw_route(ph, C.byref(r)) == 0
+    lib.plan_destroy(ph)
+    return r.value
+
+
+def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """Step 2 (§6i.7 routing, hook imd_test_set_hw_route): fully affine plans with row-major C on
+    the 128x128 / 64x128 tiles and k >= kmin run through the own kernel (k8 on sm_90). Which plans
+    route: by default k >= 1024 (kHwRouteKmin, hw_rules.hpp; set_hw_route(-1) restores it, -2
+    turns routing off), never on the 64x64 tile, with k < kmin or outside compute capability 9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
+    A's, so the GEMM's own C is row-major (index_map.cpp; only an empty I or J leaves it column-
+    major). The routed calls are bit-identical to DIRECT (every layout of A, B and C, narrow
+    columns, batches, alpha = 0 included), and with --shim launch the plan's count."""
+    n = 0
+    sm90 = 1 if cc_major == 9 else 0
+    for (k_, want) in ((1008, 0), (1024, sm90)):
+        A, B, Cd = gemm_case(300, 260, k_, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != want:
+            raise Fail(f"route: k {k_} at the default threshold: {1 - want}, want {want}")
+    lib.lib.imd_test_set_hw_route(-2)
+    try:
+        A, B, Cd = gemm_case(300, 260, 1024, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != 0:
+            raise Fail("route: k 1024 routes with routing off (-2)")
+    finally:
+        lib.lib.imd_test_set_hw_route(-1)
+    lib.lib.imd_test_set_hw_route(0)
+    try:
+        for (la, lb, lc, tile, want) in (("r", "c", "r", 0, sm90), ("c", "r", "r", 1, sm90),
+                                         ("r", "r", "c", 0, sm90), ("r", "c", "r", 2, 0)):
+            A, B, Cd = gemm_case(300, 260, 64, 1, la, lb, lc)
+            got = plan_route(lib, A, B, Cd, tile)
+            if got != want:
+                raise Fail(f"route A{la} B{lb} C{lc} tile {tile}: {got}, want {want}")
+        lib.lib.imd_test_set_hw_route(65)
+        A, B, Cd = gemm_case(300, 260, 64, 1, "r", "c", "r")
+        if plan_route(lib, A, B, Cd, 0) != 0:
+            raise Fail("route: k 64 < kmin 65 routes")
+        lib.lib.imd_test_set_hw_route(0)
+        tiles = (0, 1) if cc_major == 9 else (2,)
+        shapes = [(129, 127, 17, 1, 0), (300, 260, 250, 3, 1), (65, 700, 64, 2, 0)]
+        for (i_, j_, k_, b_, gap) in shapes[: 2 if quick else 3]:
+            for la in "rc":
+                for lb in "rc":
+                    for lc in "rc":
+                        A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
+                        n += run_case(lib, cuda, f"route {i_}x{j_}x{k_} b{b_} A{la} B{lb} C{lc}", A, B,
+                                      Cd, ab, rng, tiles=tiles, verbose=verbose)
+        # narrow last columns on a routed plan (the hook: whenever possible)
+        lib.lib.imd_test_set_hw_narrow(1 if cc_major == 9 else 2)
+        try:
+            A, B, Cd = gemm_case(260, 700, 33, 2, "r", "c", "r", batch=True)
+            n += run_case(lib, cuda, "route narrow 260x700x33 b2", A, B, Cd, ab, rng, tiles=tiles,
+                          verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+    finally:
+        lib.lib.imd_test_set_hw_route(-1)
+    return n
+
+
 def suite_resident(lib, cuda, rng, ab, quick, verbose, cc_major):
     """IMD_VEC_RESIDENT: the offset tables live in the plan, not in the workspace. One call per
     reason to need them (packed A, scattered C: workspace 0, several batch modes) and a fully
@@ -729,9 +948,9 @@ def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
     """Every tile the device has (compute capability 9.x: three; any other: 64x64) is bit-identical."""
     tiles = (0, 1, 2) if cc_major == 9 else (2,)
     n = 0
-    # The plan's own tile (src/api.cpp, hwgemm_tile): 2048^2 is 256 tiles of 128x128, enough for
-    # 128x128 on any SM count up to 512, but only compute capability 9.x has that tile (on sm_120
-    # the Sm90 kernels failed to launch). Then the call runs with it.
+    # The plan's own tile (src/api.cpp): 2048^2 is 256 tiles of 128x128, enough for 128x128 on any
+    # SM count up to 512, but only compute capability 9.x has that tile (on sm_120 the Sm90 kernels
+    # failed to launch, PR #100). Then the call runs with it.
     A, B, Cd = gemm_case(2048, 2048, 16, 1, "r", "r", "r")
     st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
     if st != "SUCCESS":
@@ -747,14 +966,159 @@ def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """§6i.7 the narrow last columns: with a 128-wide tile and n mod 128 in 1..64 the last
+    columns run as a second launch of 64x64 tiles (hook: whenever possible). Against DIRECT,
+    C filled with NaN for beta = 0 (a column neither launch writes stays NaN); both C layouts
+    (column-major C: the GEMM's n is C's rows), batches, the own kernel against stage 1,
+    stage 2 (packed A, scattered C) and K slabs. sm_8x (64x64 only): the hook's mode 2 splits that tile
+    too, so the offsets run on every card; the rule never splits there."""
+    I1, J1, K1, L = 1, 2, 3, 6
+    tiles = (0, 1) if cc_major == 9 else (2,)
+    n, first = 0, len(NARROW_SEEN)
+    abn = [(1.0, 0.0), (3.0, -2.0), (0.0, 0.5)]
+    # 1: whenever possible (sm_90: tiles 128x128, 64x128); 2: also a 64-wide tile, so that the
+    # split's offsets run on every card (sm_8x: 64x64, then 64x64)
+    lib.lib.imd_test_set_hw_narrow(1 if cc_major == 9 else 2)
+    try:
+        # (i, j, k, b, C layout): the GEMM's n is j for a row-major C, i for a column-major one
+        for (i_, j_, k_, b_, lc) in ((130, 129, 77, 1, "r"), (100, 192, 50, 2, "r"),
+                                    (128, 700, 64, 3, "r"), (60, 800, 33, 2, "r"),
+                                    (700, 130, 40, 2, "c"), (65, 140, 300, 1, "r")):
+            for la, lb in (("r", "c"), ("c", "r")):
+                A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1)
+                nm = f"narrow {i_}x{j_}x{k_} b{b_} A{la} B{lb} C{lc}"
+                n += run_case(lib, cuda, nm, A, B, Cd, abn, rng, tiles=tiles, c_fill_nan=True,
+                              verbose=verbose)
+                n += run_case(lib, cuda, nm + " own", A, B, Cd, abn, rng, tiles=tiles, own=True,
+                              verbose=verbose)
+        # stage 2: A packed, C scattered (the own kernel's column range and paired stores)
+        for (i_, j_, k_) in ((136, 190, 17), (160, 140, 40)):  # both sides split: the lowering may swap
+            A = Desc([I1, K1], [i_, k_], [2, 2 * i_ + 1])
+            B = Desc([K1, J1], [k_, j_], [j_, 1])
+            for what, sc in (("C row", [j_, 1]), ("C scattered", [2, 2 * i_ + 3])):
+                Cd = Desc([I1, J1], [i_, j_], sc)
+                n += run_case(lib, cuda, f"narrow stage 2 A packed {what} {i_}x{j_}x{k_}", A, B,
+                              Cd, abn, rng, affine=False, tiles=tiles, c_fill_nan=True,
+                              verbose=verbose)
+        # K slabs on both paths
+        A, B = Desc([I1, K1], [70, 100], [100, 1]), Desc([K1, J1], [100, 150], [1, 100])
+        Cd = Desc([I1, J1], [70, 150], [150, 1])
+        n += run_slab_case(lib, cuda, "narrow slabs affine 70x150x100", A, B, Cd, (1, 0), 40, 48,
+                           ab, rng, tiles=tiles, verbose=verbose)
+        A = Desc([I1, K1], [70, 100], [2, 141])
+        n += run_slab_case(lib, cuda, "narrow slabs A packed 70x150x100", A, B, Cd, (1, 0), 40, 48,
+                           ab, rng, tiles=tiles, verbose=verbose)
+    finally:
+        lib.lib.imd_test_set_hw_narrow(-1)
+    seen = NARROW_SEEN[first:]
+    split = [x for x in seen if x[2] > 0]
+    if len(split) != len(seen):
+        raise Fail(f"{len(seen) - len(split)} plans did not split: {[x for x in seen if x[2] == 0][:3]}")
+    # the rule (hook -1) never splits where the only tile is 64 wide
+    A, B, Cd = gemm_case(128, 700, 64, 3, "r", "c", "r", batch=True)
+    n += run_case(lib, cuda, "narrow rule 128x700x64 b3", A, B, Cd, abn[:1], rng, verbose=verbose)
+    if cc_major != 9 and NARROW_SEEN[-1][2] != 0:
+        raise Fail(f"the rule split on a 64x64-only device: {NARROW_SEEN[-1]}")
+    return n
+
+
+def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """§6i.2 staged C: C's fastest index a batch; the GEMM writes groups of G batches into PC,
+    the copy stores them into C (hook: G = 4 or 3 whenever C's fastest index is a batch index, so
+    small calls stage, with a partial last group). Against DIRECT, bit for bit, C filled with NaN
+    for beta = 0; one and two batch modes (scattered batches: c_bat), packs, the narrow last
+    columns, K slabs (the copy with the slab's beta). Then the rule (hook off): a small call stays
+    direct."""
+    I1, J1, K1, L1, L2 = 1, 2, 3, 6, 7
+    tiles = (0, 2) if cc_major == 9 else (2,)
+    n, first = 0, len(STAGE_SEEN)
+    abn = [(1.0, 0.0), (3.0, -2.0), (-1.5, 1.0)]
+
+    def call(i_, j_, k_, b_, a_order, c_order=(2, 1, 0)):
+        """A (i, k, l), B (k, j, l), C (i, j, l): order lists, first fastest."""
+        A = Desc([I1, K1, L1], [i_, k_, b_], strides([i_, k_, b_], list(a_order)))
+        B = Desc([K1, J1, L1], [k_, j_, b_], strides([k_, j_, b_], [0, 1, 2]))
+        Cd = Desc([I1, J1, L1], [i_, j_, b_], strides([i_, j_, b_], list(c_order)))
+        return A, B, Cd
+
+    lib.lib.imd_test_set_hw_stage(4)
+    try:
+        for (i_, j_, k_, b_) in ((70, 90, 33, 10), (129, 65, 50, 9), (8, 200, 17, 4)):
+            for ao in ((1, 0, 2), (0, 1, 2)):
+                A, B, Cd = call(i_, j_, k_, b_, ao)
+                n += run_case(lib, cuda, f"staged {i_}x{j_}x{k_} b{b_} A{ao}", A, B, Cd, abn, rng,
+                              affine=False, tiles=tiles, c_fill_nan=True, specials=True,
+                              verbose=verbose)
+        # A packed (its batch between its rows: not one affine run)
+        A = Desc([I1, K1, L1], [60, 40, 7], strides([60, 40, 7], [0, 2, 1]))
+        _, B, Cd = call(60, 75, 40, 7, (1, 0, 2))
+        n += run_case(lib, cuda, "staged A packed 60x75x40 b7", A, B, Cd, abn, rng, affine=False,
+                      tiles=tiles, c_fill_nan=True, verbose=verbose)
+        # two batch modes that do not fuse: C l1 fastest, then j, l2, i (c_bat scatters the batches)
+        e = [50, 70, 30, 5, 3]  # i j k l1 l2
+        A = Desc([I1, K1, L2, L1], [50, 30, 3, 5], strides([50, 30, 3, 5], [1, 0, 2, 3]))
+        B = Desc([K1, J1, L1, L2], [30, 70, 5, 3], strides([30, 70, 5, 3], [0, 1, 2, 3]))
+        Cd = Desc([I1, J1, L1, L2], [50, 70, 5, 3], strides([50, 70, 5, 3], [2, 1, 3, 0]))
+        n += run_case(lib, cuda, "staged two batch modes 50x70x30 b5x3", A, B, Cd, abn, rng,
+                      affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
+        # with the narrow last columns (both side remainders, so the split happens after a swap too)
+        lib.lib.imd_test_set_hw_narrow(1 if cc_major == 9 else 2)
+        lib.lib.imd_test_set_hw_stage(3)
+        try:
+            A, B, Cd = call(140, 136, 20, 7, (1, 0, 2))
+            n += run_case(lib, cuda, "staged narrow 140x136x20 b7", A, B, Cd, abn, rng,
+                          affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+        # copy v2: groups of batches x row blocks (rows not a multiple of the tile height, a
+        # partial last block), 16-batch lanes partly filled, odd n (the copy's scalar loads)
+        for (i_, j_, k_, b_, g_, r_) in ((200, 90, 33, 20, 16, 64), (150, 77, 40, 21, 16, 100),
+                                         (130, 64, 20, 5, 5, 128), (90, 33, 17, 40, 32, 37)):
+            lib.lib.imd_test_set_hw_stage(g_)
+            lib.lib.imd_test_set_hw_stage_rows(r_)
+            A, B, Cd = call(i_, j_, k_, b_, (1, 0, 2))
+            n += run_case(lib, cuda, f"staged rows {i_}x{j_}x{k_} b{b_} G{g_} R{r_}", A, B, Cd, abn,
+                          rng, affine=False, tiles=tiles, c_fill_nan=True, verbose=verbose)
+        lib.lib.imd_test_set_hw_stage_rows(-1)
+        lib.lib.imd_test_set_hw_stage(4)
+        # K slabs: per slab every group's GEMM and copy, the copy with the slab's beta
+        A, B, Cd = call(40, 60, 100, 8, (1, 0, 2))
+        n += run_slab_case(lib, cuda, "staged slabs 40x60x100 b8", A, B, Cd, (1, 0), 40, 48, ab,
+                           rng, tiles=tiles, verbose=verbose)
+        lib.lib.imd_test_set_hw_stage_rows(64)
+        n += run_slab_case(lib, cuda, "staged slabs rows 40x60x100 b8 R64", A, B, Cd, (1, 0), 40, 48, ab,
+                           rng, tiles=tiles, verbose=verbose)
+    finally:
+        lib.lib.imd_test_set_hw_stage(-1)
+        lib.lib.imd_test_set_hw_stage_rows(-1)
+    seen = STAGE_SEEN[first:]
+    direct = [x for x in seen if x[1] <= 0]
+    if direct:
+        raise Fail(f"{len(direct)} of {len(seen)} plans did not stage: {direct[:3]}")
+    if not any(x[1] == 3 for x in seen) or not any(x[1] == 32 for x in seen):
+        raise Fail("no plan with 3 or with 32 batches per group")
+    # the rule: 16 x 64^2 is far below the copy's fixed cost (DESIGN §6i.2)
+    A, B, Cd = call(64, 64, 64, 16, (1, 0, 2))
+    n += run_case(lib, cuda, "staged rule 64x64x64 b16", A, B, Cd, abn[:1], rng, affine=False,
+                  verbose=verbose)
+    if STAGE_SEEN[-1][1] != 0:
+        raise Fail(f"the rule staged a small call: {STAGE_SEEN[-1]}")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--lib", default=hz.default_lib())
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--seed", type=int, default=75)
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--shim", help="tests/alloc_shim.c library, already in LD_PRELOAD: every HWGEMM "
+                    "call's kernel launches must equal the plan's count")
     args = ap.parse_args()
     lib = hz.Library(args.lib)
+    if args.shim:
+        lib.load_alloc_shim(args.shim)
     setup_hooks(lib)
     cuda = hz.Cuda()
     cc = device_cc(cuda)
@@ -765,9 +1129,14 @@ def main():
               ("chunks", lambda *a: suite_chunks(*a, cc_major=cc)),
               ("order", lambda *a: suite_order(*a, cc_major=cc)),
               ("tiles", lambda *a: suite_tiles(*a, cc_major=cc)),
+              ("narrow", lambda *a: suite_narrow(*a, cc_major=cc)),
+              ("staged", lambda *a: suite_staged(*a, cc_major=cc)),
               ("own", lambda *a: suite_own(*a, cc_major=cc)),
+              ("k8", lambda *a: suite_k8(*a, cc_major=cc)),
+              ("route", lambda *a: suite_route(*a, cc_major=cc)),
               ("stage2", lambda *a: suite_stage2(*a, cc_major=cc)),
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),
+              ("batches", lambda *a: suite_batches(*a, cc_major=cc)),
               ("resident", lambda *a: suite_resident(*a, cc_major=cc)),
               ("slabs", lambda *a: suite_slabs(*a, cc_major=cc))]
     for name, fn in suites:
@@ -781,6 +1150,8 @@ def main():
     print(f"test_hwgemm: {'FAIL ' + ', '.join(failed) if failed else 'ok'} "
           f"(sm_{cc}x, {total} elements bit-identical to DIRECT up to the sign of zero; "
           f"{ZERO_SIGN['elements']} zero elements differ in sign)")
+    if args.shim:
+        print(f"launches: {LAUNCHES_SEEN[0]} HWGEMM calls launched the plan's kernel count")
     return 1 if failed else 0
 
 
