@@ -1,5 +1,4 @@
 # immerdink
-I want a GETT/T-BLIS-style GETT kernel. Until that happens, I'll make AI do it myself ;-)
 
 TBLIS-style tensor contractions computed with Ozaki scheme II (CRT-based) FP64 emulation
 on INT8 tensor cores (CUDA, sm_89 first).
