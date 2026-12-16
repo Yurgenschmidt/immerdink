@@ -26,7 +26,7 @@ bool close(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(std:
 int64_t up(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
 struct Seen {
-  long plans = 0, wgmma = 0, mma = 0, mixed = 0, pack_b = 0, z = 0, n = 0, k = 0, direct = 0, gather = 0, radix = 0, dram = 0, swapped = 0, stride2 = 0;
+  long plans = 0, wgmma = 0, mma = 0, mixed = 0, pack_b = 0, z = 0, n = 0, k = 0, direct = 0, gather = 0, radix = 0, dram = 0, swapped = 0, stride2 = 0, direct_again = 0;
 };
 
 // K4: every launch, its kernel by k4_wgmma_pick with the addresses a call has
@@ -94,9 +94,11 @@ void check_encode(const ExecPlan& e, int x, int64_t tk, int64_t rows_b, int64_t 
   const int64_t radix = e.pack_radix[x], th = 4096 / tk, nc = up(e.k_hat, tk);
   const int64_t blocks = radix * up(e.b * rows_b / radix, th), per = int64_t{sms} * (nc <= 2 ? 2 : 1);
   const double slots = double(up(blocks, per)) * double(per) * 4096 * double(nc), rows = double(e.b) * double(rows_b);
-  CHECK(p.cls == IMD_PERF_CLASS_SM90 && p.launches == 1 && p.x[0] == 0 && p.x[1] == 0 && p.x[5] == 0);
+  CHECK(p.cls == IMD_PERF_CLASS_SM90 && p.launches == 1 && p.x[0] == 0 && p.x[1] == 0);
   CHECK(close(p.x[2], slots) && close(p.x[3], slots * g));
-  CHECK(close(p.x[4], direct || nc <= 2 ? 0 : slots * double(nc - 2) / double(nc)));
+  const double again = nc <= 2 ? 0 : slots * double(nc - 2) / double(nc);
+  CHECK(close(p.x[4], direct ? 0 : again) && close(p.x[5], direct ? 8 * again : 0));
+  s->direct_again += direct && again > 0;
   CHECK(close(p.in_bytes, 8 * rows * double(e.k)));
   CHECK(close(p.bytes, 8 * rows * double(e.k) + double(g) * double(e.b) * double(pad) * double(e.k_hat) + 3 * rows));
   ++(direct ? s->direct : s->gather);
@@ -204,9 +206,9 @@ int main() {
                      P.ph[i], &s);
   }
   printf("plans %ld: wgmma %ld, mma.sync %ld, both %ld, packed B %ld, swapped %ld; later parts z %ld, n %ld, k %ld; encodes: "
-         "direct %ld, gathered %ld, radix > 1 %ld, stride 2 %ld; DRAM term %ld\n",
-         s.plans, s.wgmma, s.mma, s.mixed, s.pack_b, s.swapped, s.z, s.n, s.k, s.direct, s.gather, s.radix, s.stride2, s.dram);
-  for (const long v : {s.wgmma, s.mma, s.mixed, s.pack_b, s.swapped, s.z, s.n, s.k, s.direct, s.gather, s.radix, s.stride2, s.dram})
+         "direct %ld (read again %ld), gathered %ld, radix > 1 %ld, stride 2 %ld; DRAM term %ld\n",
+         s.plans, s.wgmma, s.mma, s.mixed, s.pack_b, s.swapped, s.z, s.n, s.k, s.direct, s.direct_again, s.gather, s.radix, s.stride2, s.dram);
+  for (const long v : {s.wgmma, s.mma, s.mixed, s.pack_b, s.swapped, s.z, s.n, s.k, s.direct, s.direct_again, s.gather, s.radix, s.stride2, s.dram})
     CHECK(v > 0);
   printf("host_perf_sm90: %d failures\n", g_fail);
   return g_fail == 0 ? 0 : 1;
