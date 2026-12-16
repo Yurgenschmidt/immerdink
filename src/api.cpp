@@ -17,6 +17,7 @@
 #include "immerdink/detail/constants.hpp"
 #include "immerdink/immerdink.h"
 #include "host/k4_wgmma.hpp"
+#include "hwgemm.hpp"
 #include "k4/k4_ops.hpp"
 #include "plan.hpp"
 #if defined(IMMERDINK_PROFILE) && IMMERDINK_PROFILE
@@ -246,7 +247,31 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
         return st;
       p->info.k4_config = e.k4_config;
     }
-    if (e.path != imd::detail::Path::kNoop && an.options.vec_mode == IMD_VEC_RESIDENT) {
+    if (e.path == imd::detail::Path::kHwGemm) {
+      // v1.21 §6i.7: the tile, fixed for the plan's life (reproducibility, §6i.4): the rule for
+      // the kernels this device runs and its SM count, or the benchmark hook.
+      const bool sm90 = imd::detail::hw_sm90_class(p->info.device.cc_major) && imd::detail::hw_sm90_usable();
+      e.hw_tile = imd::detail::hw_tile_override() >= 0
+                      ? imd::detail::hw_tile_override()
+                      : imd::detail::hw_plan_tile(e.hw, e.m, e.n, e.b, sm90, e.sms);
+      // §6i.7 the narrow last columns, for that tile (the hook: never / whenever possible)
+      const int ov = imd::detail::hw_narrow_override();
+      const int64_t gn = imd::detail::hw_swaps(e.hw) ? e.m : e.n;
+      e.hw_narrow = ov == 0   ? 0
+                    : ov == 1 ? imd::detail::hw_narrow_cols(gn, e.hw_tile)
+                    : ov == 2 ? (imd::detail::hw_narrow_ok(gn, gn % 128) ? gn % 128 : 0)
+                              : imd::detail::hw_plan_narrow(e.hw, e.m, e.n, e.b, e.hw_tile, e.sms);
+      // §6i.7 routing (step 2, hook hw_route_kmin): a fully affine call through the own kernel.
+      // The GEMM's own C row-major (acc[2].row; the lowering swaps A and B to make it so whenever C's
+      // fastest index is one of A's, so only an empty I or J is left out): stage 1 runs a column-major
+      // C as C^T, the own kernel does not, so the tile and narrow columns above are the own kernel's too.
+      e.hw_route = imd::detail::hw_route_rule(e.hw.fully_affine(), e.hw.acc[2].row, sm90, e.hw_tile, e.k,
+                                              imd::detail::hw_route_kmin());
+    }
+    // A fully affine HWGEMM call reads no vectors (§6i.2: plan_data gives it no vec_count).
+    const bool uses_vec = e.path != imd::detail::Path::kNoop &&
+                          !(e.path == imd::detail::Path::kHwGemm && e.hw.fully_affine());
+    if (uses_vec && an.options.vec_mode == IMD_VEC_RESIDENT) {
       // §4 K0 v1.2 IMD_VEC_RESIDENT: build the vectors once in plan-owned device memory
       // (freed by the plan), on this thread's default stream, and wait for them.
       e.vec_resident = true;
@@ -483,6 +508,30 @@ IMD_API int imd_prof_plan_dims(imd_plan_t plan, int64_t* out) {
 IMD_API int imd_prof_plan_k4(imd_plan_t plan, int32_t* config) {
   if (plan == nullptr || config == nullptr) return 1;
   *config = plan->exec.k4 ? plan->exec.k4_config : -1;
+  return 0;
+}
+// Benchmark / test hooks (v1.21 §6i.7): the HWGEMM tile a plan runs (hwgemm.hpp HwTile; -1
+// without the HWGEMM GEMM), and the tile every later HWGEMM plan runs (-1: the rule).
+IMD_API int imd_prof_plan_hw_tile(imd_plan_t plan, int32_t* tile) {
+  if (plan == nullptr || tile == nullptr) return 1;
+  *tile = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw_tile : -1;
+  return 0;
+}
+IMD_API int imd_prof_set_hw_tile(int32_t tile) {
+  if (tile < -1 || tile >= imd::detail::kHwTileCount) return 1;
+  imd::detail::hw_tile_override() = tile;
+  return 0;
+}
+// §6i.7: the columns a plan runs as the narrow launch (0 none, also without HWGEMM), and the mode
+// for plans created afterwards (-1 the rule, 0 never, 1 whenever possible, 2 also with a 64-wide tile).
+IMD_API int imd_prof_plan_hw_narrow(imd_plan_t plan, int64_t* cols) {
+  if (plan == nullptr || cols == nullptr) return 1;
+  *cols = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw_narrow : 0;
+  return 0;
+}
+IMD_API int imd_prof_set_hw_narrow(int32_t mode) {
+  if (mode < -1 || mode > 2) return 1;
+  imd::detail::hw_narrow_override() = mode;
   return 0;
 }
 IMD_API int imd_prof_set_k4_config(int32_t config) {

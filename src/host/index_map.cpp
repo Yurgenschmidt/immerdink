@@ -331,4 +331,323 @@ void build_scatter_vectors(const Lowered& lw, int64_t* out) {
   radix_vec(L, kC, lw.b, out);
 }
 
+namespace {
+
+struct HwMode {
+  int64_t extent = 0, stride = 0;
+};
+
+// spec HwFm: group g's order, fused over tensor X's strides alone.
+std::vector<HwMode> hw_fused(const Lowered& lw, int X, int g) {
+  std::vector<HwMode> f;
+  for (const int32_t label : lw.order[g]) {
+    const LabelInfo* li = find_label(lw, label);
+    const int64_t e = li->extent, s = li->stride[X];
+    int64_t next = 0;
+    if (!f.empty() && mul_i64(f.back().stride, f.back().extent, &next) && next == s)
+      f.back().extent *= e;  // a factor of the group size: no overflow
+    else
+      f.push_back({e, s});
+  }
+  return f;
+}
+
+// spec HwAcc: X's 2-D view with first index in group rg and second in group cg.
+HwAccess hw_access(const Lowered& lw, int X, int rg, int cg) {
+  const std::vector<HwMode> fr = hw_fused(lw, X, rg), fc = hw_fused(lw, X, cg);
+  const int64_t sr = fr.empty() ? 0 : fr.front().stride;
+  const int64_t sc = fc.empty() ? 0 : fc.front().stride;
+  const bool one = fr.size() <= 1 && fc.size() <= 1;
+  const bool unit = fr.empty() || fc.empty() || sr == 1 || sc == 1;
+  HwAccess a;
+  a.row = fc.empty() || sc == 1 ? true : fr.empty() || sr == 1 ? false : sr > sc;
+  a.ld = a.row ? sr : sc;
+  a.affine = one && sr >= 0 && sc >= 0 && unit;
+  return a;
+}
+
+// spec HwPair: C's columns j and j + 1 (j even) are neighbours in memory.
+bool hw_pairs(const Lowered& lw) {
+  const std::vector<HwMode> f = hw_fused(lw, kC, static_cast<int>(LabelClass::J));
+  return !f.empty() && f.front().stride == 1 && (f.size() == 1 || f.front().extent % 2 == 0);
+}
+
+// spec HwRowsOK: whether A's own row order is worth what it does to C's stores. It moves
+// neighbouring rows of C apart: about 1/8 to 1/4 of a packed element for each of the b m n elements
+// of C (H100 and H200), against a pack of b m k. A near tie goes to no pack: it needs no workspace.
+bool hw_rows_ok(const Lowered& lw) { return lw.n <= i128{8} * lw.k; }
+
+// The columns between two neighbours of C in lw's order of J; 1 if J has no unit stride of C (there
+// are no neighbours to lose).
+int64_t hw_columns_apart(const Lowered& lw) {
+  int64_t p = 1;
+  for (const int32_t label : lw.order[static_cast<int>(LabelClass::J)]) {
+    const LabelInfo* li = find_label(lw, label);
+    if (abs_u64(li->stride[kC]) == 1) return p;
+    p *= li->extent;  // a factor of n
+  }
+  return 1;
+}
+
+// spec HwColumnsOK: whether J's order in lw (the operand's) is worth what it does to C's stores.
+// p = hw_columns_apart. A warp stores 8 neighbouring columns; from p = 8 on none of them are
+// neighbours in C. Each element of C then costs about 2.5 packed elements more (H100 2.3-2.7, H200
+// 2.2-2.4 at p = 16 and 64), at p = 4 about 1: 2.5 min(p, 8) / 8, on b m n elements against a pack
+// of b n k.
+bool hw_columns_ok(const Lowered& lw) {
+  const int64_t p = hw_columns_apart(lw);
+  return p == 1 || i128{5} * lw.m * std::min<int64_t>(p, 8) <= i128{16} * lw.k;
+}
+
+// spec OperandOrd: group g in operand X's own order.
+std::vector<int32_t> hw_own_order(const Lowered& lw, int X, int g) {
+  std::vector<int32_t> own = lw.order[g];
+  const auto key = [&](int32_t label) -> std::array<uint64_t, 3> {
+    const LabelInfo* l = find_label(lw, label);
+    return {abs_u64(l->stride[X]), abs_u64(l->stride[kC]), static_cast<uint64_t>(l->first_pos)};
+  };
+  std::sort(own.begin(), own.end(), [&](int32_t x, int32_t y) { return key(x) < key(y); });
+  return own;
+}
+
+// Non-negative 128-bit integers that stop at the top instead of overflowing.
+constexpr i128 kSatMax = static_cast<i128>(~u128{0} >> 1);
+i128 sat_mul(i128 a, i128 b) {
+  i128 r = 0;
+  return __builtin_mul_overflow(a, b, &r) ? kSatMax : r;
+}
+i128 sat_add(i128 a, i128 b) {
+  i128 r = 0;
+  return __builtin_add_overflow(a, b, &r) ? kSatMax : r;
+}
+
+// What a plan costs, in multiply-adds (one takes about 0.043 ps on an H100 or H200). Only for
+// comparing plans of one contraction. It must not depend on the card, because the choice decides
+// the workspace. `lw`: before hw_orders. Units, from runs on both cards (DESIGN §6i.2):
+constexpr int kCostPack = 96;        // one packed element (5.0-6.2 ps; rounded down)
+constexpr int kCostBatchStore = 600; // one element of C if C's unit stride is a batch (26-37 ps)
+constexpr int kCostColumnStore = 30; // ... if C's neighbours are p columns apart, times min(p, 8)
+constexpr int kCostReread = 32;      // one element read from memory once more (estimate)
+constexpr int kCostTile = 128;       // a tile's fixed work, in steps of k (estimate)
+constexpr int64_t kCostCache = int64_t{24} << 20;  // an operand up to this size stays in L2
+constexpr int kTileWeight[kHwTileCount] = {24, 25, 28};  // per flop, over 24
+i128 hw_cost(Lowered lw) {
+  hw_orders(&lw);
+  const HwView v = hw_view(lw);
+  const int32_t t = hw_plan_tile(v, lw.m, lw.n, lw.b, true, 132);
+  const int64_t gm = hw_swaps(v) ? lw.n : lw.m, gn = hw_swaps(v) ? lw.m : lw.n;
+  const i128 tiles = i128{(gm - 1) / kHwTiles[t].m + 1} * ((gn - 1) / kHwTiles[t].n + 1) * lw.b;
+  i128 cost = sat_mul(tiles * kHwTiles[t].m * kHwTiles[t].n * kTileWeight[t] / 24,
+                      i128{lw.k} + kCostTile);
+  for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
+    const int64_t rows = X == kA ? lw.m : lw.n, other = X == kA ? lw.n : lw.m;
+    const i128 elements = i128{v.batches[X]} * rows * lw.k;  // <= b rows k: fits int64
+    if (!v.acc[X].affine) cost = sat_add(cost, kCostPack * elements);
+    if (i128{8} * rows * lw.k > kCostCache) {  // read again for every batch and every strip of C
+      const int64_t strip = X == kA ? 1024 : 2048;
+      const i128 reads = i128{lw.b / v.batches[X]} * ((other - 1) / strip + 1);
+      cost = sat_add(cost, sat_mul(kCostReread * elements, reads - 1));
+    }
+  }
+  bool batch_fastest = false;
+  for (const int32_t label : lw.order[kL])
+    batch_fastest = batch_fastest || abs_u64(find_label(lw, label)->stride[kC]) == 1;
+  const int64_t p = hw_columns_apart(lw);
+  const int store = batch_fastest ? kCostBatchStore
+                    : p > 1 ? kCostColumnStore * static_cast<int>(std::min<int64_t>(p, 8)) : 0;
+  return sat_add(cost, i128{store} * lw.b * lw.m * lw.n);
+}
+
+// spec HwMove: the labels of group g (I or J) outside `stay` become batch labels, behind the old
+// ones and in the order of C's strides. False if a lowered size no longer fits int64. K keeps its
+// order although m and n change: it decides the bits.
+bool hw_move(Lowered* lw, int g, const std::vector<int32_t>& stay) {
+  std::vector<int32_t> kept, batch;
+  int64_t& rows = g == static_cast<int>(LabelClass::I) ? lw->m : lw->n;
+  for (const int32_t label : lw->order[g]) {
+    if (std::find(stay.begin(), stay.end(), label) != stay.end()) {
+      kept.push_back(label);
+      continue;
+    }
+    batch.push_back(label);
+    for (LabelInfo& li : lw->labels) {
+      if (li.label != label) continue;
+      li.cls = LabelClass::L;
+      rows /= li.extent;
+      lw->b *= li.extent;  // b m n does not change
+    }
+  }
+  // (distinct: a valid C has no two modes of the same |stride|)
+  std::sort(batch.begin(), batch.end(), [&](int32_t x, int32_t y) {
+    return abs_u64(find_label(*lw, x)->stride[kC]) < abs_u64(find_label(*lw, y)->stride[kC]);
+  });
+  std::vector<int32_t> L = lw->order[kL];
+  L.insert(L.end(), batch.begin(), batch.end());
+  adopt_order(lw, g, kept);
+  adopt_order(lw, kL, L);
+  int64_t t = 0;
+  return mul_i64(lw->b * lw->m, lw->k, &t) && mul_i64(lw->b * lw->n, lw->k, &t);
+}
+
+}  // namespace
+
+void hw_batches(Lowered* lw, std::optional<Lowered>* before) {
+  for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
+    const int g = kRowClass[X];
+    const bool over = lw->m > kHwMaxMN || lw->n > kHwMaxMN;
+    if (!over && hw_access(*lw, X, g, kK).affine) continue;  // in place, and C in its own order
+    const std::vector<HwMode> K = hw_fused(*lw, X, kK);
+    if (K.size() != 1 || K.front().stride < 0) continue;  // no choice of rows puts X in place
+    const std::vector<int32_t> own = hw_own_order(*lw, X, g);
+    std::optional<Lowered> best;
+    i128 least = 0;
+    bool scored = false;  // `least` is set: over the limit, any legal candidate beats none
+    for (size_t a = 0; a < own.size(); ++a) {
+      const LabelInfo* li = find_label(*lw, own[a]);
+      if (K.front().stride != 1 && li->stride[X] != 1) continue;  // X needs a unit stride
+      for (size_t z = a + 1; z <= own.size(); ++z) {  // the rows that stay: own[a, z), one run of X
+        if (z > a + 1) {
+          const LabelInfo* next = find_label(*lw, own[z - 1]);
+          int64_t s = 0;
+          if (!mul_i64(li->stride[X], li->extent, &s) || s != next->stride[X]) break;
+          li = next;
+        }
+        if (z - a == own.size()) continue;  // nothing would move
+        Lowered t = *lw;
+        if (!hw_move(&t, g, {own.begin() + a, own.begin() + z})) continue;
+        if (t.m > kHwMaxMN || t.n > kHwMaxMN) continue;
+        Lowered ordered = t;
+        hw_orders(&ordered);
+        if (!hw_access(ordered, X, g, kK).affine) continue;
+        if (!scored && !over) least = hw_cost(*lw), scored = true;
+        const i128 cost = hw_cost(t);
+        if (scored && cost >= least) continue;  // a tie keeps the plan without the move
+        least = cost, scored = true;
+        best = std::move(t);
+      }
+    }
+    if (!best) continue;
+    if (before != nullptr && !before->has_value()) *before = std::move(*lw);
+    *lw = std::move(*best);
+  }
+}
+
+void hw_orders(Lowered* lw) {
+  constexpr int K = static_cast<int>(LabelClass::K);
+  for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
+    const int g = kRowClass[X];
+    if (hw_access(*lw, X, g, K).affine) continue;
+    const std::vector<int32_t> canonical = lw->order[g], own = hw_own_order(*lw, X, g);
+    if (own == canonical) continue;
+    adopt_order(lw, g, own);
+    const bool worth = X == kA ? hw_rows_ok(*lw) : hw_columns_ok(*lw);
+    if (!worth || !hw_access(*lw, X, g, K).affine) adopt_order(lw, g, canonical);
+  }
+}
+
+HwView hw_view(const Lowered& lw) {
+  constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J),
+                K = static_cast<int>(LabelClass::K), L = static_cast<int>(LabelClass::L);
+  HwView v;
+  v.acc[kA] = hw_access(lw, kA, I, K);
+  v.acc[kB] = hw_access(lw, kB, J, K);
+  v.acc[kC] = hw_access(lw, kC, I, J);
+  v.c_pair = hw_pairs(lw);
+  v.batch_affine = lw.fused[L].size() <= 1;
+  if (!lw.fused[L].empty())
+    for (int x = 0; x < 3; ++x) v.bstride[x] = lw.fused[L].front().stride[x];
+  int64_t b = 1;
+  for (const FusedMode& f : lw.fused[L]) {
+    b *= f.extent;
+    for (int x = 0; x < 2; ++x)
+      if (f.stride[x] != 0) v.batches[x] = b;
+  }
+  v.need_vec = !v.acc[kA].affine || !v.acc[kB].affine || !v.acc[kC].affine || !v.batch_affine;
+  return v;
+}
+
+int64_t& hw_stage_override() {
+  static int64_t v = -1;
+  return v;
+}
+int64_t& hw_stage_rows_override() {
+  static int64_t v = -1;
+  return v;
+}
+
+// spec-free helper: the offset in tensor X of index `idx` of group g (first fused mode fastest).
+namespace {
+int64_t hw_offset(const Lowered& lw, int g, int X, int64_t idx) {
+  int64_t off = 0;
+  for (const FusedMode& f : lw.fused[g]) {
+    off += idx % f.extent * f.stride[X];
+    idx /= f.extent;
+  }
+  return off;
+}
+}  // namespace
+
+// §6i.2 staged C (immerdink-eval analysis/20261209-staged-c/rule.py, from the store-c study):
+// lines = the distinct 128-byte lines of C's elements in rows 0..7 x columns 0, 2, 4, 6 (one warp
+// store); a direct element costs w = 3 lines / 32 copied elements, doubled when four neighbouring
+// batches' tiles do not fit in one round of 132 (their stores into one sector then do not meet in
+// L2); the staged copy costs u = 1 + 2^21 / (b m n). Stage iff min(k, L) <= 2560 (w - u), in
+// integers min(k, L) b m n <= 80 ((3 lines d - 32) b m n - 2^26). The family-90 tile on 132 SMs,
+// as the move choice: the decision sets the workspace, which must not depend on the card.
+// A group (copy v2, analysis/20261209-steps345-job review): u batches fill a 128-byte line of C
+// (u = 16, or the first batch extent if smaller), so G is a multiple of u; G m n <= 2^22 (PC <= 32
+// MiB) where u m n fits; else G = u with all rows while u m n <= 2^24 (128 MiB; immerdink-eval
+// analysis/20261209-copyv2-job: splitting rows cost the GEMM 5 %); else G = u and the rows are split
+// into blocks of R, a multiple of 128 (the tile height) with u R n <= 2^22, at least 128. G <= b and
+// <= 65520 (one batch chunk).
+int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab, int64_t* rows) {
+  const std::vector<FusedMode>& Lf = lw.fused[kL];
+  *rows = 0;
+  const int64_t ov = hw_stage_override();
+  if (ov == 0 || v.acc[kC].affine || v.c_pair || Lf.empty() || abs_u64(Lf.front().stride[kC]) != 1)
+    return 0;
+  const int64_t rov = hw_stage_rows_override();
+  if (ov > 0) {
+    *rows = rov > 0 ? std::min(rov, lw.m) : lw.m;
+    return std::min(ov, lw.b);
+  }
+  if (Lf.front().extent < 8) return 0;
+  constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J);
+  int64_t line[32];
+  int lines = 0;
+  for (int64_t i = 0; i < std::min<int64_t>(lw.m, 8); ++i)
+    for (int64_t j = 0; j < std::min<int64_t>(lw.n, 7); j += 2) {
+      const int64_t o = hw_offset(lw, I, kC, i) + hw_offset(lw, J, kC, j);  // |o| < 2^63 / 8
+      const int64_t q = o >= 0 ? o / 16 : -((-o + 15) / 16);  // floor(8 o / 128)
+      if (std::find(line, line + lines, q) == line + lines) line[lines++] = q;
+    }
+  const int32_t t = hw_plan_tile(v, lw.m, lw.n, lw.b, true, 132);
+  const i128 per_batch = i128{(lw.m - 1) / kHwTiles[t].m + 1} * ((lw.n - 1) / kHwTiles[t].n + 1);
+  const int d = 3 * per_batch >= 132 ? 2 : 1;
+  const i128 U = i128{lw.m} * lw.n * lw.b;  // fits int64 (C's elements)
+  const int64_t kk = slab > 0 && slab < lw.k ? slab : lw.k;
+  if (i128{kk} * U > 80 * ((i128{3} * lines * d - 32) * U - (i128{1} << 26))) return 0;
+  const int64_t u = std::min<int64_t>(16, Lf.front().extent);
+  constexpr i128 kPc = i128{1} << 22;  // elements of PC: 32 MiB
+  constexpr i128 kPcLine = i128{1} << 24;  // ... up to 128 MiB for one line's batches with all rows (copy-v2 job:
+                                           // a row split costs the GEMM 5 % on batchfast, more than the copy saves)
+  const i128 mn = i128{lw.m} * lw.n;
+  int64_t g, r = lw.m;
+  if (u * mn <= kPc) {
+    g = static_cast<int64_t>(std::min<i128>(kPc / mn / u * u, 65520));
+  } else if (u * mn <= kPcLine) {
+    g = u;
+  } else {
+    g = u;
+    r = static_cast<int64_t>(std::max<i128>(128, kPc / (i128{u} * lw.n) / 128 * 128));
+  }
+  if (rov > 0) r = rov;
+  *rows = std::min(r, lw.m);
+  return std::min(g, lw.b);
+}
+
+bool hw_dims_ok(const Lowered& lw, int64_t slab) {
+  return lw.m <= kHwMaxMN && lw.n <= kHwMaxMN && (slab > 0 ? slab : lw.k) <= kHwMaxK;
+}
+
 }  // namespace imd::detail
