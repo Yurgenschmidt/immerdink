@@ -11,7 +11,7 @@ This note is the contract between immerdink and its main caller, the planner ehr
 - **Modulus and residue:** immerdink turns FP64 values into integers and keeps only their remainders (residues) modulo N small numbers (moduli), which fit in INT8. One INT8 matrix product (GEMM) runs per modulus, and the exact integer result is put together from the N remainders at the end.
 - **Pack:** one FP64 operand already encoded for the INT8 GEMMs: for each row a scale and a flag byte, then N planes of INT8 residues.
 - **Row:** all contracted elements that belong to one combination of kept and batch indices. A row has one scale, so it must be encoded whole.
-- **Piece:** a block of complete rows, held in its own small FP64 buffer on the GPU.
+- **Piece:** a block of complete rows that are also consecutive in the pack (point 1 of "The seven points" has the exact rule), held in its own small FP64 buffer on the GPU.
 - **Chunk:** any rectangular block of the operand, as it arrives. It may hold only parts of rows; then it is not a piece.
 - **Staging block:** an FP64 buffer on the GPU in which chunks are gathered into complete rows.
 - **Stream and event** (CUDA): a stream is a queue of GPU work that runs in order; work on different streams may overlap. An event marks a point in one stream, and another stream can wait for it.
@@ -150,7 +150,7 @@ A row can be encoded only once all of it is there, because its scale comes from 
 
 | the data arrives as | path | GPU memory while filling, plus small chunk buffers |
 |---|---|---|
-| complete rows, in any index order | `imd_pack_piece` on the chunk itself: it transposes while it encodes | N E |
+| complete, consecutive rows, in any index order | `imd_pack_piece` on the chunk itself: it transposes while it encodes | N E |
 | parts of rows (a contracted index is cut), but one group of rows is complete before the next starts; p groups | each chunk goes to its place in a staging block; `imd_pack_piece` encodes the block; the next group reuses it | N E + 8 E / p |
 | parts of every row until the end | the second path with p = 1: staging is the whole tensor | N E + 8 E |
 | the same, and other bits within a known error bound are acceptable | "One pack per K band" below: no staging | N E |
@@ -158,7 +158,9 @@ A row can be encoded only once all of it is there, because its scale comes from 
 How a chunk gets to its place in the staging block depends on its index order:
 
 - **The order of the staging block:** one strided copy from host memory, and no chunk buffer. For X(b, a, c) with c contiguous, a chunk that holds c0 to c1 goes there with one `cudaMemcpy2DAsync`: width (c1 - c0) * 8 bytes, destination pitch nc * 8 bytes, one line per pair (b, a). `cudaMemcpy3DAsync` covers one more index. Enqueue it on the `work` stream of the recipe below, so that it runs after the NaN fill and before `imd_pack_piece`. The link is then idle while a group is encoded; two staging blocks should avoid that (not measured).
-- **Another order:** copy it into a chunk buffer on the GPU, then `imd_permute_chunk` (experimental: `immerdink_experimental.h`, `docs/NOTES-PERMUTE.md`).
+- **Another order:** copy it into a chunk buffer on the GPU, then `imd_permute_chunk` (experimental: `immerdink_experimental.h`, `docs/NOTES-PERMUTE.md`). This call is C only: there is no Python wrapper yet.
+
+A chunk that holds complete rows which are not consecutive in the pack is refused with `NOT_SUPPORTED`. Split it into several pieces, or stage it.
 
 If the host holds the whole tensor, it can choose the order of sending, so that the first or second path applies.
 
@@ -180,7 +182,7 @@ The second path with `imd_permute_chunk`, and the chunk buffers handled as in "T
 
 ### One pack per K band
 
-**What.** Cut the contracted index (K) into S ranges, called *bands*, and give each band a pack of its own. Within a band every row is complete, so a chunk that holds one band for a block of rows is a legal piece of that band's pack. It is encoded on arrival, in any index order, and no staging block is needed. This is the streaming form of the recipe in DESIGN §3.8, "Segmented accumulation".
+**What.** Cut the contracted index (K) into S ranges, called *bands*, and give each band a pack of its own. Within a band every row is complete, so a chunk that holds one band for a block of consecutive rows is a legal piece of that band's pack. It is encoded on arrival, in any index order, and no staging block is needed. This is the streaming form of the recipe in DESIGN §3.8, "Segmented accumulation".
 
 **When.** The data arrives along a contracted index, the FP64 tensor does not fit beside its pack, and the result need not have the bits of one call over all of K.
 

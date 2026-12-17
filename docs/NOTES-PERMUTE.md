@@ -36,7 +36,7 @@ Example: A(a,b,c) arrives in blocks of c, stored with c fastest; Y must have a f
 `stride = {nb*nc, nc, 1}`.
 
 **Any rectangle is legal.** An element depends on nothing but its own source, so a chunk may cut any
-index, in any order, unlike a pack, where a piece must hold complete rows.
+index, in any order, unlike a pack, where a piece must hold complete rows that are consecutive in the pack.
 
 | case | behaviour |
 |---|---|
@@ -167,4 +167,4 @@ known error bound are acceptable, such data needs neither: use one pack per rang
 
 ## Not done
 
-No TLA+ model, no Python wrapper, no time prediction, no run on H100 or H200, no graph-capture test.
+No TLA+ model, no Python wrapper, no time prediction, no graph-capture test, no run on H100. On H200 the tests and the streaming example ran, but the kernel was not tuned or compared across shapes there.
