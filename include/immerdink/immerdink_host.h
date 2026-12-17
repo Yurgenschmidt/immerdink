@@ -1224,6 +1224,27 @@ typedef struct {
   int32_t reserved;                /* 0                                                          */
 } imd_device_info_t;
 
+/* ---- EXPERIMENTAL: permuting an FP64 tensor chunk by chunk (docs/NOTES-PERMUTE.md) ----------
+ * The interface may change or go away; IMD_HOST_API_VERSION does not cover it. A chunk is a
+ * rectangular block of a destination tensor, held in an FP64 buffer of its own. It is described by
+ * an imd_piece_t whose modes are the destination's; unlike a piece of a pack it may cut any mode. */
+#define IMD_EXPERIMENTAL_PERMUTE_CHUNK 1
+typedef struct {
+  uint32_t struct_size; /* in: sizeof(imd_chunk_layout_t) as the caller compiled it         */
+  int32_t modes;        /* modes left after dropping extent 1 and merging contiguous ones   */
+  int64_t elements;     /* elements the chunk copies                                        */
+  int64_t src_lo, src_hi; /* it reads X[src_lo .. src_hi] (elements, inclusive; X = the chunk's
+                             first element); 0, -1 for an empty chunk                       */
+  int64_t dst_lo, dst_hi; /* it writes within Y[dst_lo .. dst_hi] (Y = element (0, ..., 0)) */
+} imd_chunk_layout_t;
+enum { IMD_CHUNK_MAX_MODES = 16 };
+/* Is the chunk legal, and which addresses does it touch? Any rectangle inside `dst` is. dst->label
+ * may be NULL. INVALID_VALUE: an argument or struct_size, a range outside `dst`, two elements of
+ * `dst` at one address (§5 row 4's stride rule), an overflow of int64. NOT_SUPPORTED: a label
+ * twice in `dst`, or more than IMD_CHUNK_MAX_MODES modes left. `out` is written on SUCCESS. */
+IMD_API imd_status_t imd_permute_chunk_layout(const imd_tensor_t* dst, const imd_piece_t* chunk,
+                                              imd_chunk_layout_t* out);
+
 /* The plan status: the summary of the table match and the worst code kind. */
 enum { IMD_PLAN_NATIVE = 0,      /* EXACT tables and NATIVE code                                */
        IMD_PLAN_APPROXIMATE = 1, /* borrowed tables, or COMPATIBLE code                         */

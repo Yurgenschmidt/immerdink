@@ -6178,7 +6178,7 @@ its table set. `spec/devices.py` is the reference; `tests/test_devices.py` compa
 cards, injected registries, and kills eight mutants of the rule.
 
 **6h.3 Kernel code kind.** For every kernel on a fixed list (the 90 `IMD_PERF_KERNEL_*` ids, and
-`kExtraKernels` (16 when written; 25 with HWGEMM, `k5_nan` and `kp_begin`) without an id: the K1 kernels, the instantiations for many index modes, and one instance of
+`kExtraKernels` (16 when written; 26 with HWGEMM, `k5_nan`, `kp_begin` and `permute_chunk`) without an id: the K1 kernels, the instantiations for many index modes, and one instance of
 each later kernel twin; `tests/check_kernel_sites.py` fails if the kernel name of a launch site is not listed)
 `imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
 (`imd_kernel_code_kind`, version = 10 major + minor): call failed `UNUSABLE`; `binary == ptx == device` `NATIVE`;
