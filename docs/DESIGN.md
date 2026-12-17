@@ -108,7 +108,7 @@ reproducibility contract, and the planning-API reporting ehrenfest needs (footpr
 error bound). Spec: `HwGemmPipeline` (new) and `IndexMap` (HWGEMM dispatch, in-place addressing, sizing, limits).
 Not implemented yet: no library, API or layout change until §6i's gates pass. Changed text is marked **[v1.21]**.
 
-v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is **designed and not implemented**: the specification and the oracle have it, the library does not; marked **[v1.24, not implemented]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
+v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is implemented too (host API 25), marked **[v1.25]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -532,7 +532,8 @@ and it gives up §3.7's single final rounding.
      path only in the band that holds it);
    - its own RN acceptance κ_s < T(N), so a k too long for RN at small N can run in bands;
    - its own N if the caller wants (L7 takes E_s per band);
-   - packs per band: one pack per band sub-view, keyed by its k_s (§6b);
+   - packs per band: one pack per band sub-view, keyed by its k_s (§6b); docs/NOTES-82.md "One
+     pack per K band" fills them while the operand is streamed **[test: `python_device`]**;
    - its own dispatch (§4): a band of k_s = 1 is K-empty and runs DIRECT, one fma with
      `|D_s − x_s| ≤ u|x_s|`, so L7 holds for it with E_s = 0.
 3. **Result.** Deterministic for fixed bands, order and N. `oracle.contract_segments(A, B, C,
@@ -2586,11 +2587,9 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
   an empty pack). Step 6's `packed_bytes < pack_bytes` applies to a non-NULL `packed`.
   Tested (tests/test_packed.py suite api).
 
-### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.24]
+### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.24, v1.25]
 
-**State.** Implemented: "Contracting without the data" below, flag value 2 included. Not
-implemented yet: the new functions (`begin`, pieces and their host queries), so no library call
-writes a 2 today.
+**State.** Implemented.
 
 **What and why.** `imd_pack` needs the whole FP64 operand X in GPU memory, and a contraction
 keeps needing it, because outputs that meet an Inf or NaN are recomputed from it. In the large
@@ -2605,7 +2604,7 @@ contracted elements of one combination of kept indices; σ is its power-of-two s
 stored length, k rounded up to 16 or 64. **K5** is the kernel that turns residues back into FP64
 outputs. An operand is **in-line** when the contraction encodes it itself, else **packed**.
 
-**Functions.** The header gets them when they are implemented.
+**Functions.**
 ```c
 /* immerdink_host.h */
 typedef struct {
@@ -2720,7 +2719,7 @@ neg_witness_reuse_tile]**.
 with α ≠ 0 makes `imd_contract_packed` return INVALID_VALUE and touch nothing. A caller tests for this at compile time
 with `IMD_FEATURE_PACKED_NO_DATA` (immerdink.h) or `IMD_HOST_API_VERSION >= 24`. The agreement in short:
 - Flag byte of a row (`imd_pack_layout_t.flag`): 0 finite; 1 the row holds an Inf or NaN; 2 never packed (§6b.12
-  pieces; no library call writes it yet). Without the data, an output whose A row or B column has flag 1 or 2 is NaN;
+  pieces: set by `imd_pack_begin`, host API 25). Without the data, an output whose A row or B column has flag 1 or 2 is NaN;
   with the data, flag 1 takes the native path and flag 2 is NaN. All other outputs have the same bits with and without
   the data. A caller that must not see NaN reduces the flag bytes itself before the call.
 
@@ -2737,6 +2736,37 @@ does not detect that.
 
 The two device calls only launch kernels, as `imd_pack` does: no GPU allocation, no
 synchronization, and they can be captured in a CUDA graph (`begin` must be part of the replay).
+
+**How a piece runs on the GPU.** `imd_pack` encodes with the kernel KL (§4, one launch for σ, flags
+and all planes). A piece uses KL too, and no kernel was added or changed for it. The variant
+"klwarp" of KL takes its row and tile counts from the host. There the arguments `b` and `rows_pad`
+only set two things: the distance between planes, b·rows_pad·k̂, and the place of row r of batch λ,
+λ·rows_pad + r. A legal piece has a single batch (λ = 0) or all rows of each of its batches. So the
+host passes (b·r, 1) in the first case and (b, r) in the second, with b and r of the **whole** pack,
+and pointers to the piece's first row. Both give the pack's distance b·r·k̂, and KL's zeroing of
+padding rows (rows_pad > rows) never runs (`KlPiece`, src/contract.cu). The other KL variants compute
+the row count from `b`, so a piece always takes klwarp, also on the RTX 4090, where `imd_pack` does
+not. The packed bytes are the same. The read order, tile shape and direct loads follow the piece's
+own strides; the instruction-sequence set is the handle's. `begin` is a small kernel of its own
+(`kp_begin`).
+**[tests: `packed_pieces`, `packed_pieces_seq*`: every byte after `begin` and after each piece
+against the oracle; `host_python`: the query; `graph_capture`]**
+
+**Predicted time.** `imd_perf_predict_pack_piece` uses the terms of `imd_pack` (§6c, phases
+`pack prep`, `pack KL`, `call`) with the piece's rows, strides and workspace. The prep phase writes only
+the piece's scatter vectors, because `begin` has zeroed the rest. Every piece is a launch of its own. The
+H100 / H200 model (§6c.11) counts its partly filled last wave in full; the RTX 4090 model does so only in
+its wave and chain terms, so it can underestimate the cost of small pieces. `begin` is one `pack prep` phase (the flags, the gaps and
+the tail) and the call term; its kernel has no calibration row and uses that of `kp_prep`. No rate was
+fitted for pieces. **[test: `host_perf`]**
+
+**Python.** `Pack.begin`, `Pack.pack_piece`, `Pack.piece_layout`, and `None` for a packed operand of
+`Plan.contract` (§6d.2). A `PackedBuffer` (§6g.5) also records the rows written since `begin`.
+A contraction is refused while rows are missing. After a contraction was given the complete buffer, or
+after `Pack.pack`, the next piece needs a new `begin`. The record follows the order of the host calls,
+not of the GPU work, so it does not find a missing event between streams. **[tests: `python_device`:
+the record without a GPU; a tensor in host memory streamed through two small buffers on two streams
+gives the bits of the ordinary call, and a forgotten block gives NaN in its outputs only]**
 
 ## 6d. Python front end (ROADMAP B1) [v1.9]
 
@@ -2804,6 +2834,11 @@ p8 = imd.Pack(spec.with_moduli(8))                            # the same descrip
 buf = imd.PackedBuffer(bufA)                                  # records the last Pack.pack
 p8.pack(A, out=buf, workspace=pws, stream=s); buf.last_pack   # PackRecord(N=8, ...)
 plan.contract(A, B, C, workspace=ws, packed=(buf, None))      # N = 14 plan: PackMismatchError
+# [v1.24, v1.25] packing in pieces, contracting without the FP64 data (§6b.12)
+pa.begin(buf, stream=s)
+pa.pack_piece(block, buf, start=(i0, 0), workspace=pws, stream=s)     # A[i0 : i0 + len(block), :]
+buf.missing_rows                                              # [(lo, hi), ...] until all arrived
+plan.contract(None, B, C, workspace=ws, stream=s, packed=(buf, None))
 
 cache = imd.PlanCache()                  # imd.default_plan_cache is the default one
 cache.get("ik,kj->ij", A, B, C, N=14)    # warm before a capture, then
@@ -6144,7 +6179,7 @@ its table set. `spec/devices.py` is the reference; `tests/test_devices.py` compa
 cards, injected registries, and kills eight mutants of the rule.
 
 **6h.3 Kernel code kind.** For every kernel on a fixed list (the 90 `IMD_PERF_KERNEL_*` ids, and
-`kExtraKernels` (16 when written; 24 on the line with HWGEMM and `k5_nan`) without an id: the K1 kernels, the instantiations for many index modes, and one instance of
+`kExtraKernels` (16 when written; 26 with HWGEMM, `k5_nan`, `kp_begin` and `permute_chunk`) without an id: the K1 kernels, the instantiations for many index modes, and one instance of
 each later kernel twin; `tests/check_kernel_sites.py` fails if the kernel name of a launch site is not listed)
 `imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
 (`imd_kernel_code_kind`, version = 10 major + minor): call failed `UNUSABLE`; `binary == ptx == device` `NATIVE`;
@@ -7391,7 +7426,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 ## v1.22 (§6c.11 the H100 / H200 time model; host API 17, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
 
 - Host API 15 and 16 are the hardware GEMM mode's (v1.21, issue 75). Host API 19 is 16 and 17 in one library, with nothing
-  else new; 18 is kept for packing in pieces (issue 82), so a version of 19 does not mean that 18's functions exist.
+  else new; 18 was kept for packing in pieces (issue 82), which became 25; no library in `dev` has 18.
 - The optional calibration class `sm90`, `imd_perf_calib_t.sm90_kernels` (was `reserved`), `IMD_PERF_SM90_KERNELS`,
   `imd_perf_calib_for_device`, `imd_perf_marks`, `IMD_PERF_MARK_*`. No struct grows. Python: `Calibration.for_device`,
   `perf_marks`, `PERF_MARKS`.
@@ -7409,7 +7444,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 ## v1.24 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07)
 
 - Implemented 2026-12-08: `imd_contract_packed` with `data = NULL` for a packed operand of an EMULATE plan, and NaN for
-  rows with flag 2. Not implemented: `imd_pack_begin`, `imd_pack_piece` and their host queries.
+  rows with flag 2. The pieces functions followed in v1.25.
 
 - Specification: new module `PackPieces`; `PackedOperand` (missing data, dropping X after the pack), `IndexMap`
   (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already
@@ -7422,5 +7457,13 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   host functions, `data = NULL` for a packed operand, and the flag value 2.
 - Host API 24 (2026-12-11), on the native FP64 integration line (host API 19): `data = NULL` as above, the NaN kernel
   `k5_nan` (extra kernel index 23; 16-22 are the HWGEMM modules) and the macro `IMD_FEATURE_PACKED_NO_DATA`. A
-  version of 24 does not mean that 18's or 20-23's features exist. The label v1.23 is the user-table line's (§6c.12).
-  The pieces functions (`imd_pack_begin`, `imd_pack_piece`, their queries; host API 18) are still not implemented.
+  version of 24 does not mean that 20-23's features exist. The label v1.23 is the user-table line's (§6c.12).
+
+## v1.25 (§6b.12 packing an operand in pieces; issue 82; host API 25)
+
+- `imd_pack_begin`, `imd_pack_piece`, `imd_pack_piece_layout`, `imd_perf_predict_pack_piece` and the macro
+  `IMD_FEATURE_PACK_PIECES`. Python: `Pack.begin`, `Pack.pack_piece`, `Pack.piece_layout`,
+  `PackedBuffer.missing_rows`, `Plan.contract` with `None` for a packed operand, `host.predict_pack_begin`,
+  `host.predict_pack_piece`.
+- `imd_pack_begin` is extra kernel index 24 (`kp_begin`). No change to the packed format, the key or any existing call.
+- Planned as host API 18, a number no library in `dev` ever had.

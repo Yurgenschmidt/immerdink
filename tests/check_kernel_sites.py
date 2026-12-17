@@ -46,6 +46,8 @@ if re.search(r"return hw_kernel_versions\(index - \d+,", contract):
     if "cudaFuncGetAttributes(&a, hw_own_kernel<HwOwn>)" in own and \
             "hw_own_sm80_versions(binary, ptx)" in hw and "hw_own_sm90_versions(binary, ptx)" in hw:
         checked.add("hw_own_kernel")
+if "return permute_kernel_versions(" in contract:   # src/permute.cu
+    checked |= {m.group(1) for m in re.finditer(r"versions_of\(\s*([A-Za-z_0-9]+)", read("src/permute.cu"))}
 checked |= {"k4_kernel"} if "k4_kernel<G, false>" in read("src/k4/k4_cfg.cuh") and \
     "cudaFuncGetAttributes(&a, store)" in read("src/k4/k4_cfg.cuh") else set()
 

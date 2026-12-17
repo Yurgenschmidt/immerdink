@@ -277,6 +277,19 @@ target_link_libraries(test_graph PRIVATE immerdink CUDA::cudart imd_warnings)
 add_test(NAME graph_capture COMMAND test_graph)
 set_tests_properties(graph_capture PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
+# Issue 82, docs/NOTES-82.md "Streaming guide": encode an operand while it is streamed from the host, then contract from
+# the pack alone; bit-identical to the ordinary call. With --time it prints timings instead (not run by ctest).
+add_executable(stream_encode_example stream_encode_example.c)
+target_link_libraries(stream_encode_example PRIVATE immerdink CUDA::cudart imd_warnings)
+add_test(NAME stream_encode_example COMMAND stream_encode_example)
+set_tests_properties(stream_encode_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+# The same with chunks that cut a contracted index: permuted into complete rows, then encoded ("Chunks that are not
+# complete rows"); and complete rows in another index order, encoded directly. --time as above.
+add_executable(stream_permute_example stream_permute_example.c)
+target_link_libraries(stream_permute_example PRIVATE immerdink CUDA::cudart imd_warnings)
+add_test(NAME stream_permute_example COMMAND stream_permute_example)
+set_tests_properties(stream_permute_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+
 # DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers. A case that does not fit the
 # card's free memory is skipped and counted (all of them fit 80 GB; two shapes fit 24 GB); skipped as a test only when no large case fits.
 add_executable(test_hwgemm_sizes test_hwgemm_sizes.cu)
@@ -553,13 +566,20 @@ if(Python3_FOUND)
   endif()
   # DESIGN v1.7 §6b packed operands: imd_pack (every byte) and imd_contract_packed vs
   # spec/oracle.py, bit for bit, with the allocation shim; reuse; statuses.
-  foreach(suite packed reuse nodata api k_align)
+  foreach(suite packed reuse nodata pieces api k_align)
     add_test(NAME packed_${suite}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
     set_tests_properties(packed_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim}")
   endforeach()
+  # Packed operands through the Hopper (wgmma) K4, forced, with its launch counters. Registered on every device, as
+  # k4_wgmma_exact: off sm_90 the ordinary K4 runs and the counters stay 0.
+  add_test(NAME packed_wgmma
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                   --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite wgmma -v)
+  set_tests_properties(packed_wgmma PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                       ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_K4=wgmma")
   # imd_pack runs the device class's instruction sequences, as plans do: every packed byte again under the baseline (0), E1 (1, the sm_89
   # default) and the pack bits of the sm_90 default (57271), whatever GPU runs the tests.
   foreach(seq 0 1 57271)
@@ -570,6 +590,17 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite packed -v)
     set_tests_properties(packed_packed_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                         ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
+  endforeach()
+  # Pieces also under 33 (direct loads without klwarp: a piece adds klwarp) and 113 (16 values per thread).
+  foreach(seq 0 1 33 113 57271)
+    if(seq GREATER 1 AND NOT IMMERDINK_SEQ_TWINS)
+      continue()
+    endif()
+    add_test(NAME packed_pieces_seq${seq}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite pieces -v)
+    set_tests_properties(packed_pieces_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
   endforeach()
 
@@ -619,6 +650,14 @@ if(Python3_FOUND)
            COMMAND Python3::Interpreter -m pytest -q -p no:cacheprovider
                    "${CMAKE_CURRENT_SOURCE_DIR}/test_python_device.py")
   set_tests_properties(python_device PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                       ENVIRONMENT "IMMERDINK_LIB=$<TARGET_FILE:immerdink>;IMMERDINK_SHIM=${shim};LD_PRELOAD=${shim}")
+
+  # EXPERIMENTAL imd_permute_chunk (docs/NOTES-PERMUTE.md): bit for bit vs NumPy over random ranks,
+  # orders, strides and chunkings, and a streamed fill through two buffers.
+  add_test(NAME permute_chunk
+           COMMAND Python3::Interpreter -m pytest -q -p no:cacheprovider
+                   "${CMAKE_CURRENT_SOURCE_DIR}/test_permute.py")
+  set_tests_properties(permute_chunk PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300
                        ENVIRONMENT "IMMERDINK_LIB=$<TARGET_FILE:immerdink>;IMMERDINK_SHIM=${shim};LD_PRELOAD=${shim}")
 
   # libimmerdink's real plans vs libimmerdink_host's queries (DESIGN §6a): the plan's GEMM
