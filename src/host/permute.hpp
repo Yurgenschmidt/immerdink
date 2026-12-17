@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "export.hpp"
-#include "immerdink/immerdink_host.h"
+#include "immerdink/immerdink_experimental.h"
 
 namespace imd::detail {
 

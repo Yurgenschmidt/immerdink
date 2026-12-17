@@ -3,10 +3,11 @@
 #include "permute.hpp"
 
 #include <algorithm>
+#include <new>
 
 #include "host/checked.hpp"
 #include "host/permute.hpp"
-#include "immerdink/immerdink.h"
+#include "immerdink/immerdink_experimental.h"
 
 namespace imd::detail {
 namespace {
@@ -146,7 +147,9 @@ imd_status_t imd_permute_chunk(const imd_tensor_t* dst, const imd_piece_t* chunk
     const unsigned grid = static_cast<unsigned>(std::min<int64_t>(a.units, 65535 * 8));
     permute_chunk<<<grid, kThreads, 0, stream>>>(a);
     return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
-  } catch (...) {
+  } catch (const std::bad_alloc&) {
     return IMD_STATUS_ALLOC_FAILED;
+  } catch (...) {
+    return IMD_STATUS_CUDA_ERROR;
   }
 }

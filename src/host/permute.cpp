@@ -6,6 +6,7 @@
 
 #include "checked.hpp"
 #include "index_map.hpp"
+#include "pack.hpp"
 
 namespace imd::detail {
 namespace {
@@ -25,8 +26,8 @@ void offset_range(int32_t rank, const int64_t* extent, const int64_t* stride, in
 }  // namespace
 
 imd_status_t chunk_lower(const imd_tensor_t* dst, const imd_piece_t* chunk, ChunkLowered* out) {
-  if (dst == nullptr || chunk == nullptr || chunk->struct_size < sizeof(imd_piece_t))
-    return IMD_STATUS_INVALID_VALUE;
+  if (dst == nullptr) return IMD_STATUS_INVALID_VALUE;
+  if (const imd_status_t st = piece_struct_status(chunk); st != IMD_STATUS_SUCCESS) return st;
   const int32_t rank = dst->rank;
   if (rank < 0 || chunk->rank != rank) return IMD_STATUS_INVALID_VALUE;
   if (rank > 0 && (dst->extent == nullptr || dst->stride == nullptr || chunk->start == nullptr ||

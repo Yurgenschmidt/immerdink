@@ -8,9 +8,13 @@ This note is the contract between immerdink and its main caller, the planner ehr
 
 ## Terms
 
-- **Pack:** one FP64 operand already encoded for the INT8 GEMMs: for each row a scale and a flag byte, then N planes of INT8 residues. N is the number of moduli.
+- **Modulus and residue:** immerdink turns FP64 values into integers and keeps only their remainders (residues) modulo N small numbers (moduli), which fit in INT8. One INT8 matrix product (GEMM) runs per modulus, and the exact integer result is put together from the N remainders at the end.
+- **Pack:** one FP64 operand already encoded for the INT8 GEMMs: for each row a scale and a flag byte, then N planes of INT8 residues.
 - **Row:** all contracted elements that belong to one combination of kept and batch indices. A row has one scale, so it must be encoded whole.
 - **Piece:** a block of complete rows, held in its own small FP64 buffer on the GPU.
+- **Chunk:** any rectangular block of the operand, as it arrives. It may hold only parts of rows; then it is not a piece.
+- **Staging block:** an FP64 buffer on the GPU in which chunks are gathered into complete rows.
+- **Stream and event** (CUDA): a stream is a queue of GPU work that runs in order; work on different streams may overlap. An event marks a point in one stream, and another stream can wait for it.
 - **In-line call:** today's `imd_contract`, which encodes both operands itself.
 - **Label and mode:** a mode is one dimension of a tensor; its label is the index name (a, b, Q).
 - **Plan:** the prepared form of one contraction: labels, extents, strides and options.
@@ -80,7 +84,8 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 ## Finding a broken order
 
 - On one stream, the GPU runs the calls in program order, so a contraction issued before the last piece gives NaN. Wrong finite numbers come from work that overlaps (several streams, or a copy on another stream that refills a piece buffer too early), or from a forgotten `begin` together with a forgotten piece.
-- To check, run once with a synchronization after every copy, piece and contraction, and compare with the normal run. Correct runs are bit-identical, so any difference is an ordering error. An error that does not show up in that run stays hidden. The comparison does not find a forgotten `begin`: both runs then give the same wrong result. The record of a Python `PackedBuffer` finds it if the old pack was contracted before the refill (point 5).
+- A copy that overwrites a piece buffer too early shows up as NaN with the fill under "Debug aid" in the streaming guide. Try that first.
+- For the other cases, run once with a synchronization after every copy, piece and contraction, and compare with the normal run. Correct runs are bit-identical, so any difference is an ordering error. An error that does not show up in that run stays hidden. The comparison does not find a forgotten `begin`: both runs then give the same wrong result. The record of a Python `PackedBuffer` finds it if the old pack was contracted before the refill (point 5).
 - Version 1 has no checking mode in the library: it does not see the caller's copies or events.
 
 ## Storage layout
@@ -94,7 +99,7 @@ Layout is a speed choice, never a requirement. ehrenfest2 should be able to opti
 
 ## Streaming guide
 
-This is the main use: an operand sits in host memory, or arrives block by block. Each block is copied to the GPU, encoded, and its FP64 copy is dropped. `tests/stream_encode_example.c` is a complete C program for it. It stores the operand in the pack's own order, so nothing is transposed.
+This is the main use: an operand sits in host memory, or arrives block by block. Each block is copied to the GPU, encoded, and its FP64 copy is dropped. `tests/stream_encode_example.c` is a complete C program for it, with two fills back to back. It stores the operand in the pack's own order, so nothing is transposed.
 
 **Do you need pieces?** They save GPU memory, not time. They pay off when all of these hold:
 
@@ -106,13 +111,14 @@ This is the main use: an operand sits in host memory, or arrives block by block.
 
     imd_pack_begin(..., enc)
     for each block i, with s = i mod 2:
-        copy:  wait encoded[s] (not for the first use of s);  copy block i into fp64[s];  record copied[s]
+        copy:  wait encoded[s];  copy block i into fp64[s];  record copied[s]
         enc:   wait copied[s];  imd_pack_piece(fp64[s]);  record encoded[s]
     imd_contract_packed(data = NULL, ..., enc)
 
+- Always wait for `encoded[s]`, also for the first blocks. Before the event's first record the wait does nothing. In a refill, the last pieces of the previous fill may still read the buffers.
 - Copies need not wait for `begin`, because they do not touch the pack. Only the pieces must come after it.
 - All pieces on one stream share one workspace, and a contraction on that stream needs no further event.
-- If the blocks first go through pinned host buffers, the host must wait for `copied[s]` before it overwrites the pinned buffer s.
+- If the blocks first go through pinned host buffers, the host must wait for `copied[s]` (`cudaEventSynchronize`) before it overwrites the pinned buffer s, also for the first blocks of a refill.
 - `begin` must also wait for every earlier contraction that reads the old contents of the pack.
 - On an idle GPU the transfer is the slow stage, not the encoding. Pinned memory, and more than one thread for a staging copy on the host, matter more than the piece size, as long as the pieces fill the GPU ("Advice for callers").
 
@@ -122,6 +128,8 @@ This is the main use: an operand sits in host memory, or arrives block by block.
 |---|---|
 | the next block is copied into an FP64 buffer before its piece has finished | the wait for `encoded[s]` |
 | a chunk of a staging block never arrives ("Chunks that are not complete rows") | the NaN fill before each group |
+| a chunk of one group is put into the staging block after the next group has started: it came late, or twice | close a group only when all its chunks are in, and drop later ones; **the NaN fill does not help** |
+| with one pack per K band, the contraction of one band is left out | the caller's loop over the bands |
 | a contraction runs while pieces of the same pack are still running | same stream, or an event after the last piece |
 | `begin` and a piece are both forgotten on a refill: the old rows stay | always `begin`; Python's `PackedBuffer` refuses this once the old pack was contracted |
 | a wrong block of the right shape, or the wrong pack of equal shape | the caller's bookkeeping; the library cannot see it |
@@ -129,21 +137,29 @@ This is the main use: an operand sits in host memory, or arrives block by block.
 
 A forgotten piece after a proper `begin` is safe: its outputs are NaN.
 
-**Debug aid.** Fill the FP64 buffer with NaN (bytes 0xFF) directly after each piece, **on the piece's stream**, and record `encoded[s]` after the fill. A piece that reads its buffer before the new block has arrived then gives NaN instead of old values. On the copy stream, the fill could overtake the piece and cause the error it should find. It does not find a copy that comes too early; the check in "Finding a broken order" does.
+**Debug aid.** Fill the FP64 buffer with NaN (bytes 0xFF) directly after each piece, **on the piece's stream**, and record `encoded[s]` after the fill. A piece that reads its buffer before the new block has arrived then gives NaN instead of old values. On the copy stream, the fill could overtake the piece and cause the error it should find.
+
+It also finds a copy that comes too early. What such a copy wrote before the piece had read it is wiped by the fill, so the NaN appears in the outputs of the **next** block in that buffer. The block that was read wrongly stays finite. Two conditions: the fill covers the whole buffer, and all pieces that use the buffer are on one stream. It does not find a pinned host buffer that was overwritten too early. (`test_early_refill` in `tests/test_python_device.py` makes the mistake on purpose.)
 
 ### Chunks that are not complete rows
 
-A row can be encoded only once all of it is there, because its scale comes from its largest element. So the path depends on how the data arrives. Below, E is the number of elements, N the bytes per element of the pack, and a *staging block* is an FP64 buffer on the GPU that holds complete rows.
+A row can be encoded only once all of it is there, because its scale comes from its largest element. So the path depends on how the data arrives. Below, E is the number of elements, and N the number of moduli, which is also the bytes per element of the pack.
 
 | the data arrives as | path | GPU memory while filling, plus small chunk buffers |
 |---|---|---|
 | complete rows, in any index order | `imd_pack_piece` on the chunk itself: it transposes while it encodes | N E |
-| parts of rows (a contracted index is cut), but one group of rows is complete before the next starts; p groups | `imd_permute_chunk` (experimental, `docs/NOTES-PERMUTE.md`) puts each chunk in its place in a staging block; `imd_pack_piece` encodes the block; the next group reuses it | N E + 8 E / p |
+| parts of rows (a contracted index is cut), but one group of rows is complete before the next starts; p groups | each chunk goes to its place in a staging block; `imd_pack_piece` encodes the block; the next group reuses it | N E + 8 E / p |
 | parts of every row until the end | the second path with p = 1: staging is the whole tensor | N E + 8 E |
+| the same, and other bits within a known error bound are acceptable | "One pack per K band" below: no staging | N E |
+
+How a chunk gets to its place in the staging block depends on its index order:
+
+- **The order of the staging block:** one strided copy from host memory, and no chunk buffer. For X(b, a, c) with c contiguous, a chunk that holds c0 to c1 goes there with one `cudaMemcpy2DAsync`: width (c1 - c0) * 8 bytes, destination pitch nc * 8 bytes, one line per pair (b, a). `cudaMemcpy3DAsync` covers one more index. Enqueue it on the `work` stream of the recipe below, so that it runs after the NaN fill and before `imd_pack_piece`. The link is then idle while a group is encoded; two staging blocks should avoid that (not measured).
+- **Another order:** copy it into a chunk buffer on the GPU, then `imd_permute_chunk` (experimental: `immerdink_experimental.h`, `docs/NOTES-PERMUTE.md`).
 
 If the host holds the whole tensor, it can choose the order of sending, so that the first or second path applies.
 
-The second path, with the chunk buffers handled as in "The pattern" above:
+The second path with `imd_permute_chunk`, and the chunk buffers handled as in "The pattern" above:
 
     imd_pack_begin(..., work)
     for each group of rows:
@@ -153,10 +169,38 @@ The second path, with the chunk buffers handled as in "The pattern" above:
     imd_contract_packed(data = NULL, ..., work)
 
 - **The NaN fill is needed, not a debug aid.** The staging block still holds the previous group. Without the fill, a chunk that never arrives leaves old numbers in its rows, and the result is wrong but finite. With it, exactly the outputs of those rows are NaN. Python's `PackedBuffer` record cannot see such a hole: it counts pieces, not chunks.
+- **The fill covers only chunks that never arrive.** A chunk carries no group number. If it is permuted after its group was encoded, but before the next fill, its own rows are NaN, which is safe. If it comes after the next group's chunk for the same place, or is sent a second time then, it overwrites that group's values, and nothing is NaN (`test_late_chunk` in `tests/test_permute.py`).
 - One stream (`work`) for the fill, the permutes and the encoding needs no events for the staging block.
 - One staging block is enough. On an RTX 4090 (2.1 GB, N = 8, 16 groups of 4 chunks, pinned memory) the copies alone took 103.2 to 104.7 ms and the whole stream 103.4 to 105.2 ms; the GPU work alone takes 12.6 ms. A second staging block, encoded on a stream of its own, gained nothing.
 - The staging block should have the contracted indices contiguous, in the pack's order: that is the fast layout for the encoder.
 - `tests/stream_permute_example.c` is a complete C program for the first two paths.
+
+### One pack per K band
+
+**What.** Cut the contracted index (K) into S ranges, called *bands*, and give each band a pack of its own. Within a band every row is complete, so a chunk that holds one band for a block of rows is a legal piece of that band's pack. It is encoded on arrival, in any index order, and no staging block is needed. This is the streaming form of the recipe in DESIGN §3.8, "Segmented accumulation".
+
+**When.** The data arrives along a contracted index, the FP64 tensor does not fit beside its pack, and the result need not have the bits of one call over all of K.
+
+    for each band s:  imd_pack_begin(pack[s])
+    for each chunk (a block of rows, band s), in any order:
+        imd_pack_piece(pack[s], chunk)                         the chunk's FP64 buffer is free afterwards
+    imd_contract_packed(band 0, data = NULL, beta = 0)
+    for s = 1 to S - 1:
+        imd_contract_packed(band s, data = NULL, beta = 1)     same C, same alpha, same stream, fixed order
+
+- A band is a tensor of its own: the same modes, with the contracted extent cut to the band. The other operand T is not cut in memory: pass its address advanced by (first index of the band) x (stride of that index).
+- Bands of equal length share one pack handle and one plan; only the buffers differ. Give a band at least 2 contracted values in total, because a row of one value cannot be packed. Bands whose length is a multiple of 64 have no padding.
+- The order and overwrite rules of "The pattern" hold as before. A missing chunk gives NaN in the outputs of its rows. **A band whose contraction is left out gives a wrong finite number.**
+
+**Cost.** Every contraction that reads the operand becomes S calls, and C is written S times and read S - 1 times. No time was measured for this recipe. Use few, long bands.
+
+**The result has other bits than one call.** Each band has its own scale per row, and the S partial results are added in FP64, with one rounding per addition. The result is deterministic for fixed bands, order and N. The error is bounded (DESIGN §3.8, proof in PROOFS L7). With u = 2^-53, x the exact value of an output C, v the row of X and w the column of T that it multiplies, and v_s, w_s their parts in band s:
+
+    |C - x| <= W * sum_s ||v_s|| ||w_s|| <= W * ||v|| ||w||
+
+W is the largest coefficient of any band. It exceeds that of a single call with the same N by about (S - 1) u at most, compared with the bound that uses only the length of K. The statement needs finite input, alpha = 1, beta = 0 in the first call, and no overflow; if a partial result underflows, at most S * 2^-1074 is added. Like the bound of a single call, it is relative to the norms, not to |x|: where the terms cancel, the relative error of an output can be large. There one call is better at high N, because it rounds only once at the end.
+
+`test_pack_per_band` in `tests/test_python_device.py` runs it with chunks that cut a kept index as well, in mixed order, and compares every bit with the oracle's segmented reference (`contract_segments` in `spec/oracle.py`).
 
 ## Advice for callers
 

@@ -532,7 +532,8 @@ and it gives up §3.7's single final rounding.
      path only in the band that holds it);
    - its own RN acceptance κ_s < T(N), so a k too long for RN at small N can run in bands;
    - its own N if the caller wants (L7 takes E_s per band);
-   - packs per band: one pack per band sub-view, keyed by its k_s (§6b);
+   - packs per band: one pack per band sub-view, keyed by its k_s (§6b); docs/NOTES-82.md "One
+     pack per K band" fills them while the operand is streamed **[test: `python_device`]**;
    - its own dispatch (§4): a band of k_s = 1 is K-empty and runs DIRECT, one fma with
      `|D_s − x_s| ≤ u|x_s|`, so L7 holds for it with E_s = 0.
 3. **Result.** Deterministic for fixed bands, order and N. `oracle.contract_segments(A, B, C,

@@ -6,7 +6,8 @@
  * (data = NULL). The contracted index c is contiguous and the rows (a fastest, then b) are stored in the pack's
  * order, so nothing is transposed.
  *
- *   stream_encode_example          check: the same bits as imd_contract with all of X on the GPU
+ *   stream_encode_example          check: two fills back to back, each with the same bits as imd_contract with all
+ *                                  of its X on the GPU
  *   stream_encode_example --time   timing only: copy alone, encode alone, streamed (about 5 GB of GPU memory)
  *
  * A debug aid is on in the check: after each piece its FP64 buffer is filled with NaN, on the encode stream. */
@@ -23,10 +24,20 @@ typedef struct {
   cudaEvent_t encoded[2];            /* the piece has finished: fp64[s] is free */
 } streamer_t;
 
-enum { STAGE = 1, COPY = 2, ENCODE = 4, NAN_FILL = 8 };
+enum { STAGE = 1, COPY = 2, ENCODE = 4, NAN_FILL = 8, SLOW = 16 };
+
+/* SLOW, only for the check: 20 ms before each piece, on the encode stream. Encoding is then the slow stage, and a
+ * missing wait gives a wrong result. Without it the encoder is always ahead, and the error stays hidden. */
+static void delay(void* unused) {
+  (void)unused;
+  const double end = now_ms() + 20;
+  while (now_ms() < end) {}
+}
 
 /* One fill of the pack. X: host memory; pinned already unless STAGE is set. Only enqueues GPU work (with STAGE
- * the host waits until a pinned buffer is free). COPY or ENCODE alone serve the timing. */
+ * the host waits until a pinned buffer is free). The two waits on events are no-ops before the event's first
+ * record. They are needed from the first block on: in a second fill, the buffers may still be in use by the end of
+ * the first one. Copies do not wait for begin. COPY or ENCODE alone serve the timing. */
 static void stream_fill(streamer_t* f, const double* X, int what) {
   const int64_t row = f->na * f->nc;
   const int64_t stride[3] = {row, f->nc, 1};
@@ -38,12 +49,11 @@ static void stream_fill(streamer_t* f, const double* X, int what) {
     if (what & COPY) {
       const double* src = X + b * row;
       if (what & STAGE) {
-        if (i >= 2) CU(cudaEventSynchronize(f->copied[s]));
+        CU(cudaEventSynchronize(f->copied[s]));
         memcpy(f->pinned[s], src, bytes);
         src = f->pinned[s];
       }
-      /* The first two copies wait for nothing, not even for begin. */
-      if (i >= 2 && (what & ENCODE)) CU(cudaStreamWaitEvent(f->copy, f->encoded[s], 0));
+      if (what & ENCODE) CU(cudaStreamWaitEvent(f->copy, f->encoded[s], 0));
       CU(cudaMemcpyAsync(f->fp64[s], src, bytes, cudaMemcpyHostToDevice, f->copy));
       CU(cudaEventRecord(f->copied[s], f->copy));
       if (what & ENCODE) CU(cudaStreamWaitEvent(f->enc, f->copied[s], 0));
@@ -51,6 +61,7 @@ static void stream_fill(streamer_t* f, const double* X, int what) {
     if (what & ENCODE) {
       const int64_t start[3] = {b, 0, 0}, extent[3] = {n, f->na, f->nc};
       const imd_piece_t piece = {sizeof piece, 3, start, extent, stride};
+      if (what & SLOW) CU(cudaLaunchHostFunc(f->enc, delay, NULL));
       IMD(imd_pack_piece(f->pack, &piece, f->fp64[s], f->packed, f->packed_bytes, f->ws, f->ws_bytes, f->enc));
       if (what & NAN_FILL) CU(cudaMemsetAsync(f->fp64[s], 0xFF, bytes, f->enc));
       CU(cudaEventRecord(f->encoded[s], f->enc));
@@ -131,9 +142,20 @@ int main(int argc, char** argv) {
     CU(cudaFreeHost(Xp));
   } else {
     const problem_t p = {h, &tX, &tT, &tR, &desc};
-    stream_fill(&f, X, STAGE | COPY | ENCODE | NAN_FILL);
-    /* The contraction is on the encode stream, so it runs after begin and every piece. */
-    rc = check_pack(&p, f.pack, f.packed, f.packed_bytes, X, f.enc);
+    /* Two fills with other data, into two packs, with no synchronization between them: the first blocks of the
+     * second fill reuse buffers that the last pieces of the first may still read. */
+    void *const pack1 = f.packed, *const pack2 = dev(f.packed_bytes);
+    double* X2 = host(x_bytes);
+    fill(X2, nb * na * nc, 1181783497276652981ull);
+    stream_fill(&f, X, STAGE | COPY | ENCODE | NAN_FILL | SLOW);
+    f.packed = pack2;
+    stream_fill(&f, X2, STAGE | COPY | ENCODE | NAN_FILL | SLOW);
+    f.packed = pack1;
+    /* The contractions are on the encode stream, so they run after begin and every piece. */
+    rc = check_pack(&p, f.pack, pack1, f.packed_bytes, X, f.enc);
+    rc |= check_pack(&p, f.pack, pack2, f.packed_bytes, X2, f.enc);
+    CU(cudaFree(pack2));
+    free(X2);
   }
 
   for (int s = 0; s < 2; ++s) {

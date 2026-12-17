@@ -21,18 +21,13 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_python_device import Cuda, same_bits  # noqa: E402  (puts python/ on the path)
 import immerdink as imd  # noqa: E402
+from immerdink import _capi  # noqa: E402
 
 OK, INVALID, NOT_SUPPORTED, ALIASING, MISALIGNED = 0, 1, 2, 3, 5
 I64P = C.POINTER(C.c_int64)
 
 
-class Tensor(C.Structure):
-    _fields_ = [("rank", C.c_int32), ("extent", I64P), ("stride", I64P), ("label", C.POINTER(C.c_int32))]
-
-
-class Chunk(C.Structure):
-    _fields_ = [("struct_size", C.c_uint32), ("rank", C.c_int32), ("start", I64P), ("extent", I64P),
-                ("stride", I64P)]
+Tensor, Chunk = _capi.Tensor, _capi.Piece     # imd_tensor_t, imd_piece_t
 
 
 class Layout(C.Structure):
@@ -67,13 +62,6 @@ def load():
 @pytest.fixture
 def cuda():
     c = Cuda()
-    for name in ("cudaEventCreate", "cudaEventRecord", "cudaStreamWaitEvent", "cudaMemcpyAsync", "cudaEventDestroy"):
-        getattr(c.rt, name).restype = C.c_int
-    c.rt.cudaMemcpyAsync.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_void_p]
-    c.rt.cudaEventCreate.argtypes = [C.POINTER(C.c_void_p)]
-    c.rt.cudaEventRecord.argtypes = [C.c_void_p, C.c_void_p]
-    c.rt.cudaStreamWaitEvent.argtypes = [C.c_void_p, C.c_void_p, C.c_uint]
-    c.rt.cudaEventDestroy.argtypes = [C.c_void_p]
     yield c
     c.free_all()
 
@@ -261,8 +249,7 @@ def test_streamed_encode(lib, cuda, N):
         block = np.empty(math.prod(ce))
         view(block, 0, ce, st)[...] = V[box]
         keep.append(block)
-        if len(used) >= 2:
-            cuda.after(copy, work)              # the buffer is free once its last chunk has been read
+        cuda.after(copy, work)                  # the buffer is free once its last chunk has been read
         used.append(x)
         cuda.upload_async(x, block, copy)
         cuda.after(work, copy)
@@ -324,6 +311,113 @@ def test_streamed_encode(lib, cuda, N):
         cuda.rt.cudaStreamDestroy(s)
 
 
+def test_late_chunk(lib, cuda):
+    """What a late chunk does to a staging block that is reused (docs/NOTES-82.md, the table of mistakes), on one
+    stream, and the strided copy that replaces the permute when the index order is already right.
+    Delivered after its group was encoded and before the next NaN fill: only its own rows are NaN. Delivered a
+    second time after the next group's chunk for the same place: the next group's rows are finite and wrong."""
+    nb, na, nc, nj, n, N = 12, 6, 50, 3, 4, 8                    # groups of n values of b
+    rng = np.random.default_rng(11)
+    X, T = rng.standard_normal((nb, na, nc)), rng.standard_normal((nc, nj))
+    spec, lay = "bac,cj->baj", [imd.Layout(s) for s in (X.shape, T.shape, (nb, na, nj))]
+    ps = dataclasses.replace(imd.pack_spec(spec, *lay, operand=0, N=N), rows=(ord("a"), ord("b")))
+    pk = imd.Pack(ps)
+    dX, dT, R = cuda.malloc(X.nbytes), cuda.malloc(T.nbytes), cuda.malloc(8 * nb * na * nj)
+    cuda.upload(dX, X)
+    cuda.upload(dT, T)
+    T_, C_ = imd.DeviceArray(dT, T.shape), imd.DeviceArray(R, lay[2].shape)
+    size = 8 * n * na * nc
+    staging, x = cuda.malloc(size), cuda.malloc(size)
+    buf = imd.PackedBuffer((cuda.malloc(pk.pack_bytes), pk.pack_bytes))
+    ws = (cuda.malloc(pk.workspace_bytes), pk.workspace_bytes)
+    block = (n, na, nc), (na * nc, nc, 1)                        # the staging block, c contiguous
+    boxes = [(a, ea, c, ec) for a, ea in ((0, 2), (2, 4)) for c, ec in ((0, 20), (20, 30))]
+
+    def deliver(g, box, strided):
+        a, ea, c, ec = box
+        part = np.ascontiguousarray(X[g * n:(g + 1) * n, a:a + ea, c:c + ec])
+        if strided:                             # whole range of a: one strided copy from the host
+            cuda.ok(cuda.rt.cudaMemcpy2DAsync(staging + 8 * c, 8 * nc, part.ctypes.data, 8 * ec, 8 * ec, n * na,
+                                              cuda.H2D, None), "cudaMemcpy2DAsync")
+        else:
+            cuda.upload(x, part)
+            assert lib.imd_permute_chunk(tensor(*block), chunk((0, a, c), part.shape, (ea * ec, ec, 1)),
+                                         x, staging, None) == OK
+        cuda.sync()
+
+    def run(how="in time"):
+        """The chunk in question is boxes[1] of group 1."""
+        strided = how == "strided"
+        parts = [(0, na, 0, 20), (0, na, 20, 30)] if strided else boxes
+        pk.begin(buf)
+        for g in range(nb // n):
+            cuda.memset_async(staging, 0xFF, size, None)
+            for m, box in enumerate(parts):
+                if not (how == "late" and (g, m) == (1, 1)):
+                    deliver(g, box, strided)
+            if how == "twice" and g == 2:
+                deliver(1, boxes[1], False)
+            pk.pack_piece(imd.DeviceArray(staging, *block), buf, (g * n, 0, 0), workspace=ws)
+            if how == "late" and g == 1:
+                deliver(1, boxes[1], False)
+        plan.contract(None, T_, C_, workspace=W, packed=(buf, None))
+        return down()
+
+    def down():
+        cuda.sync()
+        out = np.empty(lay[2].shape)
+        cuda.download(out, R)
+        return out
+
+    with imd.Plan(spec, *lay, N=N, packs=(pk, None)) as plan, imd.Plan(spec, *lay, N=N) as ordinary:
+        W = max(plan.workspace_bytes, ordinary.workspace_bytes)
+        W = (cuda.malloc(W), W)
+        ordinary.contract(imd.DeviceArray(dX, X.shape), T_, C_, workspace=W)
+        want = down()
+        res = {how: run(how) for how in ("in time", "strided", "late", "twice")}
+    assert np.isfinite(want).all()
+    same_bits(res["in time"].ravel(), want.ravel(), "every chunk in time")
+    same_bits(res["strided"].ravel(), want.ravel(), "strided copies into the staging block")
+    for how, g in (("late", 1), ("twice", 2)):
+        hit = np.zeros(want.shape, bool)
+        hit[g * n:(g + 1) * n, 0:2] = True      # boxes[1] has a = 0, 1
+        same_bits(res[how][~hit], want[~hit], f"{how}: the other outputs")
+        if how == "late":
+            assert np.isnan(res[how][hit]).all()
+        else:
+            assert np.isfinite(res[how][hit]).all() and not (res[how][hit] == want[hit]).any()
+
+
+def test_64bit(lib, cuda):
+    """Offsets beyond 2^31 elements: the layout query, and the kernel on both sides if 17 GB are free."""
+    ext, ds, start, ce = (2**20, 2**20, 8), (2**23, 8, 1), (2**20 - 3, 2**20 - 5, 2), (3, 5, 4)
+    out = Layout(C.sizeof(Layout))
+    assert lib.imd_permute_chunk_layout(tensor(ext, ds), chunk(start, ce, (20, 4, 1)), out) == OK
+    lo = sum(s * d for s, d in zip(start, ds))
+    assert (out.elements, out.src_lo, out.src_hi, out.dst_lo, out.dst_hi) == \
+        (60, 0, 59, lo, lo + sum((e - 1) * d for e, d in zip(ce, ds)))
+    far, n = 2**31 + 5, 70                      # two rows of n elements, `far` elements apart
+    p = C.c_void_p()
+    if cuda.rt.cudaMalloc(C.byref(p), 8 * (far + n)) != 0:
+        pytest.skip("the layout query passed; the kernel case needs 17.2 GB of free GPU memory")
+    Y = p.value
+    cuda.live.append(Y)
+    x, got = bits(np.random.default_rng(4), 2 * n).reshape(2, n), np.empty((2, n), np.uint64)
+    X = cuda.malloc(x.nbytes)
+    cuda.upload(X, x)
+    assert lib.imd_permute_chunk(tensor((2, n), (far, 1)), chunk((0, 0), (2, n), (n, 1)), X, Y, None) == OK
+    cuda.sync()
+    for r in range(2):
+        cuda.download(got[r], Y + 8 * far * r)
+    assert np.array_equal(got, x)
+    cuda.ok(cuda.rt.cudaMemset(X, 0, x.nbytes), "cudaMemset")
+    assert lib.imd_permute_chunk(tensor((2, n), (1, 2)), chunk((0, 0), (2, n), (far, 1)), Y, X, None) == OK
+    cuda.sync()
+    back = np.empty((n, 2), np.uint64)
+    cuda.download(back, X)
+    assert np.array_equal(back, x.T)
+
+
 def test_repeated_source(lib, cuda):
     """A chunk stride of 0 repeats one element."""
     x = bits(np.random.default_rng(2), 5)
@@ -358,6 +452,13 @@ def test_statuses(lib, cuda):
     short = chunk((0, 0), (4, 5), (1, 4))
     short.struct_size = 8
     assert call(D, short, P, Q, None) == INVALID
+    class Later(C.Structure):                   # a chunk struct with a field this library does not know
+        _fields_ = [("now", Chunk), ("more", C.c_int64)]
+    later = Later(chunk((0, 0), (4, 5), (1, 4)), 0)
+    later.now.struct_size = C.sizeof(Later)
+    for more, want in ((0, OK), (1, NOT_SUPPORTED)):
+        later.more = more
+        assert call(D, C.cast(C.byref(later), C.POINTER(Chunk)), P, Q, None) == want
     # 17 modes that cannot merge: refused; 16: accepted (layout only: no buffer of that size needed)
     for rank, want in ((17, NOT_SUPPORTED), (16, OK)):
         fwd = [2**d for d in range(rank)]

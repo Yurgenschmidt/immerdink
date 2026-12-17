@@ -7,8 +7,9 @@ stored in another order. No encoding happens here; the result is plain FP64.
 **Why.** Reordering the indices after the whole tensor has arrived needs two full copies on the GPU.
 Reordering chunk by chunk needs the destination plus one or two small buffers.
 
-**Status.** Experimental prototype: one kernel, not tuned, interface not frozen. It carries no host API
-number of its own; numbers are assigned when a branch merges into `dev`.
+**Status.** Experimental prototype: one kernel, not tuned, interface not frozen. Both calls are declared in a
+header of their own, `include/immerdink/immerdink_experimental.h`, which the main headers do not include;
+the host API number does not cover them. They become public only when a caller needs them.
 
 ## Terms
 
@@ -25,7 +26,7 @@ number of its own; numbers are assigned when a branch merges into `dev`.
 
 `dst` (an `imd_tensor_t`) describes the whole destination. `chunk` holds `start`, `extent` and `stride`
 per mode of `dst`, in an
-`imd_piece_t`, the type that packing in pieces (issue 82) also uses. `X` points to the chunk's first
+`imd_piece_t`, the type that packing in pieces (issue 82) also uses, with the same `struct_size` rule. `X` points to the chunk's first
 element, `Y` to element (0, ..., 0) of the destination. For every index i inside the chunk:
 
     Y[sum_d (start_d + i_d) * dst.stride_d] = X[sum_d i_d * chunk.stride_d]        (bits copied)
@@ -48,7 +49,8 @@ index, in any order, unlike a pack, where a piece must hold complete rows.
 | labels otherwise | not used; `label` may be NULL |
 
 **Limits.** Neighbouring modes that are contiguous on both sides are merged. At most 16 may remain
-after that, else NOT_SUPPORTED. Offsets and element counts must fit in 64 bits; there is no 2^31 limit.
+after that, else NOT_SUPPORTED. Offsets and element counts must fit in 64 bits; there is no 2^31 limit
+(`test_64bit` copies between rows more than 2^31 elements apart).
 
 ## Who owns what
 
@@ -87,7 +89,15 @@ chunks are already on the GPU. (Link and memory rates are nominal, not measured 
 - **once**, in a contraction: pass the chunk's strides to `imd_contract`;
 - **as a pack**: `imd_pack_piece` reads any layout and writes the pack's own order.
 
-It is useful when the FP64 tensor itself is kept in a new order: to make the contracted indices
+Do not permute either if the chunk already has the **index order of the destination**. Then one strided
+copy from the host, `cudaMemcpy2DAsync` (or `cudaMemcpy3DAsync`), puts it in its place, without a chunk
+buffer and without this kernel, also when the chunk cuts a contracted index (`docs/NOTES-82.md`,
+"Chunks that are not complete rows").
+
+cuTENSOR's tensor permutation is the general, tuned alternative for a program that already links
+cuTENSOR.
+
+This call is useful when the FP64 tensor itself is kept in a new order: to make the contracted indices
 contiguous for many later calls, to feed other software, or to assemble complete rows (below).
 
 ## The kernel
@@ -149,7 +159,9 @@ neither is needed: it can send the chunks by rows instead, through a strided cop
 **Recommendation.** Use (a) where rows arrive in groups; it needs only the two existing calls
 (`tests/stream_permute_example.c`; `docs/NOTES-82.md`, "Chunks that are not complete rows"). Choose
 chunks by rows where the host holds the tensor. Do not build (b) until a caller has data that arrives
-only along the contracted index, is too large for staging, and can be sent twice.
+only along the contracted index, is too large for staging, and can be sent twice. If other bits within a
+known error bound are acceptable, such data needs neither: use one pack per range of the contracted index
+(`docs/NOTES-82.md`, "One pack per K band").
 
 ## Not done
 

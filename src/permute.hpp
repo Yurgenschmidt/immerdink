@@ -1,5 +1,5 @@
 // The chunk permutation kernel's entry in the device-status list (src/contract.cu
-// extra_kernel_versions). The call itself is imd_permute_chunk (include/immerdink/immerdink.h).
+// extra_kernel_versions). The call itself is imd_permute_chunk (include/immerdink/immerdink_experimental.h).
 #pragma once
 
 #include <cuda_runtime_api.h>

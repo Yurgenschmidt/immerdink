@@ -195,16 +195,6 @@ IMD_API imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const im
                                          const imd_operand_t* B, double beta, double* C,
                                          void* ws, size_t ws_bytes, cudaStream_t stream);
 
-/* EXPERIMENTAL (docs/NOTES-PERMUTE.md; the interface may change): copy one chunk of an FP64 tensor
- * from its buffer X (any strides) to its place in the destination Y, which may order the indices
- * differently. Bits are copied. Checks, in order: imd_permute_chunk_layout's statuses; an empty
- * chunk -> SUCCESS, nothing touched; X or Y NULL -> INVALID_VALUE; ALIASING (the address range read
- * against the range written); MISALIGNED (8 bytes). Then it only launches one kernel: no workspace,
- * no allocation, no synchronization. The caller orders the calls against its transfers. Elements
- * that no chunk writes keep their old contents, and nothing reports them. */
-IMD_API imd_status_t imd_permute_chunk(const imd_tensor_t* dst, const imd_piece_t* chunk,
-                                       const double* X, double* Y, cudaStream_t stream);
-
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

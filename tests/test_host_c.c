@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "immerdink/immerdink_experimental.h"   /* CUDA-free too, and valid C */
 #include "immerdink/immerdink_host.h"
 
 /* libimmerdink_host's test-only K-alignment hook (DESIGN v1.13 §4b.5; not in a header). */

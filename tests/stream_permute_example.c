@@ -15,6 +15,8 @@
  *   stream_permute_example --time   timing only: copy alone, GPU work alone, streamed (about 5 GB of GPU memory) */
 #include "stream_example.h"
 
+#include "immerdink/immerdink_experimental.h"   /* imd_permute_chunk */
+
 typedef struct {
   imd_pack_t pack;
   int64_t nb, na, nc;                /* extents of X */
@@ -46,7 +48,8 @@ static void stream_fill(streamer_t* f, const double* A, int what) {
       const int s = (int)(i & 1);
       const int64_t m = f->nc - c < f->cut ? f->nc - c : f->cut, count = m * f->na * n;
       if (what & COPY) {
-        if (i >= 2 && (what & WORK)) CU(cudaStreamWaitEvent(f->copy, f->freed[s], 0));
+        /* A no-op before the first record. A refill needs it from its first chunk on. */
+        if (what & WORK) CU(cudaStreamWaitEvent(f->copy, f->freed[s], 0));
         CU(cudaMemcpyAsync(f->chunk[s], A, (size_t)count * sizeof(double), cudaMemcpyHostToDevice, f->copy));
         CU(cudaEventRecord(f->copied[s], f->copy));
         if (what & WORK) CU(cudaStreamWaitEvent(f->work, f->copied[s], 0));
