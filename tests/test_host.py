@@ -76,9 +76,14 @@ class CT(C.Structure):
                 ("label", C.c_void_p)]
 
 
-class CO(C.Structure):
-    _fields_ = [("N", C.c_int32), ("g", C.c_int32), ("rnd", C.c_int32), ("mode", C.c_int32),
-                ("vec", C.c_int32), ("k4_tune", C.c_int32)]
+class CO(C.Structure):   # imd_options_t, host API 16 (struct_size first, filled here)
+    _fields_ = [("struct_size", C.c_uint32), ("N", C.c_int32), ("g", C.c_int32),
+                ("rnd", C.c_int32), ("mode", C.c_int32), ("vec", C.c_int32),
+                ("k4_tune", C.c_int32), ("dtype", C.c_int32), ("compute", C.c_int32),
+                ("reserved0", C.c_int32), ("k_slab", C.c_int64)]
+
+    def __init__(self, *args, **kw):
+        super().__init__(C.sizeof(type(self)), *args, **kw)
 
 
 LOWERING_FIELDS = ["status", "lowered", "dispatch", "swapped", "num_moduli", "residue_group",
@@ -121,11 +126,11 @@ class Direct:
         return st, out.value
 
     def layout(self, descs, opts):
-        buf = (C.c_uint64 * 16)()
+        buf = (C.c_uint64 * 20)()
         cnt, tot = C.c_int32(0), C.c_size_t(0)
-        st = self.lib.imd_workspace_layout(*self._args(descs, opts), buf, C.c_int32(8),
+        st = self.lib.imd_workspace_layout(*self._args(descs, opts), buf, C.c_int32(10),
                                            C.byref(cnt), C.byref(tot))
-        return st, tot.value, [(buf[2 * r], buf[2 * r + 1]) for r in range(8)]
+        return st, tot.value, [(buf[2 * r], buf[2 * r + 1]) for r in range(10)]
 
     def plan_bytes(self, descs, opts):
         d, h = C.c_size_t(0), C.c_size_t(0)
@@ -164,12 +169,12 @@ class Direct:
 
     def layout_packed(self, descs, opts, packing):
         pk, keep = self._packing(packing)
-        buf = (C.c_uint64 * 16)()
+        buf = (C.c_uint64 * 20)()
         cnt, tot = C.c_int32(0), C.c_size_t(0)
         st = self.lib.imd_workspace_layout_packed(*self._args(descs, opts), pk, buf,
-                                                  C.c_int32(8), C.byref(cnt), C.byref(tot))
+                                                  C.c_int32(10), C.byref(cnt), C.byref(tot))
         del keep
-        return st, tot.value, [(buf[2 * r], buf[2 * r + 1]) for r in range(8)]
+        return st, tot.value, [(buf[2 * r], buf[2 * r + 1]) for r in range(10)]
 
     def lowering(self, descs, opts, size=V7, sm_count=0, packing=None, table_id=0):
         """imd_lowering (imd_lowering_packed with `packing`) into a raw struct of `size`
@@ -437,7 +442,7 @@ def check_case(direct, descs, opts, what):
         if host.workspace_size(descs, **kw) != ws:
             raise Fail(f"{what}: wrapper workspace_size differs")
         L = host.workspace_layout(descs, **kw)
-        if L.total != lay_tot or L.regions != {host.REGIONS[r]: lay[r] for r in range(8)
+        if L.total != lay_tot or L.regions != {host.REGIONS[r]: lay[r] for r in range(10)
                                                if lay[r][1]}:
             raise Fail(f"{what}: wrapper workspace_layout differs")
     if pb_st == 0 and host.plan_bytes(descs, **kw) != (pdev, phost):
@@ -1425,7 +1430,9 @@ def suite_perf_v110(cal, names, rng):
         count += 1
     # (7) occupancy table names
     kn = host.kernel_names()
-    if len(kn) != 90 or kn[0] != "k0" or kn[14] != "k5_n2_e1" or kn[-1] != "k5b_n20" or \
+    if len(kn) != 95 or kn[0] != "k0" or kn[14] != "k5_n2_e1" or kn[89] != "k5b_n20" or \
+            kn[90:] != ["hw_pack", "hw_pack_rows", "hw_gemm_128x128", "hw_gemm_64x128",
+                        "hw_gemm_64x64"] or \
             len(set(kn)) != len(kn):
         raise Fail(f"kernel names {kn[:3]} ... {kn[-3:]}")
     return count
@@ -2381,10 +2388,11 @@ def suite_calib_errors(cal, lib_path):
     return n + 8
 
 
-def sm90_expect(th, descs, ext, N, g, pack_b=False):
+def sm90_expect(th, descs, ext, N, g, pack_b=False, l2byte=0.0):
     """Issue 23 (DESIGN §6c.11), written from the text and not from perf.cpp: the encode and GEMM
     phases of a two-operand GEMM C[j + n i (+ batch)] with descs = (A, B) in the GEMM's roles, each
-    (along_rows, direct). Returns {phase: ns} and whether an mma.sync phase is expected."""
+    (along_rows, direct); l2byte = kl.l2byte. Returns {phase: ns} and whether an mma.sync phase is
+    expected."""
     S = 132
     b, m, n, k = ext
     k_hat, n_hat = -(-k // 64) * 64, -(-n // 16) * 16
@@ -2397,7 +2405,7 @@ def sm90_expect(th, descs, ext, N, g, pack_b=False):
         blocks = -(-(b * rows) // (4096 // tk))  # one pivot: no radix in these shapes
         slots = -(-blocks // per) * per * 4096 * nc
         out["KL A" if x == 0 else "KL B"] = slots * (th["slot"] + th["slot_mod"] * min(g, N) + (
-            0 if direct else th["reread"] * max(nc - 2, 0) / nc))
+            8 * l2byte if direct else th["reread"]) * max(nc - 2, 0) / nc)
     gemm = 0.0
     for g0 in range(0, N, g):
         z = min(g, N - g0) * b
@@ -2429,17 +2437,44 @@ def suite_perf_sm90(cal):
     rebuilt = host.Calibration.from_values(h200.meta, h200.params, extra=h200.extra)
     if rebuilt.format() != text:
         raise Fail("from_values of the H200 table")
+    # the H100 table: canonical text, round trip, picked by its card's full name
+    h100, marks = host.Calibration.for_device((9, 0), 132, "NVIDIA H100 80GB HBM3")
+    with open(os.path.join(ROOT, "src/host/calib/h100_sm90.calib")) as f:
+        text100 = f.read()
+    if h100.format() != text100 or bytes(host.Calibration.parse(text100)._raw) != bytes(h100._raw):
+        raise Fail("the H100 table is not its canonical text, or does not round trip")
+    if marks != {"APPROXIMATE"} or not h100.has_sm90 or h100.meta["gpu"] != "NVIDIA H100 80GB HBM3":
+        raise Fail(f"for_device(H100): {marks}")
+    if text100 == text:
+        raise Fail("the H100 and H200 tables are the same text")
+    # the RTX PRO 6000 Blackwell table: canonical text, round trip, no sm90 class, no marks on its own card
+    bw, marks = host.Calibration.for_device((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition")
+    with open(os.path.join(ROOT, "src/host/calib/rtxpro6000_sm120.calib")) as f:
+        textbw = f.read()
+    if bw.format() != textbw or bytes(host.Calibration.parse(textbw)._raw) != bytes(bw._raw):
+        raise Fail("the RTX PRO 6000 table is not its canonical text, or does not round trip")
+    if marks != set() or bw.has_sm90 or bw.meta["gpu"] != "NVIDIA RTX PRO 6000 Blackwell Server Edition":
+        raise Fail(f"for_device(RTX PRO 6000): {marks}")
+    if textbw == cal.format():
+        raise Fail("the RTX PRO 6000 table is the default table's text")
     # (1) which table a card gets
-    for cc, sms, name, hopper, want in (
-            ((9, 0), 132, "NVIDIA H100 80GB HBM3", True, {"APPROXIMATE", "OTHER_CARD"}),
-            ((9, 0), 132, "NVIDIA H200 NVL", True, {"APPROXIMATE", "OTHER_CARD"}),
-            ((9, 0), 114, "NVIDIA H200", True, {"APPROXIMATE", "OTHER_CARD"}),
-            ((8, 9), 128, "NVIDIA GeForce RTX 4090", False, set()),
-            ((8, 9), 80, "NVIDIA GeForce RTX 4080", False, {"OTHER_CARD"}),
-            ((12, 0), 170, "NVIDIA GeForce RTX 5090", False, {"OTHER_CARD"})):
+    for cc, sms, name, table, want in (
+            ((9, 0), 132, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE"}),
+            ((9, 0), 114, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H100 PCIe", text, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 132, "NVIDIA H200", text, {"APPROXIMATE"}),
+            ((9, 0), 132, "NVIDIA H200 NVL", text, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H200", text, {"APPROXIMATE", "OTHER_CARD"}),
+            ((8, 9), 128, "NVIDIA GeForce RTX 4090", cal.format(), set()),
+            ((8, 9), 80, "NVIDIA GeForce RTX 4080", cal.format(), {"OTHER_CARD"}),
+            ((8, 9), 132, "NVIDIA H100 80GB HBM3", cal.format(), {"OTHER_CARD"}),
+            ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition", textbw, set()),
+            ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", textbw, {"OTHER_CARD"}),
+            ((12, 0), 170, "NVIDIA GeForce RTX 5090", textbw, {"OTHER_CARD"}),
+            ((8, 9), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition", cal.format(), {"OTHER_CARD"})):
         c, mk = host.Calibration.for_device(cc, sms, name)
-        if mk != want or c.format() != (text if hopper else cal.format()):
-            raise Fail(f"for_device({name}): {mk}")
+        if mk != want or c.format() != table:
+            raise Fail(f"for_device({cc}, {sms}, {name}): {mk}")
         count += 1
     try:
         host.Calibration.for_device((7, 5), 72, "TITAN RTX")
@@ -2451,7 +2486,7 @@ def suite_perf_sm90(cal):
     keys = [f"sm90.{n}" for n in host.PERF_SM90_PARAMS] + ["sm90.kernels", "band.sm90"]
     if [L.imd_perf_param_name(15, j) for j in range(6)] != \
             [n.encode() for n in host.PERF_SM90_PARAMS] + [None] or \
-            [L.imd_perf_class_name(i) for i in range(12, 17)] != [None, None, None, b"sm90", None]:
+            [L.imd_perf_class_name(i) for i in range(12, 17)] != [b"hw_pack", b"hw_gemm", None, b"sm90", None]:
         raise Fail("names of the sm90 class")
     lines = text.splitlines(keepends=True)
     for key in keys:
@@ -2579,6 +2614,15 @@ def suite_perf_sm90(cal):
     for kw in (dict(mode="DIRECT"), dict(alpha_zero=True), dict(k4_config=0)):
         if "NOT_MEASURED" not in host.perf_marks(host.predict(d, N=8, calib=h200, **kw), calib=h200):
             raise Fail(f"sm90: {kw} not marked NOT_MEASURED")
+    # a native FP64 phase without rates is marked with every table; on H200 its bound uses the tensor cores' peak
+    sq = dict(i=4096, j=4096, k=4096)
+    for c, want in ((h200, {"APPROXIMATE", "NOT_MEASURED"}), (cal, {"NOT_MEASURED"})):
+        p = host.predict("ik,jk->ij", sq, N=8, mode="HWGEMM", calib=c)
+        if not p.uncalibrated_phases or host.perf_marks(p, calib=c) != want:
+            raise Fail(f"HWGEMM without rates: marks {host.perf_marks(p, calib=c)}, want {want}")
+        if c is h200 and (p.hw_tile != 0 or not 2 * 4096**3 / 6.7e13 <= p.phases[0].time_s < 1.01 * 2 * 4096**3 / 6.7e13):
+            raise Fail(f"HWGEMM on H200: tile {p.hw_tile}, {p.phases[0].time_s} s")
+        count += 1
     # (8) the keys shared with the other classes act on the sm90 phases too
     def with_keys(**kv):
         return host.Calibration.from_values(h200.meta, h200.params, extra={**h200.extra, **{
@@ -2595,6 +2639,16 @@ def suite_perf_sm90(cal):
     ps = host.PackSpec(host.Desc((2000, 12800), (12800, 1), (1, 3)), 8, contracted=(3,))
     if not host.predict_pack(ps, calib=pw).power_w > 0:
         raise Fail("sm90: no encode energy")
+    # kl.l2byte: the second read of long rows loaded directly, and of nothing else
+    c2 = host.Calibration.parse(text.replace("kl.l2byte = 0\n", "kl.l2byte = 0.00031\n"))
+    for k1, k2, rises in ((64, 200, True), (64, 500, True), (64, 128, False)):  # 4, 8 and 2 blocks per row
+        for kind, st in (("direct", (k1 * k2, 1, k1)), ("split", (k1, 1, k1 * rows))):
+            q = host.PackSpec(host.Desc((rows, k1, k2), st, (1, 3, 4)), 8, contracted=(3, 4))
+            t0, t1 = (host.predict_pack(q, calib=c).phase("pack KL").time_s * 1e9 for c in (h200, c2))
+            want = sm90_expect(th, [(False, kind == "direct")] * 2, (1, rows, rows, k1 * k2), 8, 8, l2byte=3.1e-4)[0]["KL A"]
+            if not close(t1, want, 1e-12) or (t1 > t0) != (rises and kind == "direct"):
+                raise Fail(f"sm90 kl.l2byte {kind} {k1 * k2}: {t0} -> {t1}, want {want}")
+            count += 1
     # (9) hand-built structs: what is accepted can be written and read back
     def accepted(change):
         c = host.Calibration.parse(text)
@@ -2622,11 +2676,11 @@ def suite_perf_sm90(cal):
 def check_piece_predictions(cal):
     """DESIGN §6b.12, imd_perf_predict_pack_piece: a piece costs what KL costs on its rows alone,
     partly filled waves included; begin is one launch."""
-    h200 = host.Calibration.load(os.path.join(ROOT, "src/host/calib/h200_sm90.calib"))
+    h200, h100 = (host.Calibration.load(os.path.join(ROOT, f"src/host/calib/{n}_sm90.calib")) for n in ("h200", "h100"))
     # X(l, i, j, c, k): rows i, j, batch l, contracted c, k; contiguous, across rows, split
     ext = (3, 40, 12, 8, 500)
     for st in ((1920000, 48000, 4000, 500, 1), (240000, 6000, 1, 12, 480000 * 3), (1, 1500, 60000, 720000, 3)):
-        for N, (cname, c) in itertools.product((8, 14), (("4090", cal), ("h200", h200))):
+        for N, (cname, c) in itertools.product((8, 14), (("4090", cal), ("h200", h200), ("h100", h100))):
             what = f"piece prediction {st} N={N} {cname}"
             X = host.Desc(ext, st, (9, 1, 2, 3, 4))
             ps = host.PackSpec(X, N, "RN", "GIVEN", (4, 3), (9,), (2, 1))   # j fastest, then i, then l
@@ -2925,6 +2979,9 @@ def suite_perf(args):
         raise Fail(f"packed A: {[q.name for q in p.phases]}")
     if p.phase("call").x[1] != p.kernel_launches - 1:  # §6b.12: k5_nan is not in the call term
         raise Fail(f"packed A: call {p.phase('call').x}, {p.kernel_launches} launches")
+    p0 = host.predict(spec, ext, N=14, packing=(pa, None), alpha_zero=True)  # K0 and beta only
+    if p0.phase("call").x[1] != p0.kernel_launches:
+        raise Fail(f"packed A, alpha = 0: call {p0.phase('call').x}, {p0.kernel_launches} launches")
     pp = host.predict_pack(pa)
     lay = host.pack_layout(pa)
     if [q.name for q in pp.phases] != ["pack prep", "pack KL", "call"] or \
@@ -3058,6 +3115,7 @@ def suite_plan(args):
             v = list(buf)[:cnt.value]
             path, sw, m, n, k, b, nh, kh, N, g, total = v[:11]
             regs = [(v[11 + 2 * r], v[12 + 2 * r]) for r in range(8)]
+            regs += [(v[41 + 2 * r], v[42 + 2 * r]) for r in range(2)]   # PA, PB (issue #75 stage 2)
             dev, store, add, launches, hbytes, fused, kernels = v[27:34]
             cfg, k4p_cfg, sms, fused_large = v[34:38]
             _, ltot, lay = direct.layout(descs, co)
@@ -3149,6 +3207,7 @@ def suite_plan(args):
                         v = list(buf)[:cnt.value]
                         path, sw, m, n, k, b, nh, kh, NN, gg, total = v[:11]
                         regs = [(v[11 + 2 * r], v[12 + 2 * r]) for r in range(8)]
+                        regs += [(v[41 + 2 * r], v[42 + 2 * r]) for r in range(2)]   # PA, PB (issue #75 stage 2)
                         dev, store, add, launches, hbytes, fused, kernels = v[27:34]
                         fused_large, slots, pbA, pbB = v[37:41]
                         _, ltot, lay = direct.layout_packed(descs, co, specs)

@@ -42,7 +42,7 @@ This note is the contract between immerdink and its main caller, the planner ehr
 
 **2. Exact sizes before allocation.** Pack bytes: `imd_pack_layout` (exists). Workspace of a piece: `imd_pack_piece_layout` (new). Workspace of the contraction: `imd_workspace_size_packed` (exists).
 
-**3. Predicted time.** A new host query, `imd_perf_predict_pack_piece`, for `begin` and for a piece; `imd_perf_predict` for the contraction (exists). Pieces on one stream run one after the other, so their times add up. Transfers are not included. On an RTX 4090 the query put all measured piece sizes in the right order, except where they differed by less than 2 %, and apart from very small pieces its times were 0.78 to 1.20 times the measured ones. For H200 there is a first, approximate table, which also tells contiguous from split contracted indices (DESIGN §6c.11, `imd_perf_calib_for_device`); an H100 uses the same table, marked as another card's. With the RTX 4090 table the model is about a third too low for one long pack read across rows, and it does not see whether the contracted index is contiguous: do not use that table to choose piece layouts.
+**3. Predicted time.** A new host query, `imd_perf_predict_pack_piece`, for `begin` and for a piece; `imd_perf_predict` for the contraction (exists). Pieces on one stream run one after the other, so their times add up. Transfers are not included. On an RTX 4090 the query put all measured piece sizes in the right order, except where they differed by less than 2 %, and apart from very small pieces its times were 0.78 to 1.20 times the measured ones. For H200 and for H100 (the card named "NVIDIA H100 80GB HBM3") there are first, approximate tables, which also tell contiguous from split contracted indices (DESIGN §6c.11, `imd_perf_calib_for_device`). Any other card of that generation uses the H200 table, marked as another card's. The H100 table predicts split operands too fast: 0.72 to 0.90 of the measured time. With the RTX 4090 table the model is about a third too low for one long pack read across rows, and it does not see whether the contracted index is contiguous: do not use that table to choose piece layouts.
 
 **4. What a pack is tied to.** N, rounding, the label classes and their orders, the extents, the strides in the descriptor, and the K alignment. A contraction that does not match returns `IMD_STATUS_PACK_MISMATCH` with a reason, as today. A pack is not tied to g, to the A or B role, or to the GPU class: the bytes are the same on every card. Use one descriptor for the pack and for the plan's operand: the same modes in the same order, with the same extents and strides. The label numbers may differ. They are matched by position: mode 1 of the pack is mode 1 of the operand, and so on, one to one and with the same classes (kept, contracted, batch). So one pack of B serves both operands of V(a c b d) = B(a c Q) B(b d Q). **The library cannot detect two kept modes that are exchanged between pack and operand, and without the FP64 data the result is then a wrong finite number.** Its strides must give every element its own address; `begin`, `piece` and the query will refuse others, because two different row orders could otherwise look the same.
 
@@ -75,7 +75,7 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 - A pack handle and a plan belong to one shape. A contraction with other extents, also smaller ones, returns `PACK_MISMATCH`.
 - The memory can be reused: any packed buffer that is large enough serves a smaller pack after a new `begin`.
 - Cost per new shape on the RTX 4090, once the kernels are loaded: 1.3 us for a pack handle, 8.4 us for a packed plan (medians of 59 shapes). Older records show about 0.5 ms per plan on H200 and H100, possibly with first-use costs; the probe measures it there.
-- Any row count is legal. On H100 and H200, a pack in the GEMM's B role whose row count is not a multiple of 16 uses the older GEMM: the same bits, only slower, never an error. The time prediction shows this with the H200 table (DESIGN §6c.11).
+- Any row count is legal. On H100 and H200, a pack in the GEMM's B role whose row count is not a multiple of 16 uses the older GEMM: the same bits, only slower, never an error. The time prediction shows this with the H100 and H200 tables (DESIGN §6c.11).
 
 ## Finding a broken order
 
@@ -90,7 +90,7 @@ Layout is a speed choice, never a requirement. ehrenfest2 should be able to opti
 - immerdink accepts any strides of a piece buffer. The packed bytes do not depend on them.
 - Contiguous contracted indices are faster on H100 and H200, because the fast loading path needs them. Exactly: the contracted indices form one block with stride 1, in the order the pack uses for them, and the piece starts at a 16-byte aligned address. In three plans, the contiguous layout saved 20 to 28 % of the time to build and read the two forms of V on an H200, and 21 to 28 % on an H100 (two of the plans cut smaller there, to fit its memory).
 - The piece buffer may have another layout than the tensor, so one good layout there is enough, where ehrenfest2 can produce it.
-- With the H200 table, the time prediction tells the two layouts apart, so that a planner can choose.
+- With the H100 and H200 tables, the time prediction tells the two layouts apart, so that a planner can choose.
 
 ## Advice for callers
 
@@ -108,11 +108,11 @@ Layout is a speed choice, never a requirement. ehrenfest2 should be able to opti
 
   Measured on an RTX 4090, against one piece with the whole tensor: 4 pieces with full waves cost 0.99 to 1.04 times as much; 8 pieces with 2.25 waves each, 1.31 to 1.35; pieces of 48 or 64 rows, 2.3 to 9.7. In addition each piece costs about 5 to 13 us. H100 and H200 are not measured yet.
 
-  A planner can compare piece sizes with `imd_perf_predict_pack_piece`. The H200 table counts every started wave in full. The RTX 4090 table does so only in part and can underestimate the cost of a bad cut: for the 2.25 waves above it gives 1.20 to 1.24.
+  A planner can compare piece sizes with `imd_perf_predict_pack_piece`. The H100 and H200 tables count every started wave in full. The RTX 4090 table does so only in part and can underestimate the cost of a bad cut: for the 2.25 waves above it gives 1.20 to 1.24.
 - On H100 and H200, a pack used as the GEMM's B operand should have a multiple of 16 rows. Otherwise the fast GEMM is refused.
-- Create the pack handle while the GPU that will pack is current; this selects the kernels. This needs PR #81. Without it every pack uses the untuned kernels, and the layout advice above has no effect.
+- Create the pack handle while the GPU that will pack is current; this selects the kernels.
 
 ## Open between the repos
 
-- The host API number. ehrenfest2 needs the options struct of API 16, which is only on the native-FP64 branch; `dev` is at 17, and this feature is 18. To be settled before this feature merges into `dev`.
+- The host API number: settled. Contracting without the data is host API 24 (macro `IMD_FEATURE_PACKED_NO_DATA`, in `dev` and in the ehrenfest pin). Packing in pieces is 25 (macro `IMD_FEATURE_PACK_PIECES`); the number is final once the feature merges into `dev`. Test the macros, not the number: a higher number does not prove that a function exists.
 - The name. "Packed" already means symmetric storage in ehrenfest2, so "residue copy" is suggested there.
