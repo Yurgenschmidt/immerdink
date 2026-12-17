@@ -573,6 +573,13 @@ if(Python3_FOUND)
     set_tests_properties(packed_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim}")
   endforeach()
+  # Packed operands through the Hopper (wgmma) K4, forced, with its launch counters. Registered on every device, as
+  # k4_wgmma_exact: off sm_90 the ordinary K4 runs and the counters stay 0.
+  add_test(NAME packed_wgmma
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                   --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite wgmma -v)
+  set_tests_properties(packed_wgmma PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                       ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_K4=wgmma")
   # imd_pack runs the device class's instruction sequences, as plans do: every packed byte again under the baseline (0), E1 (1, the sm_89
   # default) and the pack bits of the sm_90 default (57271), whatever GPU runs the tests.
   foreach(seq 0 1 57271)

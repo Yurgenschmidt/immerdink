@@ -8,7 +8,8 @@
  *
  *   stream_encode_example          check: two fills back to back, each with the same bits as imd_contract with all
  *                                  of its X on the GPU
- *   stream_encode_example --time   timing only: copy alone, encode alone, streamed (about 5 GB of GPU memory)
+ *   stream_encode_example --time [N]   timing only, at N moduli (default 8): copy alone, encode alone,
+ *                                  streamed (about 5 GB of GPU memory at N = 8)
  *
  * A debug aid is on in the check: after each piece its FP64 buffer is filled with NaN, on the encode stream. */
 #include "stream_example.h"
@@ -81,7 +82,7 @@ int main(int argc, char** argv) {
   const int timing = argc > 1 && !strcmp(argv[1], "--time");
   /* X(b, a, c): in the check the last block is shorter than the others. */
   const int64_t nb = timing ? 256 : 50, na = 64, nc = timing ? 16384 : 2048, nj = 48, block = 16;
-  const int32_t N = 8;
+  const int32_t N = timing && argc > 2 ? atoi(argv[2]) : 8;
   enum { LB = 1, LA = 2, LC = 3, LJ = 4 };
   const int64_t eX[3] = {nb, na, nc}, sX[3] = {na * nc, nc, 1};
   const int64_t eT[2] = {nc, nj}, sT[2] = {nj, 1}, eR[3] = {nb, na, nj}, sR[3] = {na * nj, nj, 1};
@@ -118,7 +119,7 @@ int main(int argc, char** argv) {
     CU(cudaEventCreate(&f.copied[s]));
     CU(cudaEventCreate(&f.encoded[s]));
   }
-  printf("X %.1f MB, FP64 buffers 2 x %.1f MB, pack %.1f MB, piece workspace %.2f MB\n", 1e-6 * (double)x_bytes,
+  printf("N = %d, X %.1f MB, FP64 buffers 2 x %.1f MB, pack %.1f MB, piece workspace %.2f MB\n", (int)N, 1e-6 * (double)x_bytes,
          1e-6 * (double)block_bytes, 1e-6 * (double)f.packed_bytes, 1e-6 * (double)f.ws_bytes);
 
   double* X = host(x_bytes);
