@@ -114,5 +114,5 @@ Layout is a speed choice, never a requirement. ehrenfest2 should be able to opti
 
 ## Open between the repos
 
-- The host API number. ehrenfest2 needs the options struct of API 16, which is only on the native-FP64 branch; `dev` is at 17, and this feature is 18. To be settled before this feature merges into `dev`.
+- The host API number: settled. Contracting without the data is host API 24 (macro `IMD_FEATURE_PACKED_NO_DATA`, in `dev` and in the ehrenfest pin). Packing in pieces is 25 (macro `IMD_FEATURE_PACK_PIECES`); the number is final once the feature merges into `dev`. Test the macros, not the number: a higher number does not prove that a function exists.
 - The name. "Packed" already means symmetric storage in ehrenfest2, so "residue copy" is suggested there.

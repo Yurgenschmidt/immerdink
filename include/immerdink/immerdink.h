@@ -122,6 +122,10 @@ IMD_API imd_status_t imd_pack(imd_pack_t pack, const double* X, void* packed,
  * each |stride| exceeds the span of the faster modes, so every element has its own address; DESIGN
  * §5 row 4, repeated labels merged) -> INVALID_VALUE; an empty pack -> SUCCESS; MISALIGNED (packed 256 bytes);
  * packed_bytes < pack_bytes -> INSUFFICIENT_WORKSPACE. One kernel. */
+/* Compile-time mark (DESIGN §6b.12, host API 25): imd_pack_begin and imd_pack_piece exist here,
+ * imd_pack_piece_layout and imd_perf_predict_pack_piece in immerdink_host.h. Undefined in libraries
+ * without them. */
+#define IMD_FEATURE_PACK_PIECES 1
 IMD_API imd_status_t imd_pack_begin(imd_pack_t pack, void* packed, size_t packed_bytes,
                                     cudaStream_t stream);
 /* Encode one piece into the rows it fills; no other byte of `packed` is written. X points to the
@@ -184,6 +188,9 @@ typedef struct {
  * has run (the pack's flag bytes show which rows are affected, immerdink_host.h).
  * The memory of the FP64 operand may be reused, also for C, once imd_pack and every contraction
  * that was given its address have completed, or are ordered before the reuse. */
+/* Compile-time mark of the above (DESIGN §6b.12, host API 24): imd_contract_packed accepts data = NULL
+ * for a packed slot of an IMD_EMULATE plan. Undefined in libraries without it. */
+#define IMD_FEATURE_PACKED_NO_DATA 1
 IMD_API imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operand_t* A,
                                          const imd_operand_t* B, double beta, double* C,
                                          void* ws, size_t ws_bytes, cudaStream_t stream);

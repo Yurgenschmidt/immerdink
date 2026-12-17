@@ -182,10 +182,9 @@ def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, 
                     full=True, long_rows=False, drop="", never=None):
     """One packed contraction on the GPU vs the oracle (see the module doc). `full`: every
     vec mode, fused-path variant and K4 configuration (else the production rule only).
-    `long_rows`: see device_pack.
-    DESIGN §6b.12: `drop` ("", "A", "B", "AB"): these packed operands are passed with data =
-    NULL. `never`: {operand 0 / 1: rows}: after the packs were checked, these rows look as
-    imd_pack_begin leaves them in a reused buffer (flag 2, other bytes in sigma and residues)."""
+    `long_rows`: see device_pack. DESIGN §6b.12: `drop` ("", "A", "B", "AB"): these packed operands
+    are passed with data = NULL. `never`: {operand 0 / 1: rows}: after the packs were checked, these
+    rows look as imd_pack_begin leaves them in a reused buffer (flag 2, other bytes in sigma and residues)."""
     rng = rng or random.Random(0)
     lens = [tc.buffer_for(d)[0] for d in (A, B, Cd)]
     for n_el in lens:
