@@ -621,6 +621,14 @@ if(Python3_FOUND)
   set_tests_properties(python_device PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
                        ENVIRONMENT "IMMERDINK_LIB=$<TARGET_FILE:immerdink>;IMMERDINK_SHIM=${shim};LD_PRELOAD=${shim}")
 
+  # EXPERIMENTAL imd_permute_chunk (docs/NOTES-PERMUTE.md): bit for bit vs NumPy over random ranks,
+  # orders, strides and chunkings, and a streamed fill through two buffers.
+  add_test(NAME permute_chunk
+           COMMAND Python3::Interpreter -m pytest -q -p no:cacheprovider
+                   "${CMAKE_CURRENT_SOURCE_DIR}/test_permute.py")
+  set_tests_properties(permute_chunk PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300
+                       ENVIRONMENT "IMMERDINK_LIB=$<TARGET_FILE:immerdink>;IMMERDINK_SHIM=${shim};LD_PRELOAD=${shim}")
+
   # libimmerdink's real plans vs libimmerdink_host's queries (DESIGN §6a): the plan's GEMM
   # view, workspace layout, device bytes, K4 parameter sets and launches, and host payload
   # (src/test_hooks.cpp imd_test_plan_sizes) equal imd_lowering / imd_plan_bytes /

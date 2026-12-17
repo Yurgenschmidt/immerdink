@@ -291,6 +291,7 @@ def run_plan(cuda, shim, spec, ext, strides=None, kinds=("cai", "cai", "cai"), a
 def test_capi_declares_every_function():
     hdr = open(os.path.join(ROOT, "include", "immerdink", "immerdink.h")).read()
     names = set(re.findall(r"IMD_API\s+imd_status_t\s+(\w+)\s*\(", hdr))
+    names.remove("imd_permute_chunk")       # experimental, no Python binding (docs/NOTES-PERMUTE.md)
     assert len(names) == 14 and names <= set(_capi.SIGNATURES), names - set(_capi.SIGNATURES)
     for n in ("imd_tensor_t", "imd_options_t", "imd_operand_t"):
         assert n in hdr or n in open(os.path.join(ROOT, "include", "immerdink",

@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""EXPERIMENTAL imd_permute_chunk (docs/NOTES-PERMUTE.md) on the GPU, bit for bit against NumPy.
+
+    IMMERDINK_LIB=build/libimmerdink.so python3 -m pytest tests/test_permute.py
+    IMMERDINK_LIB=build/libimmerdink.so python3 tests/test_permute.py --time     (bandwidth, 1 GB)
+
+All data are random 64-bit patterns (NaN payloads included) and are compared as integers: the call
+copies bits. Whole buffers are compared, so a write outside the chunk's place is an error.
+"""
+
+import ctypes as C
+import itertools
+import math
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_python_device import Cuda  # noqa: E402
+
+OK, INVALID, NOT_SUPPORTED, ALIASING, MISALIGNED = 0, 1, 2, 3, 5
+I64P = C.POINTER(C.c_int64)
+
+
+class Tensor(C.Structure):
+    _fields_ = [("rank", C.c_int32), ("extent", I64P), ("stride", I64P), ("label", C.POINTER(C.c_int32))]
+
+
+class Chunk(C.Structure):
+    _fields_ = [("struct_size", C.c_uint32), ("rank", C.c_int32), ("start", I64P), ("extent", I64P),
+                ("stride", I64P)]
+
+
+class Layout(C.Structure):
+    _fields_ = [("struct_size", C.c_uint32), ("modes", C.c_int32), ("elements", C.c_int64),
+                ("src_lo", C.c_int64), ("src_hi", C.c_int64), ("dst_lo", C.c_int64), ("dst_hi", C.c_int64)]
+
+
+def i64(v):
+    return (C.c_int64 * max(len(v), 1))(*[int(x) for x in v])
+
+
+def tensor(ext, stride, label=None):
+    return Tensor(len(ext), i64(ext), i64(stride), None if label is None else (C.c_int32 * len(label))(*label))
+
+
+def chunk(start, ext, stride):
+    return Chunk(C.sizeof(Chunk), len(ext), i64(start), i64(ext), i64(stride))
+
+
+@pytest.fixture(scope="session")
+def lib():
+    return load()
+
+
+def load():
+    x = C.CDLL(os.environ["IMMERDINK_LIB"])
+    x.imd_permute_chunk.argtypes = [C.POINTER(Tensor), C.POINTER(Chunk), C.c_void_p, C.c_void_p, C.c_void_p]
+    x.imd_permute_chunk_layout.argtypes = [C.POINTER(Tensor), C.POINTER(Chunk), C.POINTER(Layout)]
+    return x
+
+
+@pytest.fixture
+def cuda():
+    c = Cuda()
+    for name in ("cudaEventCreate", "cudaEventRecord", "cudaStreamWaitEvent", "cudaMemcpyAsync", "cudaEventDestroy"):
+        getattr(c.rt, name).restype = C.c_int
+    c.rt.cudaMemcpyAsync.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_void_p]
+    c.rt.cudaEventCreate.argtypes = [C.POINTER(C.c_void_p)]
+    c.rt.cudaEventRecord.argtypes = [C.c_void_p, C.c_void_p]
+    c.rt.cudaStreamWaitEvent.argtypes = [C.c_void_p, C.c_void_p, C.c_uint]
+    c.rt.cudaEventDestroy.argtypes = [C.c_void_p]
+    yield c
+    c.free_all()
+
+
+def bits(rng, n):
+    return rng.integers(0, 2**64, int(n), dtype=np.uint64)
+
+
+def strides(rng, ext, plain=False):
+    """Element strides in a random mode order, with random gaps and signs unless `plain`."""
+    out, step = [0] * len(ext), 1
+    for d in rng.permutation(len(ext)):
+        if not plain and rng.random() < 0.3:
+            step += int(rng.integers(1, 4))
+        out[d] = step if plain or rng.random() < 0.75 else -step
+        step *= ext[d]
+    return out
+
+
+def span(ext, stride):
+    """Lowest and highest offset of a non-empty block."""
+    s = [st * (e - 1) for e, st in zip(ext, stride)]
+    return sum(x for x in s if x < 0), sum(x for x in s if x > 0)
+
+
+def view(buf, base, ext, stride):
+    return np.lib.stride_tricks.as_strided(buf[base:], ext, [8 * s for s in stride])
+
+
+def cuts(rng, e):
+    """A random partition of range(e) into (start, length)."""
+    k = int(rng.integers(0, min(3, e - 1) + 1))
+    at = [0, *sorted(rng.choice(np.arange(1, e), k, replace=False).tolist()), e] if k else [0, e]
+    return [(a, b - a) for a, b in zip(at, at[1:])]
+
+
+def run_case(lib, cuda, rng, ext, plain=False, drop=False):
+    """Fill a destination chunk by chunk in random order; `drop` leaves one chunk out."""
+    T = bits(rng, math.prod(ext)).reshape(ext)
+    ds = strides(rng, ext, plain)
+    lo, hi = span(ext, ds)
+    want = bits(rng, hi - lo + 1 + 4)         # 2 guard elements on each side
+    old, base = want.copy(), 2 - lo
+    Y = cuda.malloc(want.nbytes)
+    cuda.upload(Y, want)
+    Wv, D = view(want, base, ext, ds), tensor(ext, ds)
+    blocks = list(itertools.product(*[cuts(rng, e) for e in ext]))
+    rng.shuffle(blocks)
+    for n, b in enumerate(blocks):
+        start, ce = [int(x[0]) for x in b], [int(x[1]) for x in b]
+        if drop and n == 0 and len(blocks) > 1:
+            continue
+        cs = strides(rng, ce, plain)
+        slo, shi = span(ce, cs)
+        buf = bits(rng, shi - slo + 1)
+        sel = tuple(slice(s, s + e) for s, e in zip(start, ce))
+        view(buf, -slo, ce, cs)[...] = T[sel]
+        X = cuda.malloc(buf.nbytes)
+        cuda.upload(X, buf)
+        c, lay = chunk(start, ce, cs), Layout(C.sizeof(Layout))
+        assert lib.imd_permute_chunk_layout(D, c, lay) == OK
+        dlo, dhi = span(ce, ds)
+        off = sum(s * st for s, st in zip(start, ds))
+        assert (lay.elements, lay.src_lo, lay.src_hi, lay.dst_lo, lay.dst_hi) == \
+            (math.prod(ce), slo, shi, off + dlo, off + dhi)
+        assert lib.imd_permute_chunk(D, c, X - 8 * slo, Y + 8 * base, None) == OK
+        Wv[sel] = T[sel]
+    got = np.empty_like(want)
+    cuda.sync()
+    cuda.download(got, Y)
+    assert np.array_equal(got, want), (ext, ds)
+    return old, got, len(blocks)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random(lib, cuda, seed):
+    rng = np.random.default_rng(seed)
+    for _ in range(30):
+        rank = int(rng.integers(0, 8))
+        top = {0: 1, 1: 5000, 2: 200, 3: 45, 4: 16}.get(rank, 7)
+        ext = [int(x) for x in rng.integers(1, top + 1, rank)]
+        run_case(lib, cuda, rng, ext, plain=bool(rng.integers(2)), drop=bool(rng.integers(2)))
+        cuda.free_all()
+
+
+@pytest.mark.parametrize("ext", [(2, 3000), (3000, 2), (33, 1025), (64, 64, 64), (1, 31, 1, 97), (2,) * 14])
+def test_shapes(lib, cuda, ext):
+    for seed in range(4):
+        run_case(lib, cuda, np.random.default_rng(seed), list(ext), plain=seed % 2 == 0)
+
+
+@pytest.mark.parametrize("perm", list(itertools.permutations(range(3))) + [(3, 1, 0, 2), (1, 3, 2, 0)])
+def test_transpose(lib, cuda, perm):
+    """The whole tensor as one chunk = numpy.transpose, both sides contiguous."""
+    ext = (37, 50, 41, 6)[:len(perm)]
+    T = bits(np.random.default_rng(1), math.prod(ext)).reshape(ext)
+    want = np.ascontiguousarray(T.transpose(perm))
+    ds = [0] * len(ext)
+    for pos, d in enumerate(perm):
+        ds[d] = want.strides[pos] // 8
+    X, Y = cuda.malloc(T.nbytes), cuda.malloc(T.nbytes)
+    cuda.upload(X, T)
+    assert lib.imd_permute_chunk(tensor(ext, ds), chunk([0] * len(ext), ext, [s // 8 for s in T.strides]),
+                                 X, Y, None) == OK
+    cuda.sync()
+    got = np.empty_like(want)
+    cuda.download(got, Y)
+    assert np.array_equal(got, want)
+
+
+def test_streamed(lib, cuda):
+    """A(a b c) stays on the host and arrives in blocks of b, an inner index of both layouts, through
+    two buffers: copies on one stream, permutes on another, ordered by events. Y = (c a b)."""
+    ext, nb = (40, 61, 70), 8
+    T = bits(np.random.default_rng(5), math.prod(ext)).reshape(ext)
+    want = np.ascontiguousarray(T.transpose(2, 0, 1))
+    D = tensor(ext, (want.strides[1] // 8, want.strides[2] // 8, want.strides[0] // 8))
+    Y = cuda.malloc(want.nbytes)
+    copy, work = cuda.stream(), cuda.stream()
+    bufs = [cuda.malloc(8 * ext[0] * nb * ext[2]) for _ in range(2)]
+    ev = [C.c_void_p() for _ in range(4)]     # filled[2], freed[2]
+    for e in ev:
+        cuda.ok(cuda.rt.cudaEventCreate(C.byref(e)), "cudaEventCreate")
+    shim = os.environ.get("IMMERDINK_SHIM")
+    count = C.CDLL(shim).imd_shim_alloc_count if shim else (lambda: 0)
+    keep, n0 = [], count()
+    for n, b0 in enumerate(range(0, ext[1], nb)):
+        s, block = n % 2, np.ascontiguousarray(T[:, b0:b0 + nb, :])
+        keep.append(block)
+        cuda.ok(cuda.rt.cudaStreamWaitEvent(copy, ev[2 + s], 0), "wait")    # never recorded: no wait
+        cuda.ok(cuda.rt.cudaMemcpyAsync(bufs[s], block.ctypes.data, block.nbytes, cuda.H2D, copy), "copy")
+        cuda.ok(cuda.rt.cudaEventRecord(ev[s], copy), "record")
+        cuda.ok(cuda.rt.cudaStreamWaitEvent(work, ev[s], 0), "wait")
+        c = chunk((0, b0, 0), block.shape, [x // 8 for x in block.strides])
+        assert lib.imd_permute_chunk(D, c, bufs[s], Y, work) == OK
+        cuda.ok(cuda.rt.cudaEventRecord(ev[2 + s], work), "record")
+    assert count() == n0, "the call allocated device memory"
+    cuda.sync()
+    got = np.empty_like(want)
+    cuda.download(got, Y)
+    assert np.array_equal(got, want)
+    for e in ev:
+        cuda.rt.cudaEventDestroy(e)
+    for s in (copy, work):
+        cuda.rt.cudaStreamDestroy(s)
+
+
+def test_repeated_source(lib, cuda):
+    """A chunk stride of 0 repeats one element."""
+    x = bits(np.random.default_rng(2), 5)
+    X, Y = cuda.malloc(x.nbytes), cuda.malloc(5 * 70 * 8)
+    cuda.upload(X, x)
+    assert lib.imd_permute_chunk(tensor((5, 70), (70, 1)), chunk((0, 0), (5, 70), (1, 0)), X, Y, None) == OK
+    cuda.sync()
+    got = np.empty((5, 70), np.uint64)
+    cuda.download(got, Y)
+    assert np.array_equal(got, np.repeat(x[:, None], 70, 1))
+
+
+def test_statuses(lib, cuda):
+    P, Q = cuda.malloc(8000), cuda.malloc(8000)
+    call = lib.imd_permute_chunk
+    D, c = tensor((4, 5), (5, 1)), chunk((0, 0), (4, 5), (1, 4))
+    assert call(D, c, P, Q, None) == OK
+    assert call(None, c, P, Q, None) == INVALID and call(D, None, P, Q, None) == INVALID
+    assert call(D, c, None, Q, None) == INVALID and call(D, c, P, None, None) == INVALID
+    assert call(D, chunk((0, 2), (4, 4), (1, 4)), P, Q, None) == INVALID            # past the end
+    assert call(D, chunk((-1, 0), (1, 1), (1, 4)), P, Q, None) == INVALID
+    assert call(D, chunk((0,), (4,), (1,)), P, Q, None) == INVALID                  # another rank
+    assert call(tensor((4, 5), (4, 1)), c, P, Q, None) == INVALID                   # two elements, one address
+    assert call(tensor((4, 5), (0, 1)), c, P, Q, None) == INVALID
+    assert call(D, chunk((0, 0), (4, 5), (2**62, 1)), P, Q, None) == INVALID        # overflow
+    assert call(tensor((4, 5), (5, 1), (7, 7)), c, P, Q, None) == NOT_SUPPORTED     # a label twice
+    assert call(tensor((4, 5), (5, 1), (7, 8)), c, P, Q, None) == OK
+    assert call(D, chunk((4, 0), (0, 5), (1, 4)), None, None, None) == OK           # empty
+    assert call(D, c, P, P + 8, None) == ALIASING and call(D, c, P, P, None) == ALIASING
+    assert call(D, c, P, P + 160, None) == OK                                       # just behind it
+    assert call(D, c, P + 4, Q, None) == MISALIGNED and call(D, c, P, Q + 4, None) == MISALIGNED
+    short = chunk((0, 0), (4, 5), (1, 4))
+    short.struct_size = 8
+    assert call(D, short, P, Q, None) == INVALID
+    # 17 modes that cannot merge: refused; 16: accepted (layout only: no buffer of that size needed)
+    for rank, want in ((17, NOT_SUPPORTED), (16, OK)):
+        fwd = [2**d for d in range(rank)]
+        lay = Layout(C.sizeof(Layout))
+        assert lib.imd_permute_chunk_layout(tensor((2,) * rank, fwd), chunk((0,) * rank, (2,) * rank, fwd[::-1]),
+                                            lay) == want
+    assert lay.modes == 16
+    cuda.sync()
+
+
+def timing(nbytes=10**9, reps=7):
+    """Median GPU-complete time of one call on `nbytes`, against a device-to-device copy."""
+    import time
+    lib, cuda = load(), Cuda()
+    n2, n3 = 11180, 500
+    X, Y = cuda.malloc(nbytes), cuda.malloc(nbytes)
+    cuda.rt.cudaMemset(X, 1, nbytes)
+
+    def bench(f):
+        t = []
+        for _ in range(reps):
+            cuda.sync()
+            t0 = time.perf_counter()
+            assert f() == 0
+            cuda.sync()
+            t.append(time.perf_counter() - t0)
+        return sorted(t)[reps // 2]
+
+    def perm(ext, dst, src):
+        D, c = tensor(ext, dst), chunk((0,) * len(ext), ext, src)
+        return 8 * math.prod(ext), lambda: lib.imd_permute_chunk(D, c, X, Y, None)
+
+    cases = {"device-to-device copy": (nbytes, lambda: cuda.rt.cudaMemcpy(Y, X, nbytes, 3)),
+             "same order": perm((nbytes // 8,), (1,), (1,)),
+             "matrix transpose": perm((n2, n2), (n2, 1), (1, n2)),
+             "reversed 3 modes": perm((n3, n3, n3), (n3 * n3, n3, 1), (1, n3, n3 * n3))}
+    ref = None
+    for name, (b, f) in cases.items():
+        rate = b / bench(f) / 1e9
+        ref = ref or rate
+        print(f"{name:24s} {b / 1e9:5.2f} GB  {rate:7.1f} GB/s moved  {rate / ref:5.2f} of the copy")
+    cuda.free_all()
+
+
+if __name__ == "__main__":
+    if "--time" in sys.argv:
+        timing()
+    else:
+        sys.exit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
