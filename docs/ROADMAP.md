@@ -1,10 +1,135 @@
-# immerdink roadmap (priorities set by Eric, 2026-10-03)
+# immerdink roadmap
 
-Where v1 stands, what comes next, and what each item addresses. **Proposed** ordering;
-Eric reorders/approves before anything starts. Sizes: S ≈ a day of agent work, M ≈ a
-milestone like M2/M3, L ≈ multi-milestone or research.
+Priorities set by Eric, 2026-12-16. They replace the order of 2026-10-03, whose items are kept
+under "Earlier phases" because other documents refer to them by number.
 
-## Where we are (dev, DESIGN v1.3)
+immerdink contracts double-precision (FP64) tensors on GPUs. Its default mode, *emulation*,
+encodes each value as several small integers (*residues*), multiplies those on the GPU's fast
+INT8 units, and rebuilds the FP64 result. Encoding an operand is called *packing*, and the
+encoded copy is a *pack*. *Native* mode uses the GPU's own FP64 units instead.
+
+Other terms used below:
+
+- **dev**: the integration branch. Each track has a *feature branch* that merges into it.
+- **Hopper**: NVIDIA's H100 and H200 (compiler target sm_90). The RTX 4090 is sm_89, the B200
+  sm_100, the RTX PRO 6000 Blackwell sm_120.
+- **API number**: `IMD_HOST_API_VERSION`, how new the library is. A *feature macro* says that one
+  specific capability exists.
+- **ehrenfest2**: the first application that uses immerdink. It builds against a published tag,
+  its *pin*: `ehrenfest-pin-20261211-89` (commit `c2ae13a`, API 24).
+
+## Tracks
+
+Five tracks run in parallel, each with its own feature branch and GitHub milestone.
+
+| Track | Problem | Feature branch | Milestone | Done when |
+|---|---|---|---|---|
+| **P** Pieces | During packing, an operand's FP64 data and its pack must both fit on the GPU | `pack/82-pieces` (#83) | Packing in pieces | A pack filled from pieces equals a whole pack byte for byte; tests pass on Hopper; a C example runs; #83 is in dev |
+| **N** Native FP64 | The fast native mode, `IMD_HWGEMM`, is outside dev | `native/75-fp64` (#76) | Native FP64 | The opt-in mode is in dev; each tracked case reaches 0.97 of cuTENSOR's best plan or has a named limiter |
+| **T** Per-GPU tuning | No card has a definition of "finished"; B200 work is outside dev | `b200/109` (#110), `perf/23-user-tables` (#121) | Architecture Support | Hopper passes the test below; B200 support is in dev and its run kit is rehearsed |
+| **X** Generic GPUs | Untuned NVIDIA cards borrow another card's settings; there is no AMD or Intel route | new: `portable/generic-gpu` | Generic GPU support | Untuned cards choose settings from queried properties; a go/no-go on one non-NVIDIA card is recorded |
+| **S** Streams | Permuting FP64 data is private to track N; nothing promises that a pack can be moved | new: `stream/tools` | Streaming pack tools | Moved packs give identical results; a public permute is in dev, or Eric has stopped it |
+
+Decided 2026-12-16:
+
+- The pin goes into dev first. It changes the layout of `imd_options_t`, so every caller must
+  recompile.
+- The first use of pieces is encoding host data as it arrives. For the memory-bound ladder case of
+  #82, smaller ordinary tiles are modeled as better.
+- Pieces may merge after a correctness run on Hopper, and B200 support before any B200 run. Timing
+  follows later. New B200 kernels stay off by default.
+- "Packing over streams" means data arriving in blocks. The caller owns transfers and CUDA streams.
+
+**When a card is finished (track T, proposed).** All four hold:
+
+1. All tests and the reference output hashes pass.
+2. Hopper passes the gate of #14 against the GEMMul8 emulator: geometric mean at least 1.0, and no
+   case below 0.9 after adding its measured spread, with `s_batch` reported separately. On other
+   cards, no default is more than 3 % slower than what it replaced.
+3. Time predictions for calls of 1 ms or more are within 5 % (median) and 15 % (90th percentile),
+   or the table is marked approximate.
+4. `SUPPORT.md` names what limits the worst shapes.
+
+After that, a new tuning idea needs a written prediction of at least 3 % on two standard shapes,
+and gets one cluster job.
+
+## Work items
+
+Resource: **4090** = the one local GPU, **cluster** = H100/H200, **—** = no GPU.
+
+| Item | Work | Needs | Resource |
+|---|---|---|---|
+| **N1** | **Merge the native base into dev**: the pin, through #76. It also brings contracting a pack without its FP64 data | — | 4090 |
+| **P1** | Problem statement in `NOTES-82.md`: first use, when packing each block separately is enough, which row orders can be cut; call shape confirmed with ehrenfest2 | — | — |
+| **P2** | Merge #124 into `pack/82-pieces`, then dev after N1; add a feature macro; give every kernel a unique index | N1 | — |
+| **P3** | Full 4090 suite, TLA+ models, and proof that calls without packs compile to the same kernels as in dev | P2 | 4090 |
+| **P4** | Correctness on one Hopper card, then **merge #83 into dev** | P3 | cluster |
+| **P5** | C example shaped like ehrenfest2's calls, with a short guide | P1, P2 | 4090 |
+| **P6** | Time pieces on Hopper; update the piece-size advice | P4 | cluster |
+| **N2** | Finish #123 (missing kernel check, H100 table entries), correctness on Hopper, **merge** | N1 | 4090, cluster |
+| **N3** | Final comparison with cuTENSOR | N2 | cluster |
+| **N4** | Fit native time rates; per-case table with limiters | N3 | — |
+| **N5** | One bounded speed pass on long shapes; does not hold the milestone open | N3 | 4090, cluster |
+| **T1** | **Merge B200 support into dev** (#110) | N1; P4 preferred | 4090 |
+| **T2** | **Merge user-made time tables** (#121) | N1 | 4090 |
+| **T3** | Close out the RTX PRO 6000 table (#24, #108) | N1 | — |
+| **T4** | Confirm Hopper; update `SUPPORT.md` | T1, T2 | cluster |
+| **T5** | Finish and rehearse the B200 run kit (#122); freeze its predictions | T1 to freeze | 4090 |
+| **X1** | Review #79 (RTX 3090 rows) | — | — |
+| **X2** | Design study: what depends on CUDA; payoff per card from primary sources; HIP, SYCL or a thin own layer; alternatives to CUTLASS; go/no-go criteria | — | — |
+| **X3** | Choose settings from queried properties on untuned NVIDIA cards | X1, T1, T2 | 4090 |
+| **X4** | Go/no-go, naming one card and how to reach it | X2 | Eric |
+| **X5** | If go: extract the thin device layer; tuned kernels must not change | X4, P4, N2 | 4090 |
+| **X6** | If go: one prototype on that card, checked bit for bit | X5 | that card |
+| **S1** | Design note: which tools are public, and who calls each | — | — |
+| **S2** | Promise and test that a pack can be copied to the host and back | S1 | 4090 |
+| **S3** | Design the public FP64 permute, and estimate when it beats encoding directly | S1 | — |
+| **S4** | Build it as a thin entry over track N's copy kernels | S3, N2 | 4090 |
+
+Later, not scheduled: one B200 run when access exists; automatic choice between native and
+emulated; a faster rebuild step (#117); D3 and the other open items under "Earlier phases".
+
+## Order of work
+
+Start an item as soon as its own needs are met. The waves only show what can overlap.
+
+| Wave | In parallel |
+|---|---|
+| **1. Now** | N1; P1; X1, X2; S1; preparation of T5 |
+| **2. Common base** | P2, then P3 and P5; N2; T2, T3; preparation of T1; S2, S3 |
+| **3. Land** | Shared correctness run, then P4, T1 and N2; T5; X4 |
+| **4. Measure once** | Shared timing run (P6, N3, T4); meanwhile X3, S4, and X5 if approved |
+| **5. Close** | N4 and milestone closing, then N5 and X6 |
+
+**Merge order into dev:** N1, P, then T2, T1 and N2 as they become ready, then X and S.
+
+**Shared numbers.** N1 keeps API 24, because it is exactly the pin. After that, branches do not
+reserve numbers: whoever merges takes one more than the highest number in dev or any published
+tag, starting at 25. Kernel indices, time-table mark bits and `DESIGN.md` version labels are also
+assigned at merge. Every new capability gets a feature macro, because a higher number does not
+prove that a function exists.
+
+**Shared hardware.** One job at a time on the local GPU, merge gates first. Cluster work goes into
+two shared runs: correctness (P4, N2), then timing on one frozen dev commit with predictions
+written first (N3, T4, P6).
+
+**A feature branch merges into dev** at each finished step, when:
+
+1. current dev is merged in;
+2. the full 4090 suite and host tests pass, and the sm_90 build has no warnings;
+3. default results are bit-identical, and new features are opt-in;
+4. code that runs on Hopper has passed a correctness run there, or its sm_90 machine code is
+   unchanged;
+5. numbers and macros follow the rule above, and the PR states any compatibility break;
+6. Eric approves.
+
+The other active branches then merge dev before new work.
+
+**When a track stalls,** the others continue unless the table lists a dependency. A branch that
+misses a shared run takes the next one. Without cluster access, P and N2 hold at their merge gate.
+Without B200, AMD or Intel access, T closes at "ready" and X closes after X3 and X4.
+
+## Where v1 stood (2026-10, DESIGN v1.3)
 
 - **Done:** spec (TLA+ 191 models, Apalache 20, params certificates, bit-exact oracle),
   Lean blueprint/proofs, M0–M5, v1.2 (plan-time GEMM parameters, thread rules, K0 on
@@ -27,6 +152,11 @@ milestone like M2/M3, L ≈ multi-milestone or research.
 - **General kernel, not CC-specific**; CC/ehrenfest shapes are test context only.
 
 ---
+
+# Earlier phases (2026-10-03)
+
+Item numbers here (A1, B2, ...) are the ones `DESIGN.md` and the notes refer to. Sizes: S ≈ a day
+of agent work, M ≈ a milestone like M2/M3, L ≈ multi-milestone or research.
 
 ## Phase A — Kernel performance (near term)
 
@@ -69,7 +199,7 @@ milestone like M2/M3, L ≈ multi-milestone or research.
 
 | # | Item | Addresses | Size | Your decision |
 |---|---|---|---|---|
-| E1 | **Hopper/Blackwell back ends** (CUTLASS 3.x / wgmma) | server GPUs; where emulation actually beats native FP64 | L | needs H100/B200 access |
+| E1 | **Hopper/Blackwell back ends** (CUTLASS 3.x / wgmma) — Hopper is in dev; continued as track T | server GPUs; where emulation actually beats native FP64 | L | needs H100/B200 access |
 
 ## Phase F — Verification and write-up
 
@@ -82,20 +212,4 @@ milestone like M2/M3, L ≈ multi-milestone or research.
 
 Internal tiling / out-of-core, host↔device transfers, immerdink-owned CUDA graphs or
 streams, multi-GPU orchestration, a workspace-budget option (g + the host query API
-instead), a native-FP64 TBLIS path (native FP64 is out of scope; cuTENSOR covers it), the
-K1 two-launch split (measured slower; kept in the spec only), the pinned-host K0 copy.
-
-## Priorities (Eric, 2026-10-03)
-
-Focus: **straight performance and capabilities.** Software-engineering items are parked
-until the repo matures.
-
-1. **Now:** A1 small-problem overhead, A2 K4 overlap, A4 leftovers; then A3 tile selection (all done).
-2. **Next:** D1 packed-operand reuse, D4 fused variants.
-3. **Then:** D3 packed symmetric contractions, once performance is clean (high interest,
-   not to be rushed).
-4. **Medium:** B2 performance model (designed to be called directly from ehrenfest, so
-   ehrenfest needs no model of its own), B1 Python bindings.
-5. **After Ozaki-II is polished:** C1 adaptive precision.
-6. **Parked:** B3 CI, B4 packaging, F1 test gaps, F2 paper track, D2 complex, E1
-   Hopper/Blackwell (needs hardware).
+instead), the K1 two-launch split (measured slower; kept in the spec only), the pinned-host K0 copy.
