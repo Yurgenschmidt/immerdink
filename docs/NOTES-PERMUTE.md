@@ -146,7 +146,8 @@ The worst case for (a) is data produced strictly along the contracted index: sta
 tensor, and the peak is (8 + N) E, the same as without chunks. If the *host* holds the whole tensor,
 neither is needed: it can send the chunks by rows instead, through a strided copy.
 
-**Recommendation.** Use (a) where rows arrive in groups; it needs only the two existing calls. Choose
+**Recommendation.** Use (a) where rows arrive in groups; it needs only the two existing calls
+(`tests/stream_permute_example.c`; `docs/NOTES-82.md`, "Chunks that are not complete rows"). Choose
 chunks by rows where the host holds the tensor. Do not build (b) until a caller has data that arrives
 only along the contracted index, is too large for staging, and can be sent twice.
 

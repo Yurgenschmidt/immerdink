@@ -121,6 +121,7 @@ This is the main use: an operand sits in host memory, or arrives block by block.
 | mistake | protection |
 |---|---|
 | the next block is copied into an FP64 buffer before its piece has finished | the wait for `encoded[s]` |
+| a chunk of a staging block never arrives ("Chunks that are not complete rows") | the NaN fill before each group |
 | a contraction runs while pieces of the same pack are still running | same stream, or an event after the last piece |
 | `begin` and a piece are both forgotten on a refill: the old rows stay | always `begin`; Python's `PackedBuffer` refuses this once the old pack was contracted |
 | a wrong block of the right shape, or the wrong pack of equal shape | the caller's bookkeeping; the library cannot see it |
@@ -129,6 +130,33 @@ This is the main use: an operand sits in host memory, or arrives block by block.
 A forgotten piece after a proper `begin` is safe: its outputs are NaN.
 
 **Debug aid.** Fill the FP64 buffer with NaN (bytes 0xFF) directly after each piece, **on the piece's stream**, and record `encoded[s]` after the fill. A piece that reads its buffer before the new block has arrived then gives NaN instead of old values. On the copy stream, the fill could overtake the piece and cause the error it should find. It does not find a copy that comes too early; the check in "Finding a broken order" does.
+
+### Chunks that are not complete rows
+
+A row can be encoded only once all of it is there, because its scale comes from its largest element. So the path depends on how the data arrives. Below, E is the number of elements, N the bytes per element of the pack, and a *staging block* is an FP64 buffer on the GPU that holds complete rows.
+
+| the data arrives as | path | GPU memory while filling, plus small chunk buffers |
+|---|---|---|
+| complete rows, in any index order | `imd_pack_piece` on the chunk itself: it transposes while it encodes | N E |
+| parts of rows (a contracted index is cut), but one group of rows is complete before the next starts; p groups | `imd_permute_chunk` (experimental, `docs/NOTES-PERMUTE.md`) puts each chunk in its place in a staging block; `imd_pack_piece` encodes the block; the next group reuses it | N E + 8 E / p |
+| parts of every row until the end | the second path with p = 1: staging is the whole tensor | N E + 8 E |
+
+If the host holds the whole tensor, it can choose the order of sending, so that the first or second path applies.
+
+The second path, with the chunk buffers handled as in "The pattern" above:
+
+    imd_pack_begin(..., work)
+    for each group of rows:
+        work:  fill the staging block with NaN (bytes 0xFF)
+        for each chunk:   copy:  copy it into a chunk buffer;   work:  imd_permute_chunk(staging block, chunk)
+        work:  imd_pack_piece(staging block)
+    imd_contract_packed(data = NULL, ..., work)
+
+- **The NaN fill is needed, not a debug aid.** The staging block still holds the previous group. Without the fill, a chunk that never arrives leaves old numbers in its rows, and the result is wrong but finite. With it, exactly the outputs of those rows are NaN. Python's `PackedBuffer` record cannot see such a hole: it counts pieces, not chunks.
+- One stream (`work`) for the fill, the permutes and the encoding needs no events for the staging block.
+- One staging block is enough. On an RTX 4090 (2.1 GB, N = 8, 16 groups of 4 chunks, pinned memory) the copies alone took 103.2 to 104.7 ms and the whole stream 103.4 to 105.2 ms; the GPU work alone takes 12.6 ms. A second staging block, encoded on a stream of its own, gained nothing.
+- The staging block should have the contracted indices contiguous, in the pack's order: that is the fast layout for the encoder.
+- `tests/stream_permute_example.c` is a complete C program for the first two paths.
 
 ## Advice for callers
 

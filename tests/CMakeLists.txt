@@ -283,6 +283,12 @@ add_executable(stream_encode_example stream_encode_example.c)
 target_link_libraries(stream_encode_example PRIVATE immerdink CUDA::cudart imd_warnings)
 add_test(NAME stream_encode_example COMMAND stream_encode_example)
 set_tests_properties(stream_encode_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+# The same with chunks that cut a contracted index: permuted into complete rows, then encoded ("Chunks that are not
+# complete rows"); and complete rows in another index order, encoded directly. --time as above.
+add_executable(stream_permute_example stream_permute_example.c)
+target_link_libraries(stream_permute_example PRIVATE immerdink CUDA::cudart imd_warnings)
+add_test(NAME stream_permute_example COMMAND stream_permute_example)
+set_tests_properties(stream_permute_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
 # DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers. A case that does not fit the
 # card's free memory is skipped and counted (all of them fit 80 GB; two shapes fit 24 GB); skipped as a test only when no large case fits.

@@ -9,6 +9,7 @@ copies bits. Whole buffers are compared, so a write outside the chunk's place is
 """
 
 import ctypes as C
+import dataclasses
 import itertools
 import math
 import os
@@ -18,7 +19,8 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_python_device import Cuda  # noqa: E402
+from test_python_device import Cuda, same_bits  # noqa: E402  (puts python/ on the path)
+import immerdink as imd  # noqa: E402
 
 OK, INVALID, NOT_SUPPORTED, ALIASING, MISALIGNED = 0, 1, 2, 3, 5
 I64P = C.POINTER(C.c_int64)
@@ -215,6 +217,109 @@ def test_streamed(lib, cuda):
     assert np.array_equal(got, want)
     for e in ev:
         cuda.rt.cudaEventDestroy(e)
+    for s in (copy, work):
+        cuda.rt.cudaStreamDestroy(s)
+
+
+@pytest.mark.parametrize("N", [8, 14])
+def test_streamed_encode(lib, cuda, N):
+    """Chunks that cut the contracted indices (docs/NOTES-82.md, "Chunks that are not complete rows"):
+    V(a c b d) stays on the host and arrives in groups of b. The chunks of a group cut a, c and d at
+    random, in random index orders. They are permuted into one staging block of complete rows, which is
+    then encoded and reused. V t2 -> R from the pack alone has the bits of the ordinary call. One chunk
+    left out makes exactly the outputs of its rows NaN. Groups in a random index order that hold complete
+    rows need no staging."""
+    rng = np.random.default_rng(N)
+    spec, ext, nb = "acbd,ijcd->abij", dict(a=24, b=45, c=20, d=33, i=5, j=7), 6
+    V, T2 = (rng.standard_normal([ext[x] for x in lab]) * np.exp2(rng.integers(-30, 30, [ext[x] for x in lab]))
+             for lab in ("acbd", "ijcd"))
+    lay = [imd.Layout([ext[x] for x in lab]) for lab in ("acbd", "ijcd", "abij")]
+    ps = imd.pack_spec(spec, *lay, operand=0, N=N)
+    ps = dataclasses.replace(ps, rows=(ord("a"), ord("b")))      # b slowest: a group of b is a run of rows
+    pk = imd.Pack(ps)
+    na, nc, nd = ext["a"], ext["c"], ext["d"]
+    P, t2, R = cuda.malloc(pk.pack_bytes), cuda.malloc(T2.nbytes), cuda.malloc(8 * math.prod(lay[2].shape))
+    cuda.upload(t2, T2)
+    T, C_ = imd.DeviceArray(t2, lay[1].shape), imd.DeviceArray(R, lay[2].shape)
+    copy, work = cuda.stream(), cuda.stream()
+    group_bytes = 8 * na * nc * nb * nd
+    bufs, staging = [cuda.malloc(group_bytes) for _ in range(2)], cuda.malloc(group_bytes)
+    ws = (cuda.malloc(pk.workspace_bytes), pk.workspace_bytes)
+    used, keep = [], []
+
+    def down():
+        cuda.sync()
+        out = np.empty(lay[2].shape)
+        cuda.download(out, R)
+        return out
+
+    def arrive(box):
+        """Send a box of V in a random dense index order; its buffer and element strides."""
+        x = bufs[len(used) % 2]
+        ce = [s.stop - s.start for s in box]
+        st = strides(rng, ce, plain=True)
+        block = np.empty(math.prod(ce))
+        view(block, 0, ce, st)[...] = V[box]
+        keep.append(block)
+        if len(used) >= 2:
+            cuda.after(copy, work)              # the buffer is free once its last chunk has been read
+        used.append(x)
+        cuda.upload_async(x, block, copy)
+        cuda.after(work, copy)
+        return x, ce, st
+
+    def fill(out, skip=None):
+        """skip: (group, chunk) that never arrives. Returns the (a, b) ranges of that chunk."""
+        hole = None
+        pk.begin(out, stream=work)
+        for g, b0 in enumerate(range(0, ext["b"], nb)):
+            n = min(nb, ext["b"] - b0)
+            se, ss = (na, nc, n, nd), (n * nc * nd, nd, nc * nd, 1)          # staging (a b c d), d contiguous
+            cuda.memset_async(staging, 0xFF, group_bytes, work)
+            boxes = list(itertools.product([(0, 10), (10, na - 10)], [(0, 7), (7, 9), (16, nc - 16)], [(0, 20), (20, nd - 20)]))
+            rng.shuffle(boxes)
+            for m, ((a, ea), (c, ec), (d, ed)) in enumerate(boxes):
+                if (g, m) == skip:
+                    hole = slice(a, a + ea), slice(b0, b0 + n)
+                    continue
+                x, ce, st = arrive((slice(a, a + ea), slice(c, c + ec), slice(b0, b0 + n), slice(d, d + ed)))
+                assert lib.imd_permute_chunk(tensor(se, ss), chunk((a, c, 0, d), ce, st), x, staging, work) == OK
+            pk.pack_piece(imd.DeviceArray(staging, se, ss), out, (0, 0, b0, 0), workspace=ws, stream=work)
+        return hole
+
+    def fill_direct(out):
+        pk.begin(out, stream=work)
+        for b0 in range(0, ext["b"], nb):
+            x, ce, st = arrive((slice(0, na), slice(0, nc), slice(b0, min(b0 + nb, ext["b"])), slice(0, nd)))
+            pk.pack_piece(imd.DeviceArray(x, ce, st), out, (0, 0, b0, 0), workspace=ws, stream=work)
+
+    with imd.Plan(spec, *lay, N=N, packs=(pk, None)) as plan:
+        W = (cuda.malloc(plan.workspace_bytes), plan.workspace_bytes)
+        buf = imd.PackedBuffer((P, pk.pack_bytes))
+
+        def contract():
+            plan.contract(None, T, C_, workspace=W, packed=(buf, None), stream=work)
+            return down()
+
+        fill(buf)
+        got = contract()
+        hole = fill(buf, skip=(2, 5))           # the record sees complete pieces: only the NaN shows the hole
+        holes = contract()
+        fill_direct(buf)
+        direct = contract()
+    v = cuda.malloc(V.nbytes)
+    cuda.upload(v, V)
+    with imd.Plan(spec, *lay, N=N) as plan:     # the ordinary call, with all of V in GPU memory
+        plan.contract(imd.DeviceArray(v, V.shape), T, C_,
+                      workspace=(cuda.malloc(plan.workspace_bytes), plan.workspace_bytes))
+    want = down()
+    assert np.isfinite(want).all() and np.abs(want).max() > 0
+    same_bits(got.ravel(), want.ravel(), "through the staging block")
+    same_bits(direct.ravel(), want.ravel(), "complete rows, encoded directly")
+    gone = np.zeros(lay[2].shape, bool)
+    gone[hole] = True
+    assert 0 < gone.sum() < gone.size and np.isnan(holes[gone]).all(), "an output of the missing chunk is not NaN"
+    same_bits(holes[~gone], want[~gone], "the other outputs")
     for s in (copy, work):
         cuda.rt.cudaStreamDestroy(s)
 

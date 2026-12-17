@@ -10,52 +10,7 @@
  *   stream_encode_example --time   timing only: copy alone, encode alone, streamed (about 5 GB of GPU memory)
  *
  * A debug aid is on in the check: after each piece its FP64 buffer is filled with NaN, on the encode stream. */
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-
-#include <cuda_runtime_api.h>
-
-#include "immerdink/immerdink.h"
-
-#define CU(call) check_cuda((call), #call, __LINE__)
-#define IMD(call) check_imd((call), #call, __LINE__)
-
-static void check_cuda(cudaError_t e, const char* what, int line) {
-  if (e == cudaSuccess) return;
-  fprintf(stderr, "line %d: %s: %s\n", line, what, cudaGetErrorString(e));
-  exit(1);
-}
-static void check_imd(imd_status_t s, const char* what, int line) {
-  if (s == IMD_STATUS_SUCCESS) return;
-  fprintf(stderr, "line %d: %s: %s\n", line, what, imd_status_string(s));
-  exit(1);
-}
-static void* dev(size_t bytes) {
-  void* p = NULL;
-  CU(cudaMalloc(&p, bytes ? bytes : 1));
-  return p;
-}
-static void* host(size_t bytes) {
-  void* p = malloc(bytes);
-  if (!p) { fprintf(stderr, "no host memory\n"); exit(1); }
-  return p;
-}
-static double now_ms(void) {
-  struct timespec t;
-  timespec_get(&t, TIME_UTC);
-  return 1e3 * (double)t.tv_sec + 1e-6 * (double)t.tv_nsec;
-}
-/* Deterministic values over about 40 binades. */
-static void fill(double* x, int64_t n, uint64_t s) {
-  for (int64_t i = 0; i < n; ++i) {
-    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-    const double scale = (double)(1ull << (s >> 59)) * ((s & 1) ? 1.0 : 0x1p-20);
-    x[i] = ((double)(int64_t)s * 0x1p-63) * scale;
-  }
-}
+#include "stream_example.h"
 
 typedef struct {
   imd_pack_t pack;
@@ -175,51 +130,10 @@ int main(int argc, char** argv) {
       }
     CU(cudaFreeHost(Xp));
   } else {
-    const size_t t_bytes = (size_t)(nc * nj) * sizeof(double), r_bytes = (size_t)(nb * na * nj) * sizeof(double);
-    const imd_options_t opt = {.struct_size = sizeof opt, .num_moduli = N, .rounding = IMD_RN, .mode = IMD_EMULATE};
-    double *T = host(t_bytes), *got = host(r_bytes), *want = host(r_bytes);
-    fill(T, nc * nj, 362436069ull);
-    double *dT = dev(t_bytes), *dR = dev(r_bytes);
-    CU(cudaMemcpy(dT, T, t_bytes, cudaMemcpyHostToDevice));
-
-    imd_plan_t plan = NULL;
-    IMD(imd_plan_create_packed(h, &tX, &tT, &tR, &opt, f.pack, NULL, &plan));
-    const imd_packing_t packing = {&desc, NULL};
-    size_t ws_bytes = 0;
-    IMD(imd_workspace_size_packed(&tX, &tT, &tR, &opt, &packing, &ws_bytes));
-    void* ws = dev(ws_bytes);
-    /* The contraction is on the encode stream, so it runs after begin and every piece. */
+    const problem_t p = {h, &tX, &tT, &tR, &desc};
     stream_fill(&f, X, STAGE | COPY | ENCODE | NAN_FILL);
-    const imd_operand_t opX = {NULL, f.packed, f.packed_bytes, f.pack}, opT = {dT, NULL, 0, NULL};
-    IMD(imd_contract_packed(plan, 1.0, &opX, &opT, 0.0, dR, ws, ws_bytes, f.enc));
-    CU(cudaStreamSynchronize(f.enc));
-    CU(cudaMemcpy(got, dR, r_bytes, cudaMemcpyDeviceToHost));
-    IMD(imd_plan_destroy(plan));
-    CU(cudaFree(ws));
-
-    /* The ordinary call, with all of X on the GPU. */
-    double* dX = dev(x_bytes);
-    CU(cudaMemcpy(dX, X, x_bytes, cudaMemcpyHostToDevice));
-    IMD(imd_plan_create(h, &tX, &tT, &tR, &opt, &plan));
-    IMD(imd_workspace_size(&tX, &tT, &tR, &opt, &ws_bytes));
-    ws = dev(ws_bytes);
-    IMD(imd_contract(plan, 1.0, dX, dT, 0.0, dR, ws, ws_bytes, f.enc));
-    CU(cudaStreamSynchronize(f.enc));
-    CU(cudaMemcpy(want, dR, r_bytes, cudaMemcpyDeviceToHost));
-    IMD(imd_plan_destroy(plan));
-    CU(cudaFree(ws));
-    CU(cudaFree(dX));
-
-    int64_t finite = 0;
-    for (int64_t i = 0; i < nb * na * nj; ++i) finite += want[i] - want[i] == 0.0 && want[i] != 0.0;
-    if (finite != nb * na * nj) rc = 1, fprintf(stderr, "FAIL: the reference has zero or non-finite outputs\n");
-    if (memcmp(got, want, r_bytes)) rc = 1, fprintf(stderr, "FAIL: the streamed result has other bits\n");
-    if (!rc) printf("OK: %lld outputs, bit-identical\n", (long long)(nb * na * nj));
-    CU(cudaFree(dT));
-    CU(cudaFree(dR));
-    free(T);
-    free(got);
-    free(want);
+    /* The contraction is on the encode stream, so it runs after begin and every piece. */
+    rc = check_pack(&p, f.pack, f.packed, f.packed_bytes, X, f.enc);
   }
 
   for (int s = 0; s < 2; ++s) {
