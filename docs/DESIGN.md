@@ -102,6 +102,13 @@ before) is now the optional key `warm.kl_drop` (§6c.9), so a hand-built `imd_pe
 zero `param`.
 The change lists are at the end.
 v1.20 (§6h, issue 18, docs/NOTES-18.md) adds the device class, the table-set selection rule and the plan status on host API 14: what the library knows about the GPU it runs on, which fitted constants it uses for it, and whether it can run there at all. No semantic, layout, launch, pack-format or TLA+ change; results are bit-identical on every card that runs. Changed text is marked **[v1.20]**.
+v1.21 (§6i, issue #75, docs/NOTES-HWGEMM.md) specifies a hardware-GEMM mode, `IMD_HWGEMM` (FP64 tensor cores first), at the design
+stage: per-operand in-place or packed operand access, optional k-slabs, the `store_out` epilogue, its accuracy and
+reproducibility contract, and the planning-API reporting ehrenfest needs (footprint, predicted time and FLOPs,
+error bound). Spec: `HwGemmPipeline` (new) and `IndexMap` (HWGEMM dispatch, in-place addressing, sizing, limits).
+Not implemented yet: no library, API or layout change until §6i's gates pass. Changed text is marked **[v1.21]**.
+
+v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is **designed and not implemented**: the specification and the oracle have it, the library does not; marked **[v1.24, not implemented]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -841,7 +848,8 @@ v1.2 keeps the one-launch K1.
   keeps runs `compute-sanitizer --tool initcheck` clean.
 
 Properties checked by **[spec: Pipeline]**:
-- **Exactly once.** Every C element is written exactly once, by K5, after all N planes are
+- **Exactly once.** Every C element is written exactly once, by K5 (with a packed operand,
+  `k5_nan` may then overwrite flagged ones: §6b.12), after all N planes are
   final (each plane is tagged with the K positions folded in: `PlanesFinalAtCRT`).
 - **No stale reads.**
   - No buffer is read before it is written for the current group or chunk (the scatter
@@ -958,6 +966,9 @@ Properties checked by **[spec: Pipeline]**:
   `mode = DIRECT`.
 - K-empty → DIRECT is **documented dispatch by descriptor**, not a hidden switch.
 - No cuTENSOR/cuBLAS runtime dependency.
+- **[v1.21]** DIRECT stays the sequential, canonical-order reference. The tensor-core native
+  path is a separate mode, `IMD_HWGEMM` (§6i); K-empty contractions dispatch DIRECT in every
+  mode.
 
 ---
 
@@ -2166,7 +2177,7 @@ never read it. k = 0 or b·r = 0: a valid pack of 0 bytes (`imd_pack` does nothi
 ```
 region  bytes                      contents
 sig     2·b·r                      int16 σ of row (λ, ρ) at index λ·r + ρ
-flag    1·b·r                      u8 non-finite flag, same index
+flag    1·b·r                      u8 non-finite flag, same index (0 or 1; 2: §6b.12)
 res     N·b·r·k̂ + (⌈r⌉₁₆ − r)·k̂    int8 residue of plane l ∈ [0, N), batch λ, row ρ, k̄:
                                    offset l·b·r·k̂ + (λ·r + ρ)·k̂ + k̄
                                    k̄ ∈ [k, k̂): 0;  the last (⌈r⌉₁₆ − r)·k̂ bytes ("tail"): 0
@@ -2288,7 +2299,7 @@ imd_status_t imd_plan_create_packed(imd_handle_t, const imd_tensor_t* A,
                                     imd_plan_t*);        /* NULL pack: that operand in-line */
 
 typedef struct {
-  const double* data;          /* the FP64 operand (always: K5's native path, DIRECT)     */
+  const double* data;          /* the FP64 operand; [v1.24] NULL: §6b.12                  */
   const void*   packed;        /* imd_pack's output, or NULL when the plan packs in-line   */
   size_t        packed_bytes;
   imd_pack_t    pack;          /* a handle whose key equals the plan's slot key, or NULL   */
@@ -2320,7 +2331,8 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
      iff the plan packs it, and then `pack` non-NULL with a key equal to the plan's slot
      key, else PACK_MISMATCH (host-only compare of O(rank) words);
   2. §6's null rule with `data` for A and B, plus `packed` when α ≠ 0, k ≠ 0, the dispatch
-     is EMULATE and `pack_bytes > 0` → INVALID_VALUE;
+     is EMULATE and `pack_bytes > 0` → INVALID_VALUE. **[v1.24]** `data` of a
+     packed operand may be NULL when the plan's mode is EMULATE (§6b.12);
   3. an empty output → SUCCESS, nothing touched;
   4. ALIASING: C ∩ any of A.data, B.data, A.packed, B.packed; ws ∩ any of those or C
      (byte intervals as §5 row 6; a packed buffer's interval is `[packed, packed +
@@ -2338,7 +2350,7 @@ imd_status_t imd_contract_packed(imd_plan_t, double alpha, const imd_operand_t* 
   vectors: K5's native path reads X through them.
 - **KF / fused paths**: the plan-time choice is unchanged in form; KF (and D4's fused
   variants) scale and pack only the in-line operand. With both operands packed no scale or
-  pack kernel runs: K0 (generate mode), K4, K5.
+  pack kernel runs: K0 (generate mode), K4, K5, `k5_nan` (§6b.12).
 - **K4**: `k4_select` has the same inputs (m, n̂, k̂, b, N, g, SMs); a packed operand
   changes only K4's operand pointer and, in the B role, its batch stride (r·k̂). `k4_tune`
   times the plan's own parameters on its private temporary memory, as now.
@@ -2386,7 +2398,10 @@ descriptor (format 2), and the library cannot tell; the caller compares `format`
 - **The FP64 operand** must hold the values that were packed from the start of `imd_pack`
   until every contract using that pack has completed: K5's native path reads it for flagged
   outputs, and a result mixing two versions is neither contraction
-  (`neg_stream_writex_early`). If X changes, re-pack.
+  (`neg_stream_writex_early`). If X changes, re-pack. **[v1.24]** A contract
+  that gets `data = NULL` does not read it: X's memory is then free once `imd_pack`, or the
+  piece that read it, **and every contract that was given its address** have completed (§6b.12;
+  `pos_stream_drop_x`, `neg_stream_writex_early`).
 - **[v1.19] Re-packing in place** (precision phases, §6g; e.g. the same X at another N):
   - A packed buffer holds the pack of its **last** `imd_pack` only. Every contract that reads
     it must pass a handle whose key is that pack's key.
@@ -2420,7 +2435,8 @@ flagged outputs it equals the unpacked result in the pack's K order. Results do 
 on whether the pack was made by this or an earlier call, g, parts, chunking, K4
 configuration, `vec_mode` or KF. **[spec: PackedOperand SigmaEqual, WEqual, CEqual,
 EmulatedOrderFree over N ∈ {2, 3}, RN and TRUNC, both roles, g ∈ 1..N, one or two packed
-operands, non-finite inputs]**
+operands, non-finite inputs]** **[v1.24]** Without the FP64 data of a packed
+operand, flagged outputs are NaN and all others are unchanged (§6b.12).
 
 ### 6b.9 Implementation-phase spec items (done in v1.7)
 
@@ -2460,6 +2476,7 @@ operands, non-finite inputs]**
 4. **FP64 data required at contract** (recommended: bit-exact, flagged outputs need it;
    costs nothing unless an output is flagged) — or optional with a documented deviation
    (`data = NULL` ⇒ flagged outputs are NaN), which lets a caller drop X after packing.
+   **[v1.24] Superseded:** the second form is adopted for EMULATE plans (§6b.12).
 5. **Orders.** AUTO = X's stride order by default plus GIVEN and `imd_pack_desc_for`
    (recommended) — or GIVEN only, or AUTO only. With AUTO only, C writes in the B role and
    the partner's gather may be strided (§6b.2), and flagged outputs may differ from the
@@ -2553,7 +2570,7 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
   only, `fused` = 0 when both are packed; `fused_large` has no bit of a packed operand (also
   under the test hook). `kernel_launches` = (fused ? 1 : v + #in-line) + per group the
   in-line operands' packs (B: + the zero-rows launch) except group 1's after KF / KL +
-  gemm_launches + 1; both packed: v + gemm_launches + 1.
+  gemm_launches + 2; both packed: v + gemm_launches + 2 (K5 and, since v1.24, `k5_nan`: §6b.12).
 - **K4 on a pack**: the operand pointer of group g₀ is `res + g₀·b·r·k̂` with batch stride
   `r·k̂` (both roles; for A it equals the workspace's m·k̂), passed per call.
 - **imd_pack_t** holds a copy of X's descriptor (the position map; X's byte interval for
@@ -2568,6 +2585,158 @@ What §6b left to the implementation, as implemented (libimmerdink_host `src/hos
   2's INVALID_VALUE when it would be read, and allowed when it is not (α = 0, k = 0, DIRECT,
   an empty pack). Step 6's `packed_bytes < pack_bytes` applies to a non-NULL `packed`.
   Tested (tests/test_packed.py suite api).
+
+### 6b.12 Packing in pieces, and contracting without the FP64 data [v1.24]
+
+**State.** Implemented: "Contracting without the data" below, flag value 2 included. Not
+implemented yet: the new functions (`begin`, pieces and their host queries), so no library call
+writes a 2 today.
+
+**What and why.** `imd_pack` needs the whole FP64 operand X in GPU memory, and a contraction
+keeps needing it, because outputs that meet an Inf or NaN are recomputed from it. In the large
+coupled-cluster calls behind issue 82, FP64 operands are 24-49 % of the memory. This section
+removes both needs: X is encoded **piece** by piece, each from a small buffer, and the
+contraction runs from the packed bytes alone. The agreement with the caller is
+docs/NOTES-82.md. The packed format, the key and the existing functions do not change.
+
+Words used here: a **mode** is one dimension of a tensor and its **label** the index name; the
+**execution mode** is the plan option EMULATE or DIRECT (native FP64). A **row** is all
+contracted elements of one combination of kept indices; σ is its power-of-two scale and k̂ its
+stored length, k rounded up to 16 or 64. **K5** is the kernel that turns residues back into FP64
+outputs. An operand is **in-line** when the contraction encodes it itself, else **packed**.
+
+**Functions.** The header gets them when they are implemented.
+```c
+/* immerdink_host.h */
+typedef struct {
+  uint32_t struct_size;     /* sizeof(imd_piece_t) as the caller compiled it                 */
+  int32_t  rank;            /* the rank of the pack descriptor's tensor X                    */
+  const int64_t* start;     /* first index per mode of X                                     */
+  const int64_t* extent;    /* length per mode                                               */
+  const int64_t* stride;    /* elements, any sign: the piece's own FP64 buffer               */
+} imd_piece_t;
+enum { IMD_PIECE_OK = 0, IMD_PIECE_INVALID = 1, IMD_PIECE_CUTS_K = 2, IMD_PIECE_NOT_A_RUN = 3,
+       IMD_PIECE_PACK = 4 };  /* 4: the pack descriptor itself is refused; status says why   */
+typedef struct {
+  uint32_t struct_size;     /* in                                                            */
+  int32_t  status, reason;  /* as returned; IMD_PIECE_*                                      */
+  int32_t  mode;            /* CUTS_K, NOT_A_RUN: a mode that must be complete, else -1      */
+  int64_t  first_row, rows; /* the rows λ·r + ρ of the pack that the piece fills             */
+  uint64_t ws_bytes;        /* workspace of imd_pack_piece; 0 for an empty piece             */
+} imd_piece_layout_t;
+/* legal_start, legal_extent: NULL, or arrays of rank entries. For CUTS_K and NOT_A_RUN they get
+ * the smallest legal piece that contains the request; otherwise they are not written. */
+imd_status_t imd_pack_piece_layout(const imd_pack_desc_t*, const imd_piece_t*, imd_piece_layout_t* out,
+                                   int64_t* legal_start, int64_t* legal_extent);
+imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t*, const imd_piece_t*,   /* NULL: begin */
+                                         const imd_perf_request_t*, const imd_perf_calib_t*, imd_perf_t* out);
+/* immerdink.h */
+imd_status_t imd_pack_begin(imd_pack_t, void* packed, size_t packed_bytes, cudaStream_t);
+imd_status_t imd_pack_piece(imd_pack_t, const imd_piece_t*, const double* X, void* packed,
+                            size_t packed_bytes, void* ws, size_t ws_bytes, cudaStream_t);
+```
+
+**Which pieces are legal.** A piece contains every contracted index, because a row has one σ
+computed from the whole row. Its rows must be consecutive in the pack. List the kept labels in
+the pack's order, R then L, first fastest, without those of extent 1: the piece has complete
+labels, then at most one range, then single indices. The two statements are equivalent
+**[spec: PackPieces RuleIsRun]**. A refused piece comes with the smallest legal one around it
+**[spec: EncloseLeast]**. An empty piece is legal and does nothing. Modes that share a label
+must have the same range.
+
+**X needs one address per element.** X may never exist as a whole, so a piece is identified by
+its indices, while the key (§6b.2) compares only fused extents and strides. If two elements of X
+share an address, two different row orders can have equal keys. `imd_pack_begin`,
+`imd_pack_piece` and the query therefore apply C's stride rule (§5 row 4) to the descriptor,
+after merging repeated labels → INVALID_VALUE **[spec: KeyFixesRows]**. `imd_pack` does not need
+this and keeps accepting such tensors. The strides of a piece's own buffer are free.
+
+**One descriptor for the pack and the plan.** The plan must describe the operand with the same
+modes in the same order, with the same extents and strides, as the pack descriptor. The label
+numbers may differ: they are matched by mode position (§6b.11), one to one and with the same
+classes (kept, contracted, batch), so one pack of B serves both operands of
+V(a c b d) = B(a c Q) B(b d Q). The key contains no labels. With `imd_pack` that is harmless, because the addresses in X decide which
+element is which. Without X nothing does: pack X(a, b, k) with strides (1, 2, 4) in pieces, plan
+with X(b, a, k) and the same strides, and for equal extents of a and b the keys match while a and
+b are exchanged. **The library cannot detect this, and the result is a wrong finite number.**
+
+**`imd_pack_begin`** sets the flag of every row to 2 ("never packed") and zeros the bytes that
+belong to no row (alignment gaps and the tail). It is required before every fill, also a refill:
+without it a forgotten piece keeps the old rows with good flags **[spec: MissingMarked]**.
+Checks, in order: a NULL handle, or NULL `packed` with `pack_bytes > 0`, or X's strides →
+INVALID_VALUE; an empty pack → SUCCESS; MISALIGNED; `packed_bytes` → INSUFFICIENT_WORKSPACE.
+
+**`imd_pack_piece`** writes σ, the flag and all N planes, K padding included, of the piece's
+rows, and no other byte **[spec: OwnRowsOnly]**. `X` points to the first element of the piece.
+The orders of the labels, k̂ and the distance between planes (b·r·k̂) are those of the whole
+pack, never of the piece. Checks, in order:
+  1. a NULL `pack`, `piece` or array, `struct_size`, rank, X's strides → INVALID_VALUE;
+  2. the range, and §5 row 5 (int64 overflow) on the piece's merged strides and address span →
+     INVALID_VALUE;
+  3. an empty piece or pack → SUCCESS, nothing touched, whatever its other ranges are;
+  4. CUTS_K or NOT_A_RUN → NOT_SUPPORTED;
+  5. NULL `X`, `packed` or `ws` → INVALID_VALUE;
+  6. ALIASING: the piece's buffer, `ws` and the whole packed range, pairwise;
+  7. MISALIGNED (as `imd_pack`);
+  8. `packed_bytes` below the whole pack, or `ws_bytes` below the piece's → INSUFFICIENT_WORKSPACE.
+
+After `begin` and pieces that cover X, the packed bytes equal those of one `imd_pack` of X, for
+every order of the pieces and with repeats **[spec: CoveredIsPack; oracle: test (14)]**.
+
+**`struct_size`.** For the input struct: below the first version's size → INVALID_VALUE;
+non-zero bytes beyond the size the library knows → NOT_SUPPORTED. The output struct follows
+`imd_pack_layout_t`: the library writes the fields that fit and does not read the rest.
+
+**Contracting without the data.** `data = NULL` in `imd_operand_t` is allowed for a packed
+operand of a plan whose execution mode is EMULATE. Only these two facts decide it, not the
+extents, so an empty output changes nothing. It stays INVALID_VALUE for an in-line operand and in
+execution mode DIRECT, unless α = 0 or k = 0, where neither operand is read **[spec: IndexMap NoNullDeref]**.
+What an output of the emulated path becomes depends on the flags of its A row and B column, packed
+or in-line (mode DIRECT, α = 0 and k = 0 never read the flags, so a 2 changes nothing there):
+
+| flags of the two sides | both `data` given | a `data` is NULL |
+|---|---|---|
+| both 0 | emulated | emulated, the same bits |
+| a 1, no 2 | native path (§3.7) | NaN |
+| a 2 | NaN | NaN |
+
+NaN replaces the product: α and β then apply as usual, so the output is NaN. A 2 gives NaN even
+when the data is there: the native path could compute the value, but a forgotten piece must not
+go unnoticed. K5 only tests the flags for zero and is unchanged. Every emulated
+call with a packed operand therefore has one more small kernel after it, `k5_nan` (src/contract.cu):
+it reads the flags of all rows and writes NaN to the outputs of those that need it, flag 2 with the
+data, flags 1 and 2 without. Without the data K5 gets k = 0, so its native path reads nothing and
+leaves a placeholder for `k5_nan` to overwrite. Until the call has finished, C can hold such
+placeholders. Calls without packs run the same kernels as before. (Deciding inside K5 was tried: the
+compiler then orders its loads differently, and one variant became 35 % slower on an RTX 4090.) **[flags 0
+and 1: spec PackedOperand NoDataOutcome, NoMissingRead; Pipeline NoDataNotRead, CorrectPath. Flag
+2 without data: spec PackPieces Outcome. Flag 2 with data: oracle test (14). GPU against the oracle:
+`packed_nodata`, and `packed_nodata_k5set*` for the K5 kernels of H100 / H200]** A null pointer has no bytes in the
+ALIASING check, so C may use the memory X had **[spec: pos_nodata_reuse,
+neg_witness_reuse_tile]**.
+
+**Which calls may pass `data = NULL` [v1.24, host API 24].** Exactly a packed slot of a plan made with
+`IMD_EMULATE`, or any call with α = 0 or k = 0; DIRECT and HWGEMM plans read both operands. Elsewhere `data = NULL`
+with α ≠ 0 makes `imd_contract_packed` return INVALID_VALUE and touch nothing. A caller tests for this at compile time
+with `IMD_FEATURE_PACKED_NO_DATA` (immerdink.h) or `IMD_HOST_API_VERSION >= 24`. The agreement in short:
+- Flag byte of a row (`imd_pack_layout_t.flag`): 0 finite; 1 the row holds an Inf or NaN; 2 never packed (§6b.12
+  pieces; no library call writes it yet). Without the data, an output whose A row or B column has flag 1 or 2 is NaN;
+  with the data, flag 1 takes the native path and flag 2 is NaN. All other outputs have the same bits with and without
+  the data. A caller that must not see NaN reduces the flag bytes itself before the call.
+
+**What the caller orders** (by stream or event), in addition to §6b.7: filling a piece's buffer
+before the piece, and the piece before the buffer or its workspace is reused; `begin` before
+every piece of its fill; pieces that share a row one after the other; `begin` and every piece
+before any contraction that reads the pack; every earlier call on the packed buffer before the
+next `begin`, also the pieces of a fill that was given up. Pieces without a common row
+may run at the same time on several streams, each with its own workspace. Each of these edges is
+necessary, and with all of them no output is a wrong number **[spec: PackPieces OrderSpec
+NeverWrong, Outcome]**. `begin` protects against a forgotten piece, **not against a race**: a
+contraction that overlaps a piece can read old residues and then a new, good flag. The library
+does not detect that.
+
+The two device calls only launch kernels, as `imd_pack` does: no GPU allocation, no
+synchronization, and they can be captured in a CUDA graph (`begin` must be part of the replay).
 
 ## 6d. Python front end (ROADMAP B1) [v1.9]
 
@@ -2913,7 +3082,7 @@ fraction (below), `L2` = the calibration's `l2_bytes`. Only **in-line** operands
 | `K5 crt` | EMULATE | K5 | 1 | `N·b·m·n̂ + 3b(m+n) + 8bmn(1+β')` | `N·L32·b·m·n` limb operations | | |
 | `DIRECT` | DIRECT dispatch | DIRECT | 1 | `8b(mk + nk) + 8bmn(1+β')` | `2bmnk` FP64 flops | | |
 | `K5 beta-only` | SCALE dispatch or α = 0 | BETA | 1 | `8bmn(1+β')` | | | |
-| `call` | every non-NOOP call | CALL | 1 | `kernel_launches` | | | |
+| `call` | every non-NOOP call | CALL | 1 | `kernel_launches` (without `k5_nan`, §6b.12) | | | |
 | `pack prep` (imd_pack) | every non-empty pack | K0 | 1 | `8(r+k+b)` + the zeroed gaps and tail | | | |
 | `pack KL` (imd_pack) | every non-empty pack | KL | as KL with g = N, rows = pad = b·r, x the pack's one-operand view (`pack_exec`) | | | | |
 
@@ -3719,7 +3888,9 @@ enum { IMD_PERF_KERNEL_K0, IMD_PERF_KERNEL_KF16, IMD_PERF_KERNEL_KF4, IMD_PERF_K
        IMD_PERF_KERNEL_K4 = 10,             /* + IMD_K4_*                                   */
        IMD_PERF_KERNEL_K5 = 14,             /* + 4 (N - 2) + v, v: 0 E = 1, 1 E = 2, 2 E = 4,
                                                3 lambda-fastest                             */
-       IMD_PERF_KERNEL_COUNT = 90 };
+       IMD_PERF_KERNEL_HW_PACK = 90,        /* v16 §6i.5: hw_pack, hw_pack_rows,          */
+       IMD_PERF_KERNEL_HW_GEMM = 92,        /* + HwTile: hw_gemm_128x128 / _64x128 / _64x64 */
+       IMD_PERF_KERNEL_COUNT = 95 };
 typedef struct { int32_t resident, regs, smem_bytes, threads; } imd_perf_kernel_t;
 const char* imd_perf_kernel_name(int32_t kernel);   /* "k0", "kf16", ..., "k5_n14_e4", "k5b_n14" */
 enum { IMD_PERF_BAND_SMALL, IMD_PERF_BAND_MID, IMD_PERF_BAND_LARGE };  /* < 100 us, < 1 ms, >= */
@@ -4537,8 +4708,8 @@ contiguous run is encoded up to three times faster than a split one. This sectio
 
 **The calibration decides.** Five optional parameters form the class `sm90` (`IMD_PERF_CLASS_SM90` = 15). A calibration
 that has them is predicted with the H100 / H200 kernel rules and the formulas below. A calibration without them predicts
-exactly what it did before, bit for bit. The class is not counted in `IMD_PERF_CLASS_COUNT`; 12 to 14 are kept free for
-the hardware GEMM mode (issue 75).
+exactly what it did before, bit for bit. The class is not counted in `IMD_PERF_CLASS_COUNT`; 12 and 13 are
+the hardware GEMM mode's (§6i.5, issue 75) and 14 is kept for FP32.
 
 **Formulas** (S = the calibration's SM count, 132; a *wave* is one block of work on every SM, and a partly filled wave
 takes as long as a full one):
@@ -4580,12 +4751,12 @@ hold it.
 **API (host API 17).**
 - `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: with compute capability
   9.0 the table whose `gpu` is the card's name (the H100 table for "NVIDIA H100 80GB HBM3"), the H200 table for every
-  other 9.0 card; else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
+  other 9.0 card; with 12.0 the RTX PRO 6000 Blackwell table (below); else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
   calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
   differs) and `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
-  K0's few microseconds do not set it). Nothing is refused: a marked prediction is more useful to a planner than none.
+  K0's few microseconds do not set it; with any table also a phase in `uncalibrated_phases`, which has no rates, §6i.5). Nothing is refused: a marked prediction is more useful to a planner than none.
 - **Encode time for a given layout:** `imd_perf_predict_pack` of the operand with the strides in question, phase "pack
   KL"; inside a contraction, the phases "KL A" and "KL B" of `imd_perf_predict`.
 
@@ -4594,6 +4765,8 @@ are fitted to one H200 job. The `mma.sync` rates are those of the sm_90 tile tab
 fixed launch costs of CRT and short rows are the 4090's. K0, K1 + K2, DIRECT and the
 beta kernel were not measured: their rates are the 4090's, with memory and FP64 terms scaled by the data-sheet peaks. The
 occupancy entries are the 4090's too; only `kl8` and `kl4` matter here, and those are fixed by the kernels' launch bounds.
+The native FP64 mode (§6i) has no rates yet: the table gives only its tile rule (`hw_family = 90`) and the tensor cores' peak,
+67 TFLOPS (132 SMs · 256 flops per clock · 1.98 GHz), so its predictions are lower bounds.
 
 Calls of 1 ms or more, library with PRs 85 and 86, 17 calls in two runs: median error 3.3 %, 90th percentile 6.3 %, worst
 8.2 %. The target for a first table is 10 % and 25 %. Known limits:
@@ -4623,6 +4796,27 @@ worst 27.9 %, predictions 9 % short on average. The target for a first table is 
 - The GEMM of the rings and the large dimer QZ read takes 1.25 to 1.5 times its prediction in both layouts; the cause is
   not known (the clock was only recorded as a median over the whole call). Call times of these long calls also vary
   between repetitions (up to 84 % of the median on the contiguous dimer TZ ring), so their errors per call are uncertain.
+
+**The RTX PRO 6000 Blackwell table** (`src/host/calib/rtxpro6000_sm120.calib`, for "NVIDIA RTX PRO 6000 Blackwell Server
+Edition", compute capability 12.0, 188 SMs). The RTX PRO 6000 is a Blackwell card. An sm_120 build runs the same kernels
+as the RTX 4090 (sequence set 0, `mma.sync` K4, no `sm90` class), so this table has the 4090 table's form. It was made
+with the standard recalibration (§6c.2), not the Hopper-only fit above: the calibration and cache sweeps
+(`bench/sweep_calib.txt`, `bench/sweep_cache.txt`) on one card, fitted by `bench/perf_fit.py`; bands from the hold-out
+sweep (`bench/sweep_perf_validate.txt`, `bench/perf_validate.py --bands`). There is no power model (no sustained sweep),
+so SUSTAINED predicts as BURST. `peak_dram_bytes_per_s` is the data sheet's 1.597 TB/s; the INT8 and FP64 peaks are
+derived (the 4090's rates per SM and clock, times 188 SMs and 2430 MHz) and enter only the lower bounds. Hold-out,
+198 calls the fit has not seen, REPEAT:
+
+| measured call | calls | median \|err\| | 90th percentile | target (§6c.5) | the 4090 table on the same calls |
+|---|---|---|---|---|---|
+| ≥ 1 ms | 64 | 1.7 % | 6.2 % | 5 % / 15 % | 30.9 % / 38.4 % |
+| 100 µs – 1 ms | 65 | 3.5 % | 10.1 % | 10 % / 20 % | 25.6 % / 39.1 % |
+| < 100 µs | 70 | 7.1 % | 23.2 % | 15 % / 30 % | 8.7 % / 19.4 % |
+
+The 4090 table predicted the calls of 1 ms or more 1.31 times too long (median; 1.19 to 1.55). Every other 12.0 card
+(an RTX 5090, the Workstation Edition) gets this table too, marked `OTHER_CARD`. They run the same kernels, but they were
+not measured, so it is not known whether this table or the 4090 table predicts them better. Known limits: the clock was not
+locked (the card settled near 2360 MHz); the bands' cross-validated coverage at the 5 / 95 % quantiles is 81 %.
 
 **Tests.** `host_perf` checks the encode and GEMM phases against a transcription of this section on random shapes (both
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
@@ -5950,13 +6144,13 @@ its table set. `spec/devices.py` is the reference; `tests/test_devices.py` compa
 cards, injected registries, and kills eight mutants of the rule.
 
 **6h.3 Kernel code kind.** For every kernel on a fixed list (the 90 `IMD_PERF_KERNEL_*` ids, and
-`kExtraKernels` = 16 without an id: the K1 kernels, the instantiations for many index modes, and one instance of
+`kExtraKernels` (16 when written; 24 on the line with HWGEMM and `k5_nan`) without an id: the K1 kernels, the instantiations for many index modes, and one instance of
 each later kernel twin; `tests/check_kernel_sites.py` fails if the kernel name of a launch site is not listed)
 `imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
 (`imd_kernel_code_kind`, version = 10 major + minor): call failed `UNUSABLE`; `binary == ptx == device` `NATIVE`;
 `binary == ptx < device` with the same major `COMPATIBLE`; `binary != ptx`, `binary == device`, `ptx < device`
 `RECOMPILED` (the driver compiled PTX; measured: binary 89, ptx 80); anything else `UNUSABLE`.
-`kernels_checked` is 115, not 106: the five pack kernels are checked for two and for three pack words, and
+`kernels_checked` was 115, not 106, when written (it grows with `kExtraKernels`): the five pack kernels are checked for two and for three pack words, and
 each of the four K4 configurations for its store-mod and its add-mod kernel. `failing_kernel` is the
 `IMD_PERF_KERNEL_*` id, or `IMD_PERF_KERNEL_COUNT` + i for kernel i without an id (`extra_kernel_versions`).
 
@@ -5975,6 +6169,223 @@ calibration, which is per card (issue 23); for a borrowed table set the plan is 
 
 **6h.6 Limits.** At most `IMD_K4_CONFIG_COUNT` = 4 K4 configurations, each with launch parameters within
 `kK4BlobBytes` = 256 bytes. **Build.** `IMMERDINK_CUDA_ARCHS`, `IMMERDINK_EMBED_PTX` (CMakeLists.txt).
+
+### 6i. Hardware GEMM mode `IMD_HWGEMM` (FP64 tensor cores first) **[v1.21; issue #75: stages 1 and 2 implemented]**
+
+*What and why.* On Hopper the FP64 tensor cores (DMMA) reach about 67 TFLOPS, and native DGEMM
+beats every emulator, immerdink included, by 1.7–1.9× on small and batched shapes. `IMD_HWGEMM`
+runs a contraction as native FP64 tensor-core GEMMs over the same lowering (§5), workspace model
+(§4a) and stream rules (§4) as EMULATE. The caller (ehrenfest) chooses the mode; immerdink
+reports the cost of each choice (§6i.5) and never switches modes itself. Full reasoning, the
+review record and the predictions: docs/NOTES-HWGEMM.md.
+
+*Implementation stages.* Stage 1 (host API 15): the mode, its dispatch and fully affine calls
+(both operands in place, an affine C, at most one fused batch mode): workspace 0, one GEMM
+launch per chunk (§6i.6), no K0. Stage 2: every other call (a packed operand, a scattered C,
+a multi-mode batch): workspace `vec`, `PA`, `PB` (§6i.2), K0 when needed, one
+FP64 pack launch per packed operand, then the own GEMM kernel (§6i.7). Host API 16: the
+`imd_options_t` ABI break (`struct_size`, `dtype`, `compute`, `k_slab`; §6i.5, §6i.8) and
+K-slabs on both paths (§6i.3), and the HWGEMM performance model in the planning API (§6i.5):
+`imd_perf_predict` and `imd_perf_rank` cover HWGEMM. Code:
+`src/hwgemm.cu`, `src/hwgemm/`; tests: `tests/test_hwgemm.py` (bit-exact against DIRECT).
+
+**6i.1 Dispatch.** NOOP (b·m·n = 0), SCALE (k = 0 or α = 0: the β-only kernel, once; on a
+fully affine call, which has no scatter vectors, a strided β-only kernel with the same
+operations), DIRECT (K-empty, k = 1), else HWGEMM. Int8 packs: their keys are checked, then they
+are ignored. Unlike DIRECT, a HWGEMM plan does not adopt their orders (§6b.2): it has the
+workspace and the bits of the plan without packs.
+The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
+
+**6i.2 Operand access.** Per post-swap operand X, a pure function of the lowering, reported in
+`imd_lowering_t`:
+- **in place** if X is *affine*: one fused mode in its row group and one in K, stride exactly
+  +1 in one of them and ≥ 0 in the other; CUTLASS reads it with those strides;
+- **packed** otherwise: a gather kernel writes X K-contiguous into an FP64 workspace region of
+  b·rows·k̂ values (k̂ = k, or the slab length, rounded up to HWGEMM's K quantum 16, the K tile
+  of every §6i.7 kernel, not EMULATE's k_align; rows = m or n, unpadded): region `PA`
+  (`IMD_REGION_PA` = 8) for the GEMM's A and `PB` (= 9) for its B, after `vec`, 256-aligned,
+  every EMULATE region absent. The GEMM reads positions h < k, or all k̂ when both operands
+  are packed (§6i.4).
+- Batch (one decision per call): one fused batch mode → a per-operand stride (0 = broadcast);
+  several → per-λ base offsets from the λ scatter vectors (so K0 runs), read once per CTA (no
+  host loop over λ).
+- C: affine with a unit stride → strided store; otherwise through `c_row` / `c_col`. The own
+  kernel stores columns j and j + 1 (j even) with one 16-byte instruction when they are
+  neighbours in C: the first mode of J over C has stride 1 and an even extent, or no mode after
+  it. C's rows may be scattered. **[spec: IndexMap HwPairExact]**
+- **Row orders.** The canonical order of the free groups I and J follows C's strides (§5 step 8).
+  An operand that is one contiguous matrix in its *own* order then looks permuted and would be
+  packed: in `kaib,jk->abij` A holds its rows as (a, i, b), C as (a, b, i). HWGEMM therefore
+  gives the group of a non-affine operand the operand's order (|s_X|, |s_C|, position) if that
+  makes the operand affine: the operand is read in place, and only C, usually the smaller
+  tensor, is scattered. The order of I and J does not change the order in which a sum adds its
+  products, so the bits stay the same. K, which does decide the bits, and L keep the canonical order.
+  - I (the GEMM's A): always. The column pairs of C are not affected.
+  - J (the GEMM's B): only if the stores of C stay cheap. A tile stores 64 or 128 neighbouring
+    columns. Let p be the number of columns between two neighbours of C in the operand's
+    order. For p > 1 a share min(p, 64) / 64 of the stores writes a single element of a 32-byte
+    sector, which costs about 6 times as much as packing one element (estimated from H100 and
+    H200 timings of whole calls; not yet measured alone). C has b·m·n elements and the pack
+    b·n·k, so the order is taken iff 6·m·min(p, 64) ≤ 64·k, or p = 1, or J has no unit stride
+    in C (no neighbours to lose).
+  **[spec: IndexMap HwOrders, HwOrderExact; mutants order_stale, order_k]**
+- K0 runs only if some operand is packed, C is scattered or the batch has several modes (the
+  GEMM then reads the per-λ offsets: mutant needvec_no_multibat), and `vec_mode` is GENERATE;
+  with RESIDENT the plan builds the same vectors once, in its own device memory.
+  A fully
+  affine call has workspace 0 and one launch. **[spec: IndexMap InPlaceExact, InPlaceUnitStride, HwAffineNoWs; HwGemmPipeline]**
+
+**6i.3 K-slabs.** Option `k_slab` (0 = none; INVALID_VALUE when negative or outside HWGEMM).
+The slab length is L = ⌈k_slab⌉₁₆ (the K tile), or k when that reaches k; slab s covers the
+canonical K positions [sL, min((s+1)L, k)), S = ⌈k/L⌉. Per slab s, on one stream: the packs of
+slab s, then GEMM(s); a fully affine call runs one GemmUniversal per slab with A and B offset
+to the slab's first K position. Slab 0's epilogue uses the caller's β (β = 0: C is not read);
+later slabs use β = 1; α applies to each slab's sum; α = 0 is the β-only kernel, once. Packed
+regions are sized by the largest slab (8·b·rows·⌈L⌉₁₆ bytes) and reused; the vectors still
+describe all of k. `kernel_launches` = K0 + S·(packs + GEMM chunks). Tests: the DIRECT slab
+chain bit for bit (`tests/test_hwgemm.py` suite slabs), exact bytes
+(`tests/test_hw_workspace.py`). **[spec: HwGemmPipeline
+ResultExact, NoBadStep, SlabsPartition]**
+
+**6i.4 Accuracy and reproducibility.**
+- Without slabs: |D − x| ≤ γ_k·(|a||b|)_ij (any summation order; the §6f no-underflow
+  hypothesis or its absolute term), then §3.7's α / β via `store_out`, not CUTLASS's
+  LinearCombination. Not correctly rounded.
+- With S slabs: the §3.8 K-segmentation composition (PROOFS L7): γ_k still bounds each sum's
+  error; the β·C₀ term is rounded S times and α is applied S times; the absolute term covers
+  subnormal slab products.
+- Reproducible bit for bit for the same plan, `k_slab`, tile configuration and binary; no
+  split-K. An unslabbed HWGEMM tile (accumulator from +0, ascending K, no sliced-K) equals DIRECT
+  bit for bit if DMMA is a sequential IEEE fma chain (Khattak–Mikaitis, arXiv:2512.07004):
+  confirmed on sm_89 for the instruction and the CUTLASS Sm80 kernel (`bench/hwgemm_bitid.cu`,
+  NOTES-HWGEMM §3) and on sm_90 (H100, H200) for m16n8k4 and the CUTLASS Sm90 kernel,
+  **except possibly the sign of a zero element of D when k mod K_t ≠ 0** (K_t: the kernel's K
+  tile, 16 for every stage-1 configuration). CUTLASS zero-fills the K residue, so the tile adds
+  +0·+0 products, and x + (+0) = x for every x except −0 + (+0) = +0. DIRECT (which starts from
+  +0) returns −0 only when a negative product underflows to −0 and every other term is a zero
+  too. After §3.7's α / β the difference stays confined to zero elements of C (fma(β, C, E)
+  carries E's zero sign only when β·C is a zero). Measured on sm_89 (stage-1 tests: −0 kept at
+  k = 16, 32; +0 at k = 2, 4, 15, 17); the same on sm_90 (H100, embers job 15827678). Tests compare bits with
+  NaN == NaN and +0 == −0 (`tests/test_hwgemm.py` counts the zero-sign differences). Slabs
+  (`k_slab` quantized to K_t) leave a residue in the last slab only. Stage 2: when BOTH operands
+  are packed, each slab's packs also write their K tail (A: −0.0, B: +0.0) and the GEMM runs on
+  k̂: every tail product is −0 and x + (−0) = x for every x, so that path matches DIRECT's zero
+  signs at no cost (independent review, 2026-11-17). With one operand in place there is no tail
+  to read beyond k, and the GEMM runs on k (the residue rule above). **[spec: HwGemmPipeline
+  PadOn, PadStep, PadRead; mutants pads_not_written, pad_last_slab_stale, khat_with_inplace]**
+- Non-finite values propagate per IEEE (tests compare NaN-ness); subnormals: a per-card test
+  per DMMA instruction used.
+
+**6i.5 Planning API (requirement).** Everything ehrenfest needs to plan memory and speed comes
+from `libimmerdink_host`, GPU-free, through the existing fields: exact `workspace_bytes`,
+`plan_device_bytes`, `total_bytes` against `budget_bytes`; `time_s` with its interval and
+power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs); dispatch
+`IMD_DISPATCH_HWGEMM` (= 4, host API 15). Changes, by the independent review of 2026-11-16:
+- `imd_options_t` gains `int64_t k_slab`, plus `struct_size`, `dtype` and `compute` (§6i.8): an
+  **ABI break** (host API 16; the struct had no struct_size), the last one for this struct.
+  Done: `struct_size` is first; the library reads that many bytes, INVALID_VALUE below its own
+  48 (a version-15 caller passes N there), NOT_SUPPORTED for a larger struct whose extra bytes
+  are not zero, and for `dtype` ≠ `IMD_F64` or `compute` ≠ `IMD_COMPUTE_DEFAULT`;
+- HWGEMM phases are one per kind (done): K0 (when the vectors are built and not resident),
+  `HWGEMM pack A` / `HWGEMM pack B` (`IMD_PERF_PHASE_HW_PACK_A` = 13, `_B` = 14; launches S),
+  `HWGEMM gemm` (15; launches S × chunks). There is no `call` phase: the GEMM class has its
+  own per-call slot, so the EMULATE call correction (signed, fitted on EMULATE calls) is
+  never applied to HWGEMM. α = 0: K0 (stage 2 only) and the β-only kernel, as SCALE.
+- Two calibration classes (done; class 14 stays free for FP32 compute):
+  `hw_pack` (12): launch, sector (bytes read in 32-byte sectors: the element-wise pack of a
+  source whose fastest index runs along the rows reads one sector per 8-byte element, 4×; the
+  tiled pack and a K-fastest source 1×), write (8·b·rows·Σ⌈len_s⌉₁₆), chain (the grid chain
+  of its launches). `hw_gemm` (13): launch, flop (the padded tiles' flops,
+  2·tm·tn·tiles·Σ⌈len_s⌉₁₆, with the GEMM's own m × n: after the C^T swap of a column-major C
+  on stage 1, unswapped on the own kernel), wave (the idle CTA slots of the last wave, in the
+  same flops; occupancy from `kernel.hw_gemm_<tile>`), byte (DRAM: a packed operand's k̂
+  buffer, an affine operand's source once per batch, or once when broadcast (batch stride 0),
+  C written S times and read S − 1 + [β ≠ 0] times, ×4 for the 32-byte sectors of a C whose
+  neighbouring columns are not stored in pairs),
+  own (flop again on the own kernel: its efficiency against stage 1), call. Time = launch +
+  call + max(flop + wave + own (clock-bound), byte); the pack is the plain sum.
+  Every hw key, band and `kernel.hw_*` row is optional, so every older calibration file
+  still loads and its text round-trips unchanged.
+- Appended calibration fields (done): `peak_fp64_tc_flops_per_s` (0: the card has none, the
+  bound uses `peak_fp64_flops_per_s`) and `hw_family` (80 / 90: the kernel family the HW
+  parameters were measured with; it picks the tile rule, `src/host/hw_rules.hpp`, shared with
+  the device library). 0: the Sm80 rule and the GEMM phase uncalibrated, never a silent tile.
+- Uncalibrated (done): a class whose parameters are all 0 (and the GEMM without `hw_family`)
+  takes the roofline max(bytes / peak DRAM, flops / peak) + launches × `direct.launch`, a
+  LOWER bound. `imd_perf_t.uncalibrated_phases` and `imd_perf_candidate_t.uncalibrated_phases`
+  (bit i: phase i) say so; such a phase's interval is [t, t]. A ranking that mixes them favours
+  HWGEMM: the caller must look at the bits.
+- No power model for HWGEMM (no FP64 tensor-core energy key yet): `power_w` = 0, and SUSTAINED
+  resolves to the top clock. Cache terms as for the other modes (the packs and the GEMM's
+  affine operands read the inputs first).
+- `imd_perf_t` and the candidate report `hw_tile`, the slab length L (`hw_slab`) and the slab
+  count S (`hw_slabs`); `err_bound` for S > 1 is γ_{k + 2(S − 1)} (each slab's sum is rounded
+  into C with α: a conservative form of the L7 chain).
+- `imd_perf_rank` (done): appended request fields `modes` (IMD_PERF_MODE_EMULATE / DIRECT /
+  HWGEMM; 0: the base options' mode), `k_slab_count` + `k_slabs` and `hw_flags`
+  (`IMD_PERF_HW_FIT_SLAB`: with a budget, also the largest multiple-of-16 `k_slab` whose
+  candidate fits: the footprint is affine in L up to 256 bytes of padding per pack (spec/params.py
+  `cert_hw_workspace`), its slope from L = 16 and 32, the closed-form L then stepped by 16 to
+  the largest that fits). The mask overrides base `mode` and
+  `k_slab`; `modes` = 0 and a version-8 request keep the version-8 enumeration (N × g × vec ×
+  packs in the base's mode, EMULATE or DIRECT), except that a HWGEMM base ranks HWGEMM alone
+  (INVALID_VALUE for a version-8 request: its candidates have no HWGEMM fields). DIRECT and
+  HWGEMM ignore N, g and the pack modes; one candidate per vec mode (and per distinct slab
+  length); a fully affine HWGEMM call (no vectors) has one per slab length. A HWGEMM
+  candidate needs a version-16 `candidate_size`. Ties order on mode, then `k_slab`.
+  The ranking reports; the caller chooses.
+Workspace exactness for HWGEMM joins `cert_workspace`.
+
+**6i.6 Limits.** The limits are on single fused extents, not on element counts: offsets,
+strides and byte counts are 64-bit on every path, so A, B and C may each have more than 2³² elements
+(`tests/test_hwgemm_sizes.cu`: known exact answers above 2³¹ and 2³²). Per GEMM, m, n ≤ 2³¹ − 128 and k
+(the slab length with `k_slab`) ≤ 2³¹ − 16; beyond that INVALID_VALUE, like row 5. Why not 2³¹ − 1:
+CUTLASS holds extents in 32-bit ints and rounds up before it divides by the tile, (k + 15) / 16
+K steps and (m + 127) / 128 row tiles, which overflow past these values. n has m's limit because
+a column-major C runs as C^T with the two swapped. A longer k runs in slabs (`k_slab`, §6i.3). Launch chunks:
+batches in chunks of ≤ 65535 (grid.z) and C's
+columns (after the C^T swap of a column-major C) in chunks of 65535 · 64 (≤ 65535 tiles on
+grid.y for every tile width), so `kernel_launches` = ⌈b / 65535⌉ · ⌈cols / (65535 · 64)⌉
+whatever the tile. A chunk is not a multiple of a 128-wide tile: its last tile is partial, and each
+launch stores only its own chunk's columns. **[spec: IndexMap]**
+
+**6i.7 Kernels per device class.** CUTLASS 2.x FP64 tensor-op GEMMs (`GemmUniversal`, batched
+mode, alignment 1) with the library's own epilogue operator (§3.7 store_out,
+not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carry sm_90+ code:
+`ptxVersion` ≥ 90), `arch::Sm80` 8×8×4 on sm_80 / sm_89 (a different kernel). One instantiation
+per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
+C^T = B^T A^T, the same K order). Tiles on sm_90: 128×128 (warp 32×64), 64×128 (warp 32×64),
+64×64 (warp 32×32), 4 stages; sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
+fixed at plan creation (reproducibility): the provisional rule `hwgemm_tile` (64×64 when m or n
+≤ 64; 64×128 when 128×128 tiles would fill fewer than half the SMs; else 128×128), fitted to
+the six gate shapes, or the benchmark hook `imd_prof_set_hw_tile`. The per-shape rule is the
+tuning stage's deliverable. Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
+Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
+row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
+running together share rows of A as well as columns of B. The grid is (row tiles · width, ⌈column tiles / width⌉,
+batches); the last strip is padded, and its extra blocks return at once. The order never changes a tile's sums,
+so the bits and the launch count are those of the plain order.
+Stage 2 (calls that are not fully affine) runs an immerdink-owned kernel (`src/hwgemm/hw_own.cuh`)
+on the same tiles: CUTLASS's `threadblock::DefaultMma`, the exact mainloop `GemmUniversal`
+instantiates, called the same way (so the sums are the same bits: `tests/test_hwgemm.py` suite
+`own` compares it with stage 1 on every tile and layout pair), with the batch base read per CTA
+(a stride or the λ vector) and a register-only epilogue that stores each accumulator through
+`c_bat[λ] + c_row[i] + c_col[j]` (or C's strides) with §3.7 `store_out`. No C^T swap (the
+store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ plus K0 and the
+packs. The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
+when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads 32 x 32
+tiles along the rows, transposes them in shared memory and writes along K; when K is fastest,
+`hw_pack_kernel` (one thread per element, K fastest) already reads coalesced. Cost model: a
+pack moves (sectors read) + (bytes written) at HBM bandwidth; the element-wise pack on a
+row-fastest operand reads one 32-byte sector per 8-byte element (H100: 3.2-3.7 TB/s in sector
+terms, i.e. at the bandwidth limit), the tiled pack reads only the sectors it uses (RTX 4090:
+1.69 ms for a 537 MB A at row stride 2, 0.95 TB/s, as predicted by the model).
+
+**6i.8 Element types.** v1 is FP64. The mode names the arithmetic source, not the type: a later
+FP32 is the same mode with `dtype = IMD_F32` and a `compute` choice (FP32-accurate by default:
+FFMA or 3×TF32; TF32 only as an explicit opt-in) and its own typed `imd_contract_f32`. The
+§6i.5 ABI break also adds `struct_size`, `dtype` and `compute` to `imd_options_t` so that FP32
+is additive. Details: NOTES-HWGEMM §4.6.
 
 ## 7. What was considered and rejected
 
@@ -6969,9 +7380,18 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Tests: `host_devices`, `device_kernel_sites`, `device_status`, `device_status_eager`; `tools/device_status_check.sh`
   (three builds on the 4090: native, PTX-only, foreign architecture).
 
+## v1.21 (§6i `IMD_HWGEMM`, design stage; issue #75; spec: HwGemmPipeline new, IndexMap extended; no library, API, layout or pack-format change yet)
+
+- §6i: the native FP64 tensor-core mode: dispatch, per-operand in-place / packed access, k-slabs, accuracy and
+  reproducibility contract, planning-API reporting, limits, kernels per device class.
+- §4 "DIRECT path": DIRECT stays the reference; HWGEMM is a separate mode.
+- Decisions: Eric (Q1 new mode, Q3 slabs in v1); the independent reviewer (Q2, Q4, Q5, the §6i.5 API shape),
+  recorded in docs/NOTES-HWGEMM.md §6.
+
 ## v1.22 (§6c.11 the H100 / H200 time model; host API 17, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
 
-- v1.21 and host API 15 and 16 are kept for the hardware GEMM mode (issue 75).
+- Host API 15 and 16 are the hardware GEMM mode's (v1.21, issue 75). Host API 19 is 16 and 17 in one library, with nothing
+  else new; 18 is kept for packing in pieces (issue 82), so a version of 19 does not mean that 18's functions exist.
 - The optional calibration class `sm90`, `imd_perf_calib_t.sm90_kernels` (was `reserved`), `IMD_PERF_SM90_KERNELS`,
   `imd_perf_calib_for_device`, `imd_perf_marks`, `IMD_PERF_MARK_*`. No struct grows. Python: `Calibration.for_device`,
   `perf_marks`, `PERF_MARKS`.
@@ -6980,5 +7400,27 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Added later, without a new host API number: the shipped H100 table `src/host/calib/h100_sm90.calib` (approximate).
   `imd_perf_calib_for_device` returns it for a 9.0 card named "NVIDIA H100 80GB HBM3" (marked `OTHER_CARD`
   as before if the SM count is not the table's 132); every other 9.0 card still gets the H200 table. No function, struct or format changes.
+- Added later, without a new host API number: the shipped RTX PRO 6000 Blackwell table `src/host/calib/rtxpro6000_sm120.calib`
+  (§6c.11). `imd_perf_calib_for_device` returns it for every 12.0 card, marked `OTHER_CARD` unless the card's name and
+  SM count are the table's; 12.0 cards got the default table before. No function, struct or format changes.
 - The shipped H200 table `src/host/calib/h200_sm90.calib` (approximate). Calibrations without the class, the default one
   included, predict bit for bit as in host API 14.
+
+## v1.24 (§6b.12 packing in pieces and contracting without the FP64 data; issue 82; designed 2026-12-07)
+
+- Implemented 2026-12-08: `imd_contract_packed` with `data = NULL` for a packed operand of an EMULATE plan, and NaN for
+  rows with flag 2. Not implemented: `imd_pack_begin`, `imd_pack_piece` and their host queries.
+
+- Specification: new module `PackPieces`; `PackedOperand` (missing data, dropping X after the pack), `IndexMap`
+  (the null rule of `imd_contract_packed`; a null pointer has no bytes in the aliasing check, as the library already
+  does), `Pipeline` (`NoData`). Oracle: `pack_begin`, `pack_piece`, `piece_layout`, `contract_tensor` with `buf = None`;
+  test (14).
+- `kernel_launches` of an emulated plan with a packed operand and α ≠ 0 is one higher (`k5_nan`). The time
+  prediction does not count it: the call term's coefficient is a correction for launches that have a phase. Plans
+  without packs: no change.
+- No change to the packed format, the key, §3 or any existing call that is accepted today. New: two device functions, two
+  host functions, `data = NULL` for a packed operand, and the flag value 2.
+- Host API 24 (2026-12-11), on the native FP64 integration line (host API 19): `data = NULL` as above, the NaN kernel
+  `k5_nan` (extra kernel index 23; 16-22 are the HWGEMM modules) and the macro `IMD_FEATURE_PACKED_NO_DATA`. A
+  version of 24 does not mean that 18's or 20-23's features exist. The label v1.23 is the user-table line's (§6c.12).
+  The pieces functions (`imd_pack_begin`, `imd_pack_piece`, their queries; host API 18) are still not implemented.
