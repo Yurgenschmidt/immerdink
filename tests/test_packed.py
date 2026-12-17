@@ -22,6 +22,8 @@ Suites:
   nodata  DESIGN §6b.12: packed operands passed with data = NULL, and rows marked "never
           packed" (flag 2) with and without the data: every K5 kernel, both roles, all N
   pieces  DESIGN §6b.12: imd_pack_begin and imd_pack_piece: the whole buffer after every call
+  wgmma   packed operands through the Hopper (wgmma) K4, forced, with its launch counters; on a
+          GPU without that backend the same cases run the ordinary K4 and the counters stay 0
   api     every PACK_MISMATCH reason; imd_contract on a packed plan; the operand and handle
           rules of imd_contract_packed; null / ALIASING / MISALIGNED / short-buffer statuses
           of imd_pack and imd_contract_packed
@@ -843,6 +845,9 @@ def suite_pieces(lib, cuda, verbose):
     if lib.has_test_hooks:
         lib.kl_launch_counts(reset=True)
     n = dict(packs=0, pieces=0, one_batch=0, some_batches=0, inner=0, flagged=0, many_modes=0)
+    launched, sets = {}, set()                 # KL launches of all pieces; the packs' instruction-sequence sets
+    if lib.has_test_hooks:
+        n.update(long_rows=0, long_rows_shifted=0)
 
     def split(v, labels):
         """A random cover of X by legal pieces: a range of one kept label, single indices of the slower."""
@@ -861,7 +866,8 @@ def suite_pieces(lib, cuda, verbose):
                 out.append(([bx[l][0] for l in labels], [bx[l][1] for l in labels]))
         return out
 
-    def run(name, Xd, N, rounding, order, K_, L_, R_, kind="phi", k_fast=None):
+    def run(name, Xd, N, rounding, order, K_, L_, R_, kind="phi", k_fast=None, shift=0):
+        """shift: the FP64 buffers of the pieces start this many bytes (a multiple of 8) past a 16-byte boundary."""
         pd = o.PackDesc(Xd, N, rounding, order, K_, L_, R_ if order == o.ORDER_GIVEN else None)
         T = tc.gen(rng, Xd.extent, kind)
         if rng.random() < 0.5:
@@ -873,6 +879,8 @@ def suite_pieces(lib, cuda, verbose):
         if st != "SUCCESS":
             raise Fail(f"{name}: imd_pack_create {st}")
         pb, _ = lib.pack_bytes(h)
+        seq = lib.pack_seq(h) if lib.has_test_hooks else 0      # the set the pieces run, whatever decided it
+        sets.add(seq)
         so, fo, ro = (v.regs[r][0] for r in ("sig", "flag", "res"))
         n["flagged"] += bool(whole[fo:fo + v.b * v.r].any())
         junk = bytearray(b"\xa5" * pb)
@@ -921,13 +929,26 @@ def suite_pieces(lib, cuda, verbose):
                             Xd.label)
                 part = T[tuple(slice(a, a + x) for a, x in zip(s, e))]
                 pbuf, pbase = tc.scatter(part, Pd, np.full(tc.buffer_for(Pd)[0], math.nan))
-                dX, dW = cuda.malloc(pbuf.nbytes), cuda.malloc(ws + 2 * GUARD)
+                dX, dW = cuda.malloc(pbuf.nbytes + shift), cuda.malloc(ws + 2 * GUARD)
+                X0 = dX.value + shift + 8 * pbase          # the piece's element (0, ..., 0)
                 try:
-                    cuda.upload(dX, pbuf)
+                    cuda.upload_raw(dX.value + shift, pbuf)
                     cuda.memset(dW, 0x5A, ws + 2 * GUARD)
                     counted("piece", 2, lambda: lib.pack_piece(
-                        h, hz.make_piece(s, e, Pd.stride), dX.value + 8 * pbase, dP.value + GUARD, pb,
+                        h, hz.make_piece(s, e, Pd.stride), X0, dP.value + GUARD, pb,
                         dW.value + GUARD, ws))
+                    if lib.has_test_hooks:
+                        seen = lib.kl_launch_counts(reset=True)
+                        for key, c in seen.items():
+                            launched[key] = launched.get(key, 0) + c
+                        if k_fast and v.k_hat > 2 * 4096:   # rows of more than two chunks, k contiguous
+                            # Only an operand on a 16-byte boundary takes the direct loads (kllong, 512);
+                            # a piece always adds klwarp (16). The bytes cannot show which kernel ran.
+                            expect = long_row_kl((seq if X0 % 16 == 0 else seq & ~512) | 16, N)
+                            if seen != expect:
+                                raise Fail(f"{name} piece {s} {e}: KL launches {seen} under set {seq}, FP64 at "
+                                           f"{X0 % 16} mod 16, expected {expect}")
+                            n["long_rows" if X0 % 16 == 0 else "long_rows_shifted"] += 1
                     cuda.sync()
                     wsg = np.empty(ws + 2 * GUARD, np.uint8)
                     cuda.download(wsg, dW)
@@ -979,6 +1000,10 @@ def suite_pieces(lib, cuda, verbose):
         for k_fast in (True, False):
             run(f"pieces long[{t}] k_fast={k_fast}", o.Desc(e, tc.layout(rng, e), labs), (3, 8, 14)[t % 3], "RN",
                 o.ORDER_AUTO, K_, L_, None, k_fast=k_fast)
+    for N in (8, 14, 20):                             # the same rows 8 bytes past a 16-byte boundary: no direct loads
+        e = [5, 8300]
+        run(f"pieces long shifted N={N}", o.Desc(e, tc.layout(rng, e), [I, K]), N, "RN", o.ORDER_AUTO, [K], [], None,
+            k_fast=True, shift=8)
     e, labs = [2] * 10 + [3], list(range(1, 12))      # more modes than the small kernel takes, none fusable
     for t in range(3):
         run(f"pieces modes[{t}]", o.Desc(e, tc.layout(rng, e, order=rng.sample(range(11), 11), pad=1.0), labs), 5,
@@ -999,11 +1024,13 @@ def suite_pieces(lib, cuda, verbose):
     if not all(n.values()):
         raise Fail(f"pieces: a kind of piece never ran: {n}")
     if lib.has_test_hooks:   # KlPiece: only the klwarp kernels address a piece correctly
-        kl = lib.kl_launch_counts()
+        kl = launched
         if sum(kl.values()) != n["pieces"] or not all(kb & 1 for _, kb in kl) or len({e for e, _ in kl}) < 2:
             raise Fail(f"pieces: encode launches {kl} for {n['pieces']} pieces")
-        seq = max(int(os.environ.get("IMD_TEST_SEQ", "-1")), 0)
-        if (seq & 32 and not any(kb & 2 for _, kb in kl)) or (seq & 64 and not any(e == 16 for e, _ in kl)):
+        if len(sets) != 1:
+            raise Fail(f"pieces: the packs report different sets {sets}")
+        seq = sets.pop()
+        if (seq & 32 and not any(kb & 2 and e > 4 for e, kb in kl)) or (seq & 64 and not any(e == 16 for e, _ in kl)):
             raise Fail(f"pieces: set {seq} without its direct loads or 16 values per thread: {kl}")
 
     # The checks, in the order of immerdink.h
@@ -1066,6 +1093,55 @@ def suite_pieces(lib, cuda, verbose):
             cuda.free(d)
     if verbose:
         print(f"  ok  {n}")
+
+
+def suite_wgmma(lib, cuda, verbose):
+    """Packed operands through the Hopper (wgmma) K4, forced as IMD_TEST_K4=wgmma does. Every output bit is compared
+    with the oracle (run_packed_case), which cannot show which K4 ran: the launch counters do. A pack holds its r rows
+    and one tail at the end of the last plane, so a pack in the GEMM's B role has planes of n rows, where the GEMM reads
+    n rounded up to 16: if n is not a multiple of 16 those planes overlap and the backend must leave every launch to the
+    mma.sync K4 (host/k4_wgmma.hpp, k4_wgmma_illegal). Nothing else in these cases is declined."""
+    if not lib.has_test_hooks:
+        raise Fail("wgmma: the library has no test hooks")
+    cc = []
+    for attr in (75, 76):      # cudaDevAttrComputeCapabilityMajor, Minor
+        v = C.c_int()
+        cuda.check(cuda.rt.cudaDeviceGetAttribute(C.byref(v), attr, 0), "cudaDeviceGetAttribute")
+        cc.append(v.value)
+    hopper = cc == [9, 0]      # a build for sm_90 without the backend fails here, as it should
+    prev = lib.lib.imd_test_get_k4_backend()
+    rng, kinds, total = random.Random(1706), set(), [0, 0]
+    try:
+        lib.set_k4_backend(1)
+        for n, N, c_jfast, which, dropped in itertools.product((32, 20), (8, 14), (True, False), ("A", "B", "AB"),
+                                                               (False, True)):
+            # c_jfast False swaps the roles; the caller's extents are exchanged, so the GEMM is always 20 x n
+            rows, cols = (20, n) if c_jfast else (n, 20)
+            Ad, Bd, Cd = tc.matrix(rng, rows, cols, 300, c_jfast=c_jfast)
+            view = o.lower(Ad, Bd, Cd, o.EMULATE, build_vec=False)
+            if (view.m, view.n, bool(view.swapped)) != (20, n, not c_jfast):
+                raise Fail(f"wgmma: the GEMM is {view.m} x {view.n}, swapped {view.swapped}")
+            in_b = ("A" if view.swapped else "B") in which       # a pack in the GEMM's B role
+            name = f"wgmma n={n} N={N} {which}{' swapped' if view.swapped else ''}{' no data' if dropped else ''}"
+            lib.k4_wgmma_counts(reset=True)
+            run_packed_case(lib, cuda, name, Ad, Bd, Cd, tc.gen(rng, (rows, 300), "phi"), tc.gen(rng, (300, cols), "phi"),
+                            tc.gen(rng, (rows, cols), "uniform"), 1.0, 0.5, N, 0, "RN", o.EMULATE, which, "desc_for", rng,
+                            verbose, drop=which if dropped else "")
+            served, declined = lib.k4_wgmma_counts(reset=True)
+            legal = n % 16 == 0 or not in_b
+            ok = (served, declined) == (0, 0) if not hopper else served > 0 and declined == 0 if legal else \
+                served == 0 and declined > 0
+            if not ok:
+                raise Fail(f"{name}: sm_{cc[0]}{cc[1]}, the wgmma K4 served {served} and declined {declined} launches "
+                           f"({'legal' if legal else 'overlapping B planes'})")
+            kinds.add((legal, bool(view.swapped)))
+            total[0] += served
+            total[1] += declined
+    finally:
+        lib.set_k4_backend(prev)
+    if len(kinds) != 4:
+        raise Fail(f"wgmma: cases reached {kinds}")
+    print(f"wgmma K4 on sm_{cc[0]}{cc[1]}: {total[0]} launches served, {total[1]} declined")
 
 
 def suite_api(lib, cuda, verbose):
@@ -1314,7 +1390,7 @@ def suite_api(lib, cuda, verbose):
 
 SUITES = {"packed": suite_packed, "reuse": suite_reuse, "nodata": suite_nodata,
           "pieces": suite_pieces, "api": suite_api,
-          "k_align": suite_k_align}
+          "k_align": suite_k_align, "wgmma": suite_wgmma}
 
 
 def main():
