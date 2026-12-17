@@ -277,6 +277,13 @@ target_link_libraries(test_graph PRIVATE immerdink CUDA::cudart imd_warnings)
 add_test(NAME graph_capture COMMAND test_graph)
 set_tests_properties(graph_capture PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
+# Issue 82, docs/NOTES-82.md "Streaming guide": encode an operand while it is streamed from the host, then contract from
+# the pack alone; bit-identical to the ordinary call. With --time it prints timings instead (not run by ctest).
+add_executable(stream_encode_example stream_encode_example.c)
+target_link_libraries(stream_encode_example PRIVATE immerdink CUDA::cudart imd_warnings)
+add_test(NAME stream_encode_example COMMAND stream_encode_example)
+set_tests_properties(stream_encode_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+
 # DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers. A case that does not fit the
 # card's free memory is skipped and counted (all of them fit 80 GB; two shapes fit 24 GB); skipped as a test only when no large case fits.
 add_executable(test_hwgemm_sizes test_hwgemm_sizes.cu)

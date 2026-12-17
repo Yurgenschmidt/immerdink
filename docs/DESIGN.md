@@ -2718,7 +2718,7 @@ neg_witness_reuse_tile]**.
 with α ≠ 0 makes `imd_contract_packed` return INVALID_VALUE and touch nothing. A caller tests for this at compile time
 with `IMD_FEATURE_PACKED_NO_DATA` (immerdink.h) or `IMD_HOST_API_VERSION >= 24`. The agreement in short:
 - Flag byte of a row (`imd_pack_layout_t.flag`): 0 finite; 1 the row holds an Inf or NaN; 2 never packed (§6b.12
-  pieces; no library call writes it yet). Without the data, an output whose A row or B column has flag 1 or 2 is NaN;
+  pieces: set by `imd_pack_begin`, host API 25). Without the data, an output whose A row or B column has flag 1 or 2 is NaN;
   with the data, flag 1 takes the native path and flag 2 is NaN. All other outputs have the same bits with and without
   the data. A caller that must not see NaN reduces the flag bytes itself before the call.
 

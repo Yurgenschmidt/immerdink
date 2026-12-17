@@ -60,6 +60,7 @@ class Cuda:
             "cudaGraphLaunch": [C.c_void_p, C.c_void_p], "cudaGraphDestroy": [C.c_void_p],
             "cudaGraphExecDestroy": [C.c_void_p],
             "cudaMemcpyAsync": [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_void_p],
+            "cudaMemsetAsync": [C.c_void_p, C.c_int, C.c_size_t, C.c_void_p],
             "cudaEventCreate": [C.POINTER(C.c_void_p)], "cudaEventDestroy": [C.c_void_p],
             "cudaEventRecord": [C.c_void_p, C.c_void_p],
             "cudaStreamWaitEvent": [C.c_void_p, C.c_void_p, C.c_uint],
@@ -89,6 +90,9 @@ class Cuda:
     def upload_async(self, addr, arr, stream):
         """The caller keeps arr until the stream has run."""
         self.ok(self.rt.cudaMemcpyAsync(addr, arr.ctypes.data, arr.nbytes, self.H2D, stream), "H2D async")
+
+    def memset_async(self, addr, byte, nbytes, stream):
+        self.ok(self.rt.cudaMemsetAsync(addr, byte, nbytes, stream), "cudaMemsetAsync")
 
     def after(self, second, first):
         """Work enqueued on stream `second` from here on waits for what `first` holds now."""
@@ -506,7 +510,9 @@ def test_streamed_pack(cuda, shim, N):
     """Issue 82, the point of packing in pieces: V(a c b d) stays in host memory. Two streams send it
     in blocks of b, each through one FP64 buffer and one workspace of its own, in a mixed order; then
     V t2 -> R runs without V's FP64 data. The same bits as the ordinary call. A block that never
-    arrives gives NaN in exactly its outputs."""
+    arrives gives NaN in exactly its outputs. Every lane copies on a stream of its own: the first copies
+    do not wait for begin, the later ones wait for the piece that used the buffer before. After each piece
+    its FP64 buffer is filled with NaN, so a piece that read it too late would show."""
     spec, ext, nb = "acbd,ijcd->abij", dict(a=24, b=45, c=20, d=33, i=5, j=7), 6
     rng = np.random.default_rng(82)
     V, T2 = (rng.standard_normal([ext[x] for x in lab]) * np.exp2(rng.integers(-30, 30, [ext[x] for x in lab]))
@@ -526,27 +532,34 @@ def test_streamed_pack(cuda, shim, N):
         return out
 
     streams = [cuda.stream(), cuda.stream()]
+    copies = [cuda.stream(), cuda.stream()]
     P, t2, R = cuda.malloc(pk.pack_bytes), cuda.malloc(T2.nbytes), cuda.malloc(size_r)
     cuda.upload(t2, T2)
     T, C_ = imd.DeviceArray(t2, lay[1].shape), imd.DeviceArray(R, lay[2].shape)
     ws_piece = max(pk.piece_layout((0, 0, s, 0), (ext["a"], ext["c"], min(nb, ext["b"] - s), ext["d"])).ws_bytes
                    for s in starts)
     bytes_piece = 8 * ext["a"] * ext["c"] * nb * ext["d"]
-    lanes = [(s, cuda.malloc(bytes_piece), cuda.malloc(ws_piece)) for s in streams]
+    lanes = [(s, c, cuda.malloc(bytes_piece), cuda.malloc(ws_piece)) for s, c in zip(streams, copies)]
     assert 2 * bytes_piece < V.nbytes / 3       # the FP64 memory of the fill, against all of V
     keep = []
 
     def fill(out, skip=None):
         pk.begin(out, stream=streams[0])
         cuda.after(streams[1], streams[0])      # begin before the pieces of the other stream
+        used = set()
         for n, s0 in enumerate(starts):
             if s0 == skip:
                 continue
-            s, x, w = lanes[n % 2]
+            s, c, x, w = lanes[n % 2]
             block = np.ascontiguousarray(V[:, :, s0:s0 + nb])
             keep.append(block)
-            cuda.upload_async(x, block, s)      # reuses the buffer: ordered by the stream
+            if x in used:
+                cuda.after(c, s)                # the buffer is free once its last piece has run
+            used.add(x)
+            cuda.upload_async(x, block, c)
+            cuda.after(s, c)
             pk.pack_piece(imd.DeviceArray(x, block.shape), out, (0, 0, s0, 0), workspace=(w, ws_piece), stream=s)
+            cuda.memset_async(x, 0xFF, bytes_piece, s)      # on the piece's stream, never on the copy stream
         cuda.after(streams[0], streams[1])      # every piece before the contraction
 
     with imd.Plan(spec, *lay, N=N, packs=(pk, None)) as plan:
@@ -577,7 +590,7 @@ def test_streamed_pack(cuda, shim, N):
     gone[:, lost:lost + nb] = True
     assert np.isnan(holes[gone]).all(), "an output of a missing block is not NaN"
     same_bits(holes[~gone], want[~gone], "the other outputs")
-    for s in streams:
+    for s in streams + copies:
         cuda.ok(cuda.rt.cudaStreamDestroy(s), "cudaStreamDestroy")
 
 

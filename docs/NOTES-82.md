@@ -92,6 +92,44 @@ Layout is a speed choice, never a requirement. ehrenfest2 should be able to opti
 - The piece buffer may have another layout than the tensor, so one good layout there is enough, where ehrenfest2 can produce it.
 - With the H100 and H200 tables, the time prediction tells the two layouts apart, so that a planner can choose.
 
+## Streaming guide
+
+This is the main use: an operand sits in host memory, or arrives block by block. Each block is copied to the GPU, encoded, and its FP64 copy is dropped. `tests/stream_encode_example.c` is a complete C program for it. It stores the operand in the pack's own order, so nothing is transposed.
+
+**Do you need pieces?** They save GPU memory, not time. They pay off when all of these hold:
+
+1. the operand is read by several contractions; for a single read, contract ordinary FP64 tiles;
+2. those contractions need more of it than one block; otherwise one ordinary `imd_pack` per block, then `data = NULL`, is simpler;
+3. the conversion sets the memory peak. `imd_pack` needs the FP64 operand and its pack together, 8 + N bytes per element. Pieces need the pack and the staging buffers. If a later contraction needs more than 8 + N bytes per element anyway, the peak does not fall.
+
+**The pattern.** Two FP64 buffers, one stream for copies (`copy`), one for encoding (`enc`), and two events per buffer s:
+
+    imd_pack_begin(..., enc)
+    for each block i, with s = i mod 2:
+        copy:  wait encoded[s] (not for the first use of s);  copy block i into fp64[s];  record copied[s]
+        enc:   wait copied[s];  imd_pack_piece(fp64[s]);  record encoded[s]
+    imd_contract_packed(data = NULL, ..., enc)
+
+- Copies need not wait for `begin`, because they do not touch the pack. Only the pieces must come after it.
+- All pieces on one stream share one workspace, and a contraction on that stream needs no further event.
+- If the blocks first go through pinned host buffers, the host must wait for `copied[s]` before it overwrites the pinned buffer s.
+- `begin` must also wait for every earlier contraction that reads the old contents of the pack.
+- On an idle GPU the transfer is the slow stage, not the encoding. Pinned memory, and more than one thread for a staging copy on the host, matter more than the piece size, as long as the pieces fill the GPU ("Advice for callers").
+
+**Mistakes that give a wrong finite number and no error**
+
+| mistake | protection |
+|---|---|
+| the next block is copied into an FP64 buffer before its piece has finished | the wait for `encoded[s]` |
+| a contraction runs while pieces of the same pack are still running | same stream, or an event after the last piece |
+| `begin` and a piece are both forgotten on a refill: the old rows stay | always `begin`; Python's `PackedBuffer` refuses this once the old pack was contracted |
+| a wrong block of the right shape, or the wrong pack of equal shape | the caller's bookkeeping; the library cannot see it |
+| two kept modes exchanged between the pack descriptor and the plan | use one descriptor for both |
+
+A forgotten piece after a proper `begin` is safe: its outputs are NaN.
+
+**Debug aid.** Fill the FP64 buffer with NaN (bytes 0xFF) directly after each piece, **on the piece's stream**, and record `encoded[s]` after the fill. A piece that reads its buffer before the new block has arrived then gives NaN instead of old values. On the copy stream, the fill could overtake the piece and cause the error it should find. It does not find a copy that comes too early; the check in "Finding a broken order" does.
+
 ## Advice for callers
 
 - Keep the contracted indices contiguous in the piece buffer where possible.
