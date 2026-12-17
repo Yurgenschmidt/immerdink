@@ -8,7 +8,7 @@
  *   NaN-fill a staging block that holds the group's complete rows; imd_permute_chunk puts each chunk in its place;
  *   imd_pack_piece encodes the block; the next group reuses it.
  *
- * The GPU holds the pack, two chunk buffers and one staging block, never all of X. When a chunk does hold complete
+ * The GPU holds the pack, two chunk buffers and one staging block, never all of X. When a chunk does hold complete, consecutive
  * rows, imd_pack_piece reads it directly, in any index order, and no staging is needed: the example does both.
  *
  *   stream_permute_example          check: the same bits as imd_contract with all of X on the GPU
