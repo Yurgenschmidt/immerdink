@@ -46,11 +46,17 @@ What is checked (numbers refer to the oracle task list, sections to DESIGN.md):
       equal to contract(), K-empty bands (k_s = 1) DIRECT, per-band sigma / z / CRT
       precondition, PROOFS L7's proof skeleton in exact rationals, alpha / beta (alpha = 0
       without A, B), band-local flags, per-band RN acceptance, the decay_opp gain, validation.
+  (14) packing in pieces (§6b.12, issue 82): the rule for a legal piece and the proposed box
+      against brute force over every box of small packs; begin + pieces (random covers, orders,
+      repeats, piece-buffer layouts, a buffer of junk) == pack() byte for byte, each piece
+      writing only its own rows; contraction without the FP64 data == the in-line bits except
+      NaN where a side is flagged; missing pieces NaN with and without the data; refusals.
   NB residue-group size g cannot influence the oracle's result by construction (each plane
   is computed independently from the same quantized operands); g-independence of the real
   buffer schedule is the Pipeline spec's job. The g loop in (3) only checks plumbing.
 """
 
+import itertools
 import math
 import os
 import random
@@ -2424,6 +2430,282 @@ def test_lazy_lower():
             f"m={m} {mode}: {st}, peak {peak / 1024:.1f} KiB, {dt * 1e3:.2f} ms")
 
 
+def test_pieces():
+    """(14) §6b.12 packing in pieces and contracting without the FP64 data (issue 82)."""
+    rng = random.Random(82)
+    st = {"fills": 0, "pieces": 0, "boxes": 0, "refused": 0, "missing_rows": 0, "nodata": 0,
+          "nan": 0, "kept": 0, "partner_nan": 0, "both": 0, "batch": 0, "fmt2": 0}
+
+    def flat(T, idx):                                # element address from mode indices
+        return T.base + sum(s * i for s, i in zip(T.desc.stride, idx))
+
+    def cut(T, start, extent):
+        """The box as its own tensor: a random layout (mode order, signs, gaps), NaN in the gaps."""
+        nm = len(extent)
+        stride, acc = [0] * nm, 1
+        for d in rng.sample(range(nm), nm):
+            stride[d] = acc * rng.choice((1, -1))
+            acc = acc * extent[d] + rng.choice((0, 0, 1))
+        base = sum(-s * (e - 1) for s, e in zip(stride, extent) if s < 0)
+        P = o.Tensor([math.nan] * (acc + 1), base, o.Desc(extent, stride, T.desc.label))
+        for idx in itertools.product(*(range(e) for e in extent)):
+            P.buf[flat(P, idx)] = T.buf[flat(T, [a + i for a, i in zip(start, idx)])]
+        return P
+
+    def row_numbers(pd, start, extent):
+        """Independent of piece_layout: the row of every element of the box, by the pack's order."""
+        v, X = o.pack_lower(pd), pd.tensor
+        kept = v.order["R"] + v.order["L"]
+        seen = {}
+        for idx in itertools.product(*(range(a, a + e) for a, e in zip(start, extent))):
+            at = dict(zip(X.label, idx))
+            if any(at[l] != i for l, i in zip(X.label, idx)):
+                continue                              # off the diagonal of a repeated label
+            rho = 0
+            for l in reversed(kept):
+                rho = rho * v.ext[l] + at[l]
+            seen.setdefault(rho, set()).add(tuple(at[l] for l in v.order["K"]))
+        return seen, v
+
+    def legal(pd, start, extent):
+        seen, v = row_numbers(pd, start, extent)
+        return (all(len(ks) == v.k for ks in seen.values())
+                and max(seen) - min(seen) + 1 == len(seen))
+
+    # The rule against brute force: every box of small packs; on a refusal the proposed box is
+    # legal, contains the request and lies inside every legal box that does.
+    for Xd, K, L, order in ((o.Desc([2, 3, 2, 2], [1, 2, 6, 12], [1, 2, 3, 4]), [2], [4], o.ORDER_AUTO),
+                            (o.Desc([2, 3, 1, 3], [9, 1, 1, 3], [1, 2, 3, 4]), [4], [], o.ORDER_AUTO),
+                            (o.Desc([3, 2, 2, 2], [1, 3, 6, 12], [1, 2, 3, 4]), [1, 3], [], o.ORDER_AUTO),
+                            (o.Desc([2, 2, 3], [1, 2, 4], [1, 2, 3]), [1], [2], o.ORDER_GIVEN)):
+        pd = o.PackDesc(Xd, 3, "RN", order, K, L,
+                        rows=[l for l in Xd.label if l not in K + L] if order == o.ORDER_GIVEN else None)
+        rngs = [[(a, e) for a in range(full) for e in range(1, full - a + 1)] for full in Xd.extent]
+        boxes = [([a for a, _ in bx], [e for _, e in bx]) for bx in itertools.product(*rngs)]
+        good = [bx for bx in boxes if legal(pd, *bx)]
+        for s, e in boxes:
+            st["boxes"] += 1
+            inside = [g for g in good if all(gs <= a and a + x <= gs + gx
+                                             for a, x, gs, gx in zip(s, e, *g))]
+            try:
+                first, rows, ws = o.piece_layout(pd, s, e)
+                seen, v = row_numbers(pd, s, e)
+                assert (s, e) in good and first == min(seen) and rows == len(seen)
+                assert 0 < ws <= v.pack_ws
+            except o.PieceRefused as x:
+                st["refused"] += 1
+                assert (s, e) not in good and (x.start, x.extent) in inside, (s, e, x.start, x.extent)
+                assert all(gs <= a and a + n <= gs + gx for g in inside
+                           for a, n, gs, gx in zip(x.start, x.extent, *g)), "not the smallest"
+                assert e[x.mode] < Xd.extent[x.mode] and x.extent[x.mode] == Xd.extent[x.mode]
+                assert (x.reason == o.PIECE_CUTS_K) == (Xd.label[x.mode] in K)
+
+    def split(pd):
+        """A random cover of X by legal boxes: ranges of one label, single indices of the slower."""
+        v, X = o.pack_lower(pd), pd.tensor
+        kept = v.order["R"] + v.order["L"]
+        if not kept:
+            return [([0] * len(X.extent), list(X.extent))]
+        at = rng.randrange(len(kept))
+        cuts = sorted(rng.sample(range(1, v.ext[kept[at]]), rng.randrange(v.ext[kept[at]])))
+        spans = list(zip([0] + cuts, cuts + [v.ext[kept[at]]]))
+        out = []
+        for lo, hi in spans:
+            for slow in itertools.product(*(range(v.ext[l]) for l in kept[at + 1:])):
+                bx = {l: (0, v.ext[l]) for l in v.ext}
+                bx[kept[at]] = (lo, hi - lo)
+                bx.update({l: (i, 1) for l, i in zip(kept[at + 1:], slow)})
+                out.append(([bx[l][0] for l in X.label], [bx[l][1] for l in X.label]))
+        return out
+
+    nan = math.isnan
+    for it in range(400):
+        A, B, C = rand_desc_triple(rng)
+        try:
+            v = o.lower(A, B, C)
+        except (o.InvalidValue, o.NotSupported):
+            continue
+        if v.empty_output() or v.k < 2:
+            continue
+        N, rnd, g = rng.choice((2, 5, 9)), rng.choice(("RN", "TRUNC")), 1
+        fmt = rng.choice((None, o.PACK_FORMAT_A64))
+        pol = None if fmt is None else 64
+        bad = 0.08 if rng.random() < 0.5 else 0.0
+        TA, TB, TC = tensor_for(A, rng, bad), tensor_for(B, rng, bad), tensor_for(C, rng)
+        alpha, beta = rng.choice(((1.0, 0.0), (-0.75, 1.25)))
+        plain = o.contract_tensor(TA, TB, TC, alpha, beta, N, rnd, g)
+        tp = {}
+        o.contract_tensor(TA, TB, TC, alpha, beta, N, rnd, g, trace=tp)
+        view = tp["view"]
+
+        def flagged(miss=((), ())):
+            """C addresses with a flagged side; miss: rows (lambda r + rho) of the caller's A, B."""
+            w = {}
+            rows = (miss[1], miss[0]) if view.swapped else miss
+            for lam, t in enumerate(tp["batches"]):
+                for i in range(view.m):
+                    for j in range(view.n):
+                        w[TC.base + view.vec["C_bat"][lam] + view.vec["C_row"][i]
+                          + view.vec["C_col"][j]] = (
+                            bool(t["fA"][i]), bool(t["fB"][j]),
+                            lam * view.m + i in rows[0] or lam * view.n + j in rows[1])
+            return w
+
+        packs = [None, None]
+        for x, (Xd, Tx) in enumerate(((A, TA), (B, TB))):
+            if any(lab not in Xd.label for lab in v.order["K"]):
+                continue                              # partner-only K: no pack (§6b.10 #10)
+            pd = o.pack_desc_for(A, B, C, o.EMULATE, x, N, rnd)
+            whole = o.pack(Tx, pd, fmt=fmt)
+            # a reused buffer (junk), pieces in random order, some sent twice: imd_pack's bytes
+            buf = bytearray(rng.randbytes(len(whole)))
+            o.pack_begin(pd, buf, fmt)
+            boxes = split(pd)
+            send = boxes + rng.sample(boxes, rng.randrange(len(boxes) + 1))
+            rng.shuffle(send)
+            for s, e in send:
+                before = bytes(buf)
+                o.pack_piece(cut(Tx, s, e), pd, s, buf, fmt)
+                st["pieces"] += 1
+                # only the bytes of the piece's own rows change
+                pv = o.pack_lower(pd, fmt)
+                first, rows, _ = o.piece_layout(pd, s, e, fmt)
+                own = set(range(first, first + rows))
+                (so, _), (fo, _), (ro, _) = pv.regs["sig"], pv.regs["flag"], pv.regs["res"]
+                for p in (p for p in range(len(buf)) if buf[p] != before[p]):
+                    assert p < ro + pv.N * pv.b * pv.r * pv.k_hat, "a tail byte"
+                    row = (p - so) // 2 if p < fo else p - fo if p < ro else \
+                        ((p - ro) // pv.k_hat) % (pv.b * pv.r)
+                    assert row in own, (p, row, own)
+            assert buf == whole, "begin + pieces != imd_pack"
+            st["fills"] += 1
+            st["batch"] += pv.b > 1
+            st["fmt2"] += fmt is not None
+            packs[x] = o.PackedOperand(pd, buf, fmt)
+            arg = (packs[0], None) if x == 0 else (None, packs[1])
+
+            # without X's FP64 data: NaN where a side is flagged, else the in-line bits
+            none = o.Tensor(None, 0, Xd)
+            ops = (none, TB) if x == 0 else (TA, none)
+            got = o.contract_tensor(*ops, TC, alpha, beta, N, rnd, g, packs=arg, k_align=pol)
+            w = flagged()
+            for p, (q, ref) in enumerate(zip(got, plain)):
+                fa, fb, _ = w.get(p, (False, False, False))
+                assert nan(q) if fa or fb else same_bits(q, ref), (p, q, ref)
+                mine = fa if (x == 0) != view.swapped else fb
+                st["nan"] += fa or fb
+                st["kept"] += p in w and not (fa or fb)
+                st["partner_nan"] += (fa or fb) and not mine
+            st["nodata"] += 1
+
+            # missing pieces: NaN in every output that uses one of their rows, with and without
+            # the data; the others as if complete
+            hole = bytearray(rng.randbytes(len(whole)))
+            o.pack_begin(pd, hole, fmt)
+            lost = set(rng.sample(range(len(boxes)), rng.randint(1, len(boxes))))
+            miss = set()
+            for q, (s, e) in enumerate(boxes):
+                if q in lost:
+                    first, rows, _ = o.piece_layout(pd, s, e, fmt)
+                    miss |= set(range(first, first + rows))
+                else:
+                    o.pack_piece(cut(Tx, s, e), pd, s, hole, fmt)
+            st["missing_rows"] += len(miss)
+            w = flagged((miss, ()) if x == 0 else ((), miss))
+            hp = o.PackedOperand(pd, hole, fmt)
+            for data in (True, False):
+                got = o.contract_tensor(*((TA, TB) if data else ops), TC, alpha, beta, N, rnd, g,
+                                        packs=(hp, None) if x == 0 else (None, hp), k_align=pol)
+                for p, (q, ref) in enumerate(zip(got, plain)):
+                    fa, fb, gone = w.get(p, (False, False, False))
+                    assert nan(q) if gone or (not data and (fa or fb)) else same_bits(q, ref)
+
+            # refused: the in-line operand without data; the packed one in mode DIRECT
+            other = (TA, o.Tensor(None, 0, B)) if x == 0 else (o.Tensor(None, 0, A), TB)
+            for args, mode in ((other, o.EMULATE), (ops, o.DIRECT)):
+                try:
+                    o.contract_tensor(*args, TC, alpha, beta, N, rnd, g, mode=mode, packs=arg,
+                                      k_align=pol)
+                    raise AssertionError("null data accepted")
+                except o.InvalidValue:
+                    pass
+            # alpha = 0 reads neither, whatever is packed
+            o.contract_tensor(o.Tensor(None, 0, A), o.Tensor(None, 0, B), TC, 0.0, beta, N, rnd, g)
+        if None not in packs:
+            got = o.contract_tensor(o.Tensor(None, 0, A), o.Tensor(None, 0, B), TC, alpha, beta, N,
+                                    rnd, g, packs=tuple(packs), k_align=pol)
+            w = flagged()
+            assert all(nan(q) if any(w.get(p, (False,))) else same_bits(q, ref)
+                       for p, (q, ref) in enumerate(zip(got, plain)))
+            st["both"] += 1
+
+    # Labels are matched by mode position. One pack of B, made in pieces, serves both operands of
+    # V(a c b d) = B(a c Q) B(b d Q); then V, with equal extents of a and b, is packed in pieces
+    # along b or a (ORDER_GIVEN) and read under other label numbers: R(i a b) = t(i c d) V(a c b d).
+    def dense(ext, lab):                              # last mode fastest
+        return o.Desc(ext, [math.prod(ext[p + 1:]) for p in range(len(ext))], lab)
+
+    def filled(T, pd, boxes):
+        out = bytearray(rng.randbytes(o.pack_lower(pd).pack_bytes))
+        o.pack_begin(pd, out)
+        for s, e in boxes:
+            o.pack_piece(cut(T, s, e), pd, s, out)
+        return o.PackedOperand(pd, out)
+
+    a, b, c, d, q, i = range(6)
+    n, nc, nq = 3, 2, 5
+    TB = tensor_for(dense([n, nc, nq], [a, c, q]), rng)
+    pdB = o.PackDesc(dense([n, nc, nq], [71, 72, 73]), 9, "RN", o.ORDER_AUTO, [73], [])
+    pB = filled(TB, pdB, [([x, 0, 0], [1, nc, nq]) for x in range(n)])
+    Vd = dense([n, nc, n, nc], [a, c, b, d])
+    sides = [dense([n, nc, nq], lab) for lab in ([a, c, q], [b, d, q])]
+    V0 = o.Tensor([0.0] * (n * nc) ** 2, 0, Vd)
+    want = o.contract_tensor(*(o.Tensor(TB.buf, TB.base, x) for x in sides), V0, 1.0, 0.0, 9)
+    got = o.contract_tensor(*(o.Tensor(None, 0, x) for x in sides), V0, 1.0, 0.0, 9, packs=(pB, pB))
+    assert all(same_bits(x, y) for x, y in zip(got, want)), "one pack for both operands"
+    TV = tensor_for(Vd, rng)                          # not symmetric: an exchange of a, b shows
+    Tt = tensor_for(dense([4, nc, nc], [i, c, d]), rng)
+    R0 = o.Tensor([0.0] * (4 * n * n), 0, dense([4, n, n], [i, a, b]))
+    want = o.contract_tensor(Tt, TV, R0, 1.0, 0.0, 9)
+    for rows, cutmode in (([81, 83], 2), ([83, 81], 0)):          # the slowest row label is cut
+        pdV = o.PackDesc(dense([n, nc, n, nc], [81, 82, 83, 84]), 9, "RN", o.ORDER_GIVEN,
+                         [84, 82], [], rows=rows)
+        pV = filled(TV, pdV, [([x if p == cutmode else 0 for p in range(4)],
+                               [1 if p == cutmode else e for p, e in enumerate(Vd.extent)])
+                              for x in range(n)])
+        got = o.contract_tensor(Tt, o.Tensor(None, 0, Vd), R0, 1.0, 0.0, 9, packs=(None, pV))
+        assert all(same_bits(x, y) for x, y in zip(got, want)), "V in pieces"
+        # the documented limit: modes a and b exchanged in the plan's descriptor are not detected
+        ex = o.contract_tensor(Tt, o.Tensor(None, 0, o.Desc(Vd.extent, Vd.stride, [b, c, a, d])), R0,
+                               1.0, 0.0, 9, packs=(None, pV))
+        assert all(same_bits(ex[(r * n + x) * n + y], want[(r * n + y) * n + x])
+                   for r in range(4) for x in range(n) for y in range(n)) and ex != want
+
+    # an empty piece is legal whatever its other ranges are; the overflow rule on its own strides
+    pd = o.PackDesc(o.Desc([3, 4, 5], [1, 3, 12], [1, 2, 3]), 3, "RN", o.ORDER_AUTO, [3], [])
+    assert o.piece_layout(pd, [0, 0, 1], [3, 0, 2]) == (0, 0, 0)
+    buf = bytearray(o.pack_lower(pd).pack_bytes)
+    try:
+        o.pack_piece(o.Tensor([], 0, o.Desc([3, 4, 5], [1, 2**62, 3], [1, 2, 3])), pd, [0] * 3, buf)
+        raise AssertionError("overflowing piece strides accepted")
+    except o.InvalidValue:
+        pass
+
+    # X whose elements share addresses: imd_pack accepts it, the piece calls refuse it
+    Xs = o.Desc([2, 2, 3], [3, 3, 1], [1, 2, 3])
+    pd = o.PackDesc(Xs, 3, "RN", o.ORDER_AUTO, [3], [])
+    n = len(o.pack(tensor_for(Xs, rng), pd))
+    for f in (lambda: o.pack_begin(pd, bytearray(n)), lambda: o.piece_layout(pd, [0] * 3, [2, 2, 3])):
+        try:
+            f()
+            raise AssertionError("shared addresses accepted")
+        except o.InvalidValue:
+            pass
+    assert st["fills"] > 80 and st["both"] > 20 and st["refused"] > 100 and st["batch"] > 10 and \
+        min(st["nan"], st["kept"], st["partner_nan"], st["missing_rows"], st["fmt2"]) > 20, st
+    RESULTS["pieces"] = st
+
+
 def main():
     t0 = time.time()
     for name, fn in (("primitives+negatives", test_primitives),
@@ -2436,14 +2718,15 @@ def main():
                      ("packed operands (10)", test_packed),
                      ("k alignment (11, v1.13 §4b)", test_k_align),
                      ("K-weights (12, NOTES-C1)", test_kweights),
-                     ("K-segments (13, NOTES-C1)", test_segments)):
+                     ("K-segments (13, NOTES-C1)", test_segments),
+                     ("pieces (14, issue 82)", test_pieces)):
         t1 = time.time()
         fn()
         print(f"PASS  {name:24s} {time.time() - t1:7.1f}s", flush=True)
     hi, hi_rn, lo = sigma_extremes()
     print()
     print("moduli source:", o.MODULI_SOURCE)
-    for key in ("tensor", "packed", "k_align", "kweights", "segments", "params_crosscheck", "fma_checked", "crt_L128_N17_overflows", "neg_rn_without_kappa",
+    for key in ("tensor", "packed", "pieces", "k_align", "kweights", "segments", "params_crosscheck", "fma_checked", "crt_L128_N17_overflows", "neg_rn_without_kappa",
                 "rn_boundary_N2_k32041", "sweep_runs", "determinism_runs"):
         print(f"{key}: {RESULTS[key]}")
     print(f"bound tightness: max |emul-exact|/l1-bound = {BOUND_STATS['l1_max_ratio']:.3f}; "

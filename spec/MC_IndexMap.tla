@@ -153,6 +153,18 @@
 (*               semantic invariant depends on them); the models show the  *)
 (*               enumerated space distinguishes every adjacent pair.       *)
 (*                                                                         *)
+(* Packed operands without their FP64 data (DESIGN §6b.12): the null rule  *)
+(* of imd_contract_packed; nul x mode x alpha = 0 (ExNoData), k = 0 and     *)
+(* empty outputs, C apart from A and B or on A's memory:                   *)
+(*  pos_pack_nodata_a / _b / _ab   A / B / both packed                      *)
+(*  neg_nodata_inline  Drop "NoDataInline": a null in-line operand is       *)
+(*               accepted: NoNullDeref.                                     *)
+(*  neg_nodata_direct  Drop "NoDataDirect": a null packed operand accepted  *)
+(*               in mode DIRECT: NoNullDeref.                               *)
+(*  neg_nodata_strict  Drop "NoDataStrict": always rejected: StatusCorrect. *)
+(*  neg_witness_reuse_tile  NeverReusesTile (pos_pack_nodata_a: C is        *)
+(*               accepted on the memory of the dropped tile).               *)
+(*                                                                         *)
 (* D1 packed operands (DESIGN §6b; every model above has Packing = "none", *)
 (* PackEnum = "plan"). Witnesses "pk_*" at the end of this module.         *)
 (*  pos_pack_a      A packed, ranks <= 2, ColRow, every order of the plan's *)
@@ -203,6 +215,10 @@
 (*  neg_hwgemm_kappa    KappaScope;  neg_hwgemm_limit_nok  GemmDimsFit    *)
 (*  neg_hwgemm_ws_pad_n WorkspaceExact (PadQ = 4)                         *)
 (*  neg_hwgemm_witness_mixed  HwGemmNotMixed: a mixed call is reachable.   *)
+(*  pos_hwgemm_order    the operand's row order (HwOrders): up to three     *)
+(*                  labels in A and C, dense, in every label order.        *)
+(*  neg_hwgemm_order_stale / _k      EinsumPreserved / HwOrderExact        *)
+(*  neg_hwgemm_witness_order_i / _j  the rule fires for I and for J.       *)
 (***************************************************************************)
 EXTENDS IndexMap
 
@@ -259,6 +275,12 @@ ExOrder   == {Ex("EMULATE", nl, ms, wp, dw) :
                 dw \in {-1, 0}}
              \cup {ExA0("EMULATE", nl, Mis0, <<"far", "after", 0>>, 0) :
                     nl \in {{}, {"A"}, {"B"}, {"A", "B"}, {"ws"}}}
+\* §6b.12: which pointers are null x mode x alpha = 0.
+ExNoData  == {[Ex(md, nl, Mis0, <<"far", "after", 0>>, 0) EXCEPT !.a0 = a] :
+                md \in {"EMULATE", "DIRECT"}, a \in BOOLEAN,
+                nl \in {{}, {"A"}, {"B"}, {"A", "B"}, {"C"}, {"ws"}}}
+C0100     == {0, 100}
+B50       == {50}
 \* §3.2 kappa policy: mode x rounding (rn) x symbolic T (tn).
 ExK(md, r, t) == [XDef EXCEPT !.mode = md, !.rn = r, !.tn = t]
 ExKappa   == {ExK("EMULATE", TRUE, t) : t \in 1..3}
@@ -862,6 +884,23 @@ ASSUME "pk_order" \in MustCover =>
 \* scatter-vector cells: 104 bytes, 112 aligned) plus PB = 4 * HwElemBytes.
 ASSUME "hwmix" \in MustCover /\ PadQ = 2 /\ AlignWS = 16 =>
          WsSizeDesign(WMix, "HWGEMM") = 112 + AlignUp(4 * HwElemBytes)
+
+\* Row orders (DESIGN §6i.2), the J rule's boundary: C[1,2,4] = sum_3 A[1,2,3]
+\* B[3,4], A dense with label 1 fastest, C with label 2 fastest (swapped:
+\* post-swap B = the caller's A, J = {1, 2}, I = {4}, m = e, k = 2). In the
+\* operand's order C's neighbours are p = 2 columns apart: 3 m p <= 32 k up to
+\* m = 10 (in place, C scattered), not at 11 (packed, C affine).
+WOrdJ(e) == D(T(0, <<1, 2, 3>>, <<2, 2, 2>>, <<1, 2, 4>>), T(0, <<3, 4>>, <<2, e>>, <<1, 2>>),
+              T(100, <<1, 2, 4>>, <<2, 2, e>>, <<2, 1, 4>>))
+\* Three J labels, C in the order (1, 3, 2), the operand (1, 2, 3): label 1 stays
+\* first, p = 1, so the operand's order is taken for any m, and columns pair.
+WOrdP == D(T(0, <<1, 2, 3, 4>>, <<2, 2, 2, 2>>, <<1, 2, 4, 8>>), T(0, <<4, 5>>, <<2, 24>>, <<1, 2>>),
+           T(100, <<1, 2, 3, 5>>, <<2, 2, 2, 24>>, <<1, 4, 2, 8>>))
+ASSUME Drop = "none" =>
+         LET h(e) == LowerTop(WOrdJ(e), "HWGEMM").hw
+             L == LowerTop(WOrdP, "HWGEMM")
+         IN  /\ h(10).B.aff /\ ~h(10).C.aff /\ ~h(11).B.aff /\ h(11).C.aff
+             /\ L.hw.B.aff /\ ~L.hw.C.aff /\ L.hwPair
 
 -----------------------------------------------------------------------------
 (* IMD_HWGEMM negative models: each Drop's failure pinned to its witness   *)

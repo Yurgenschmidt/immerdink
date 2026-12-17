@@ -81,6 +81,13 @@ Native FP64 is **not** correctly rounded, unlike the emulated path (DESIGN §3.7
   discriminates: the reversed-order and one-rounding-per-instruction models mismatch on
   1–74 % of outputs. CUTLASS's Sm80 8×8×4 `device::Gemm` (64×64×16, 3 stages, TN and NN, k up
   to 4097 with a partial last K tile) is bit-identical to DIRECT's chain on every output.
+  **Caveat found by the stage-1 kernel tests (2026-11-17):** the sign of a zero. The bench's
+  data never produced a −0 sum, but DIRECT can: when a negative product underflows to −0 and
+  every other term is a zero. CUTLASS zero-fills a partial K tile, so the GEMM then adds
+  +0·+0 products, and −0 + (+0) = +0. Probe (`a = [−5e−324, −0, …]`, `b = [0.25, 1, …]`):
+  DIRECT −0 at every k; HWGEMM +0 at k = 2, 4, 15, 17 and −0 at k = 16, 32 (K tile 16).
+  Subnormals are not flushed. DESIGN §6i.4 now states identity up to the sign of a zero
+  element when k mod K_t ≠ 0.
   **Confirmed on sm_90 (H100 and H200, PACE embers/inferno, 2026-11-17)** by the same program
   built with `-DBITID_SM90`: the m16n8k4 instruction and CUTLASS's Sm90 16×8×4 `device::Gemm`
   equal the chain on every input family, layout and shape. cuBLAS 13.08 DGEMM was also bitwise
@@ -214,6 +221,30 @@ of `cutlass_profiler` (faster to build; same kernels).
   bit identity and the K-slab contract, epilogue fusion for scattered C, exact workspace
   accounting, no cuBLAS dependency).
 
+**Tile order result (2026-12-07, `bench/hwgemm_tune.cu`; H100 job 16781910, H200 job 16781942).** The first
+hypothesis above holds. The tile order is the order in which a launch hands out C's tiles to the GPU's
+blocks; "width 8" walks C in strips of 8 tile columns, "width 1" is the plain order used until now.
+128×128 tiles, TFLOPS (mean of two passes), A and B both K-contiguous (TN) / only B (NN):
+
+| shape | card | cuBLAS | width 1 | width 8 | width 8 / cuBLAS |
+|---|---|---|---|---|---|
+| 8192³ | H100 | 55.0 / 54.2 | 47.8 / 47.9 | 51.4 / 51.3 | 93 / 95 % |
+| 8192³ | H200 | 48.5 / 47.9 | 43.2 / 43.5 | 45.8 / 45.9 | 94 / 96 % |
+| 8192 × 8192 × 512 | H100 | 51.6 / 47.8 | 42.6 / 44.0 | 44.5 / 45.7 | 86 / 96 % |
+| 8192 × 8192 × 512 | H200 | 45.7 / 43.2 | 40.1 / 40.2 | 41.8 / 42.2 | 91 / 98 % |
+| 4096³ | H100 | 52.7 / 53.1 | 49.5 / 50.2 | 50.0 / 50.6 | 95 / 95 % |
+| 4096³ | H200 | 46.4 / 47.0 | 44.7 / 44.8 | 45.0 / 45.4 | 97 / 97 % |
+
+- **Prediction and why it was wrong.** Predicted 0 to +3 %, because cuBLAS's own launches show a plain
+  grid without strips, so the order did not look like its advantage. That overlooked power, which is the limiter at 8192³. On H100 the rate per MHz hardly changes with
+  the order, and the clock rises (TN 1605 → 1725 MHz): data that is not fetched again from HBM leaves more
+  power for the cores (inferred; HBM traffic was not counted).
+- **Width.** 4 and 8 are within 3 % of each other; 8 is the better or equal one on most shapes. Width 2 gives little.
+  One width for both cards and every tile, so there is nothing to select per device.
+- **What is left** (about 5 % at 4096³ on H100) is work per clock, not data movement: the main loop.
+- **Method.** On a power-limited card read clock and power beside the rate. A change that raises the rate at constant
+  rate per MHz saved energy; one that raises the rate per MHz removed stalls.
+
 ### 4.4 Per hardware class
 
 - **sm_90 (H100, H200)**: the target; tile rule and calibration there, with its own table set
@@ -346,8 +377,9 @@ with mode EMULATE) and is not proposed here.
   per shape is a deliverable.
 - **Q6 (Eric, 2026-11-16):** rename the mode to `IMD_HWGEMM` and keep FP32 in view (§4.6):
   `struct_size`, `dtype` and `compute` go into the same `imd_options_t` break as `k_slab`.
-- **Q5 (reviewer: defer):** reusable FP64 packs later; HWGEMM accepts and ignores int8 packs
-  like DIRECT.
+- **Q5 (reviewer: defer):** reusable FP64 packs later; HWGEMM accepts and ignores int8 packs.
+  Their row, K and batch orders are ignored too (DESIGN §6i.1): a native plan given packs is the
+  plan without them.
 - **§4.5 (reviewer: sound in intent, with changes 1–6).**
 
 ## 7. Plan and gates

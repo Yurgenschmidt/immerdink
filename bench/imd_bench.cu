@@ -641,7 +641,8 @@ struct Options {
   long long samples = 256;
   int phase_reps = 5;  // profiled imd calls (per-phase marks), after the timed loop
   std::vector<int> vec_modes = {IMD_VEC_GENERATE};  // imd: --vec generate,resident (v1.2)
-  int mode = IMD_EMULATE;  // imd: --mode emulate|direct (B2 calibration of the DIRECT kernel)
+  int mode = IMD_EMULATE;  // imd: --mode emulate|direct|hwgemm (B2 calibration of the DIRECT kernel; issue 75: the FP64 tensor-core GEMM)
+  std::vector<long long> k_slabs = {0};  // imd with --mode hwgemm: --k-slab 0,512 (DESIGN §6i.3; 0 = no slabs)
   std::vector<int> groups = {0};  // imd: --g 1,2,4,0 (residue group size g; 0 = N)
   // imd: --k4 rule,tune,0,1,2,3 (A3: the K4 configuration; -1 = the plan-time rule, -2 =
   // the k4_tune plan option, 0.. = forced through the benchmark hook)
@@ -1555,7 +1556,7 @@ struct Bench {
     };
     std::vector<int32_t> la, lb, lc;
     imd_tensor_t A = t(c.A, la), B = t(c.B, lb), C = t(c.C, lc);
-    imd_options_t opt{N, 0, IMD_RN, o.mode, IMD_VEC_GENERATE, IMD_K4_TUNE_OFF};
+    imd_options_t opt{sizeof(imd_options_t), N, 0, IMD_RN, o.mode, IMD_VEC_GENERATE, IMD_K4_TUNE_OFF, IMD_F64, IMD_COMPUTE_DEFAULT, 0, 0};
     size_t wsb = 0;
     CI(imd_workspace_size(&A, &B, &C, &opt, &wsb));
     imd_plan_t plan = nullptr;
@@ -2040,14 +2041,14 @@ struct Bench {
     e.num("acc_vs_dgemm_max_cw", mx).num("acc_vs_dgemm_mean_cw", h[2] ? sm / double(h[2]) : NAN);
   }
 
-  void method_imd(int N, int vec_mode, int g, int k4 = -1) {
+  void method_imd(int N, int vec_mode, int g, int k4 = -1, long long k_slab = 0) {
     auto t = [&](const Operand& x, std::vector<int32_t>& lab) {
       lab.assign(x.labels.begin(), x.labels.end());
       return imd_tensor_t{int32_t(x.labels.size()), x.extent.data(), x.stride.data(), lab.data()};
     };
     std::vector<int32_t> la, lb, lc;
     imd_tensor_t A = t(c.A, la), B = t(c.B, lb), C = t(c.C, lc);
-    imd_options_t opt{N, g, IMD_RN, o.mode, vec_mode, k4 == -2 ? IMD_K4_TUNE_ON : IMD_K4_TUNE_OFF};
+    imd_options_t opt{sizeof(imd_options_t), N, g, IMD_RN, o.mode, vec_mode, k4 == -2 ? IMD_K4_TUNE_ON : IMD_K4_TUNE_OFF, IMD_F64, IMD_COMPUTE_DEFAULT, 0, k_slab};
     size_t wsb = 0;
     CI(imd_workspace_size(&A, &B, &C, &opt, &wsb));
     imd_lowering_t low{};
@@ -2168,6 +2169,8 @@ struct Bench {
         .integer("k_align", low.k_align).integer("k_hat", (long long)low.k_hat);
     std::string vs = vec_mode == IMD_VEC_RESIDENT ? gs + " vec=resident" : gs;
     if (o.mode == IMD_DIRECT) vs += " mode=direct";
+    if (o.mode == IMD_HWGEMM) vs += " mode=hwgemm";
+    if (k_slab > 0) vs += " kslab=" + std::to_string(k_slab);
     if (k4 == -2) vs += " k4=tune";
     else if (k4 >= 0) vs += " k4=" + std::to_string(k4);
     if (o.l2_flush) vs += " l2=flush";
@@ -2245,7 +2248,7 @@ struct Bench {
       return imd_tensor_t{int32_t(x.labels.size()), x.extent.data(), x.stride.data(), lab.data()};
     };
     imd_tensor_t A = t(c.A, P->la), B = t(c.B, P->lb), C = t(c.C, P->lc);
-    imd_options_t opt{d.N, d.g, IMD_RN, IMD_EMULATE, d.vec, d.k4 == -2 ? IMD_K4_TUNE_ON : IMD_K4_TUNE_OFF};
+    imd_options_t opt{sizeof(imd_options_t), d.N, d.g, IMD_RN, IMD_EMULATE, d.vec, d.k4 == -2 ? IMD_K4_TUNE_ON : IMD_K4_TUNE_OFF, IMD_F64, IMD_COMPUTE_DEFAULT, 0, 0};
     // ka=: the K alignment of this side's sizing, lowering and plan (the host library's test
     // hook, resolved once at plan creation; the plan keeps its A), restored to the run's
     // --k-align afterwards. Times A = 16 against A = 64 interleaved in one process.
@@ -2419,7 +2422,7 @@ struct Bench {
     };
     std::vector<int32_t> la, lb, lc;
     imd_tensor_t A = t(c.A, la), B = t(c.B, lb), C = t(c.C, lc);
-    const imd_options_t opt{N, 0, IMD_RN, IMD_EMULATE, IMD_VEC_GENERATE, IMD_K4_TUNE_OFF};
+    const imd_options_t opt{sizeof(imd_options_t), N, 0, IMD_RN, IMD_EMULATE, IMD_VEC_GENERATE, IMD_K4_TUNE_OFF, IMD_F64, IMD_COMPUTE_DEFAULT, 0, 0};
     imd_pack_desc_t desc{};
     desc.struct_size = sizeof desc;
     int32_t labels[64];
@@ -2655,7 +2658,7 @@ struct Bench {
       return imd_tensor_t{int32_t(x.labels.size()), x.extent.data(), x.stride.data(), lab.data()};
     };
     P->A = t(c.A, P->la), P->B = t(c.B, P->lb), P->C = t(c.C, P->lc);
-    P->opt = imd_options_t{N, g, IMD_RN, o.mode, vec_mode, IMD_K4_TUNE_OFF};
+    P->opt = imd_options_t{sizeof(imd_options_t), N, g, IMD_RN, o.mode, vec_mode, IMD_K4_TUNE_OFF, IMD_F64, IMD_COMPUTE_DEFAULT, 0, 0};
     CI(imd_workspace_size(&P->A, &P->B, &P->C, &P->opt, &P->wsb));
     CI(imd_plan_create(imd, &P->A, &P->B, &P->C, &P->opt, &P->plan));
     P->ws = DevBuf(P->wsb);
@@ -2835,6 +2838,7 @@ struct Bench {
     if (vec_mode == IMD_VEC_RESIDENT) vs += " vec=resident";
     // v1.18: the mode as method imd writes it (bench/perf_fit.py read a DIRECT window as EMULATE)
     if (o.mode == IMD_DIRECT) vs += " mode=direct";
+    if (o.mode == IMD_HWGEMM) vs += " mode=hwgemm";
     record("sustained", vs + " sustained", N, T, nullptr, flops(), P->wsb, e);
   }
 
@@ -2904,7 +2908,7 @@ void usage() {
           "  [--N 8,14,20] [--reps 10] [--warmup 2]\n"
           "  [--max-seconds 15] [--samples 256] [--phi 0.5] [--seed 1] [--phase-reps 5]\n"
           "  [--vec generate,resident] [--g 1,2,4,0 (0 = N)] [--k4 rule,tune,0,1,2,3]\n"
-          "  [--mode emulate|direct] (method imd) [--data normal|dominant|decay_opp]\n"
+          "  [--mode emulate|direct|hwgemm] [--k-slab 0,512 (hwgemm only; 0 = none)] (method imd) [--data normal|dominant|decay_opp]\n"
           "  [--pack A,B] [--reuse 1,4,16] (method packed)\n"
           "  [--duel-a default] [--duel-b k4=tune] (method duel; a side: default or a comma\n"
           "      list of N=, vec=generate|resident, g=, k4=rule|tune|0..3, k5=0|1|2|4, crt=default|int|f64, seq=default|<bits 0..511, e.g. 5, 133 or 439>, k4b=default|mma|wgmma, ka=auto|16|64, fused=default|off|a|b|ref)\n"
@@ -2948,7 +2952,7 @@ int main(int argc, char** argv) {
   static const char* const kKeys[] = {"name", "spec", "ext", "methods", "N", "reps", "warmup",
                                       "max-seconds", "samples", "phi", "seed", "phase-reps",
                                       "vec", "g", "k4", "pack", "reuse", "duel-a", "duel-b", "out",
-                                      "mode", "data", "clock-probe", "l2", "sustain-s",
+                                      "mode", "k-slab", "data", "clock-probe", "l2", "sustain-s",
                                       "sustain-warm-s", "sustain-trace-s", "k-align",
                                       "energy-warmup", "energy-seconds", "energy-max-seconds",
                                       "energy-idle", "energy-min-calls", "energy-step-ms",
@@ -3003,8 +3007,13 @@ int main(int argc, char** argv) {
         B.o.k4.push_back(v == "rule" ? -1 : v == "tune" ? -2 : std::stoi(v));
     }
     if (a.count("mode")) {
-      if (a["mode"] != "emulate" && a["mode"] != "direct") throw Failure("--mode emulate|direct");
-      B.o.mode = a["mode"] == "direct" ? IMD_DIRECT : IMD_EMULATE;
+      if (a["mode"] != "emulate" && a["mode"] != "direct" && a["mode"] != "hwgemm") throw Failure("--mode emulate|direct|hwgemm");
+      B.o.mode = a["mode"] == "direct" ? IMD_DIRECT : a["mode"] == "hwgemm" ? IMD_HWGEMM : IMD_EMULATE;
+    }
+    if (a.count("k-slab")) {
+      if (B.o.mode != IMD_HWGEMM) throw Failure("--k-slab needs --mode hwgemm");
+      B.o.k_slabs.clear();
+      for (auto& v : split(a["k-slab"], ',')) B.o.k_slabs.push_back(std::stoll(v));
     }
     if (a.count("data")) {
       if (a["data"] != "normal" && a["data"] != "dominant" && a["data"] != "decay_opp")
@@ -3122,7 +3131,8 @@ int main(int argc, char** argv) {
         for (int v : B.o.vec_modes)
           for (int g : B.o.groups)
             for (int k4 : B.o.k4)
-              if (g <= N) guarded(m, "", N, [&] { B.method_imd(N, v, g, k4); });
+              for (long long ks : B.o.k_slabs)
+                if (g <= N) guarded(m, "", N, [&] { B.method_imd(N, v, g, k4, ks); });
     } else if (m == "cutensor" || m == "cutensor-emu" || m == "dgemm" || m == "emu" || m == "gemmul8") {
       baselines(m, false);  // optional baselines (docs/BENCHMARKING.md)
     } else if (m == "energy" || m.rfind("energy-", 0) == 0) {
