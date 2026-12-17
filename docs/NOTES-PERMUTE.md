@@ -75,12 +75,14 @@ Moving one chunk of V bytes costs V over the link, and V read plus V written in 
 
 | card | link, one way | device memory | link time per GB | permute per GB, at memory speed |
 |---|---|---|---|---|
-| RTX 4090 | about 25 GB/s (PCIe 4) | 1,008 GB/s | 40 ms | 2.0 ms |
+| RTX 4090 | about 21 GB/s (PCIe 4) | 1,008 GB/s | 48 ms | 2.0 ms |
 | H100 / H200 | about 55 GB/s (PCIe 5) | 3,350 / 4,800 GB/s | 18 ms | 0.6 / 0.4 ms |
 
 The link is the limiter by a factor of 20 to 40. A permute at even a third of the memory speed is
 hidden behind the next transfer, which is why the prototype is not tuned. Speed matters only when the
-chunks are already on the GPU. (Link and memory rates are nominal, not measured here.)
+chunks are already on the GPU. (Link rates are measured with pinned host memory: the RTX 4090 of the measurements below, and an H200 at 55 GB/s. The H100 is assumed to match the H200. Memory rates are nominal.)
+
+On an H200, streaming 2.1 GB in chunks through `tests/stream_permute_example.c` (NaN fill, permute and encode) took 39.5 ms against 39.2 ms for the copies alone at N = 8, and 39.4 against 39.1 ms at N = 14 (measured).
 
 ## When you do not need this
 
@@ -131,8 +133,8 @@ three-index tensor 0.7, because its tiles jump between memory pages.
 | reversed three modes, 500^3 | 437 | 0.95 | 0.7 |
 
 Device memory is the limiter, as expected. The predictions were too low: jumping between pages cost
-little for these shapes (inferred from the small loss, not traced). Against 25 GB/s of PCIe, a permute
-takes about 6 % of the transfer's time. Small chunks and modes of only 2 or 3 elements, which leave
+little for these shapes (inferred from the small loss, not traced). Against 21 GB/s of PCIe, a permute
+takes about 5 % of the transfer's time. Small chunks and modes of only 2 or 3 elements, which leave
 part of a tile empty, were tested for correctness only, not timed.
 
 ## Step 3: encoding and permuting together
@@ -140,17 +142,17 @@ part of a tile empty, were tested for correctness only, not timed.
 **Most of it exists.** `imd_pack_piece` encodes and permutes in one pass: the piece buffer may have any
 strides, and the pack stores rows in the order the caller gives. The FP64 chunk can be dropped at once.
 
-**The one gap** is a chunk that cuts a contracted index. Each row has one scale, taken from its largest
-element, so no residue can be written before the whole row has been seen. Two ways to close it, for E
+**The one gap** is a chunk that cuts a contracted index. Each row has one scale, taken from the sum of the
+squares of its values (DESIGN §3.2), so no residue can be written before the whole row has been seen. Two ways to close it, for E
 elements of FP64, N residue bytes per element, and buffers that are small:
 
 | | (a) permute into complete rows, then encode | (b) two passes: row maxima, then encode |
 |---|---|---|
-| how | gather chunks into a staging tensor holding a block of complete rows; `imd_pack_piece`; reuse it | pass 1 keeps maximum and flag per row; pass 2 sends the data again and encodes with the final scale |
+| how | gather chunks into a staging tensor holding a block of complete rows; `imd_pack_piece`; reuse it | pass 1 keeps the sum of squares and the flag per row; pass 2 sends the data again and encodes with the final scale |
 | link traffic | 8 E once | 8 E **twice** |
 | GPU memory | N E + staging: 8 E / p if rows arrive in p groups, **8 E if every chunk touches all rows** | N E + a few bytes per row |
 | new code | none beyond this call | new encode kernels that take a given scale and write part of a row; specification and proof work |
-| same bits as one pack | yes: the encoder sees complete rows | must be shown: the scale rule also uses more than the maximum in rare rows |
+| same bits as one pack | yes: the encoder sees complete rows | must be shown: the sum must give the same scale when it is gathered in parts |
 
 The worst case for (a) is data produced strictly along the contracted index: staging is then the whole
 tensor, and the peak is (8 + N) E, the same as without chunks. If the *host* holds the whole tensor,
