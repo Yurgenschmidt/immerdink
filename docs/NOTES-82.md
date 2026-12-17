@@ -120,7 +120,10 @@ This is the main use: an operand sits in host memory, or arrives block by block.
 - All pieces on one stream share one workspace, and a contraction on that stream needs no further event.
 - If the blocks first go through pinned host buffers, the host must wait for `copied[s]` (`cudaEventSynchronize`) before it overwrites the pinned buffer s, also for the first blocks of a refill.
 - `begin` must also wait for every earlier contraction that reads the old contents of the pack.
-- On an idle GPU the transfer is the slow stage, not the encoding. Pinned memory, and more than one thread for a staging copy on the host, matter more than the piece size, as long as the pieces fill the GPU ("Advice for callers").
+- On an idle GPU the transfer is the slow stage, not the encoding. Pinned memory, and more than one thread for a staging copy on the host, matter more than the piece size, as long as the pieces fill the GPU ("Advice for callers"). Measured on an H200 with `tests/stream_encode_example.c` (2.1 GB): the copy from pinned memory took 38.9 ms and encoding 2.3 ms at N = 8 (2.7 ms at N = 14); the streamed whole took 39.1 ms. With one host thread staging into pinned buffers, the copy took about 163 ms.
+- So send FP64 and encode on the GPU. A pack sent over the link instead is no smaller than the FP64 data at N = 8 and larger above it, and encoding it again from FP64 costs much less than one crossing.
+
+**Checking a fill.** `imd_pack_piece` returns before the GPU has run, so it cannot report what the data held. Each row has one flag byte in the pack, at the `flag` region of `imd_pack_layout_t`: 0 means packed and finite, 1 that the row holds an Inf or NaN, 2 that no piece wrote it. A caller that must not discover this as NaN in an output reads the flag bytes once after the last piece: all zero means every row was packed and was finite. It does **not** find a block copied too early, too late or twice, a band that was never contracted, or two exchanged modes.
 
 **Mistakes that give a wrong finite number and no error**
 
@@ -143,7 +146,7 @@ It also finds a copy that comes too early. What such a copy wrote before the pie
 
 ### Chunks that are not complete rows
 
-A row can be encoded only once all of it is there, because its scale comes from its largest element. So the path depends on how the data arrives. Below, E is the number of elements, and N the number of moduli, which is also the bytes per element of the pack.
+A row can be encoded only once all of it is there, because its scale comes from the sum of the squares of its values (DESIGN §3.2). So the path depends on how the data arrives. Below, E is the number of elements, and N the number of moduli, which is also the bytes per element of the pack.
 
 | the data arrives as | path | GPU memory while filling, plus small chunk buffers |
 |---|---|---|
