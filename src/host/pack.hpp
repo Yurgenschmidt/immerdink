@@ -87,6 +87,10 @@ struct PieceLowered {
   PackLowered view;  // rows > 0: the piece as a pack of its own for pack_exec (b, r, fused modes over the
                      // piece's strides and ws_bytes are the piece's; N, k, k_hat and the orders the pack's)
 };
+// The struct_size rule of the input struct imd_piece_t (§6b.12), also for a chunk (permute.cpp):
+// INVALID_VALUE for NULL or a size below the first version's; NOT_SUPPORTED for non-zero bytes beyond
+// the size this library knows (a field of a later version).
+IMD_HOST_INTERNAL imd_status_t piece_struct_status(const imd_piece_t* piece);
 IMD_HOST_INTERNAL imd_status_t piece_lower(const imd_tensor_t& X, const PackLowered& pl,
                                            const imd_piece_t* piece, PieceLowered* out);
 

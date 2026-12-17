@@ -31,6 +31,7 @@
 #include "host/analysis.hpp"  // kFusedKHatMax
 #include "host/seq_config.hpp"
 #include "hwgemm.hpp"
+#include "permute.hpp"
 #include "kernels/numerics.cuh"
 #include "kernels/pack_emitter.cuh"
 #include "plan.hpp"
@@ -3108,6 +3109,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 16: case 17: case 18: case 19: case 20: case 21: case 22: return hw_kernel_versions(index - 16, binary, ptx);  // DESIGN §6i.7
     case 23: return versions_of(k5_nan, binary, ptx);   // issue 82: NaN for flagged outputs of a packed call
     case 24: return versions_of(kp_begin, binary, ptx);  // issue 82: imd_pack_begin
+    case 25: return permute_kernel_versions(binary, ptx);  // src/permute.cu (docs/NOTES-PERMUTE.md)
     default: return cudaErrorInvalidValue;
   }
 }

@@ -532,7 +532,8 @@ and it gives up §3.7's single final rounding.
      path only in the band that holds it);
    - its own RN acceptance κ_s < T(N), so a k too long for RN at small N can run in bands;
    - its own N if the caller wants (L7 takes E_s per band);
-   - packs per band: one pack per band sub-view, keyed by its k_s (§6b);
+   - packs per band: one pack per band sub-view, keyed by its k_s (§6b); docs/NOTES-82.md "One
+     pack per K band" fills them while the operand is streamed **[test: `python_device`]**;
    - its own dispatch (§4): a band of k_s = 1 is K-empty and runs DIRECT, one fma with
      `|D_s − x_s| ≤ u|x_s|`, so L7 holds for it with E_s = 0.
 3. **Result.** Deterministic for fixed bands, order and N. `oracle.contract_segments(A, B, C,
@@ -2718,7 +2719,7 @@ neg_witness_reuse_tile]**.
 with α ≠ 0 makes `imd_contract_packed` return INVALID_VALUE and touch nothing. A caller tests for this at compile time
 with `IMD_FEATURE_PACKED_NO_DATA` (immerdink.h) or `IMD_HOST_API_VERSION >= 24`. The agreement in short:
 - Flag byte of a row (`imd_pack_layout_t.flag`): 0 finite; 1 the row holds an Inf or NaN; 2 never packed (§6b.12
-  pieces; no library call writes it yet). Without the data, an output whose A row or B column has flag 1 or 2 is NaN;
+  pieces: set by `imd_pack_begin`, host API 25). Without the data, an output whose A row or B column has flag 1 or 2 is NaN;
   with the data, flag 1 takes the native path and flag 2 is NaN. All other outputs have the same bits with and without
   the data. A caller that must not see NaN reduces the flag bytes itself before the call.
 
@@ -6178,7 +6179,7 @@ its table set. `spec/devices.py` is the reference; `tests/test_devices.py` compa
 cards, injected registries, and kills eight mutants of the rule.
 
 **6h.3 Kernel code kind.** For every kernel on a fixed list (the 90 `IMD_PERF_KERNEL_*` ids, and
-`kExtraKernels` (16 when written; 25 with HWGEMM, `k5_nan` and `kp_begin`) without an id: the K1 kernels, the instantiations for many index modes, and one instance of
+`kExtraKernels` (16 when written; 26 with HWGEMM, `k5_nan`, `kp_begin` and `permute_chunk`) without an id: the K1 kernels, the instantiations for many index modes, and one instance of
 each later kernel twin; `tests/check_kernel_sites.py` fails if the kernel name of a launch site is not listed)
 `imd_device_info` calls `cudaFuncGetAttributes` once per device and classifies
 (`imd_kernel_code_kind`, version = 10 major + minor): call failed `UNUSABLE`; `binary == ptx == device` `NATIVE`;

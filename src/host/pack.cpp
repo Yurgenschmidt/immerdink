@@ -245,16 +245,21 @@ imd_status_t pack_lower(const imd_pack_desc_t& d, const KAlignSel& sel, PackLowe
   return IMD_STATUS_SUCCESS;
 }
 
-imd_status_t piece_lower(const imd_tensor_t& X, const PackLowered& pl, const imd_piece_t* piece,
-                         PieceLowered* out) {
-  PieceLowered& o = *out;
-  o = PieceLowered{};
-  o.reason = IMD_PIECE_INVALID;
+imd_status_t piece_struct_status(const imd_piece_t* piece) {
   if (piece == nullptr || piece->struct_size < sizeof(imd_piece_t)) return IMD_STATUS_INVALID_VALUE;
   const auto* bytes = reinterpret_cast<const unsigned char*>(piece);
   if (std::any_of(bytes + sizeof(imd_piece_t), bytes + piece->struct_size,
                   [](unsigned char c) { return c != 0; }))
     return IMD_STATUS_NOT_SUPPORTED;  // a field of a later version
+  return IMD_STATUS_SUCCESS;
+}
+
+imd_status_t piece_lower(const imd_tensor_t& X, const PackLowered& pl, const imd_piece_t* piece,
+                         PieceLowered* out) {
+  PieceLowered& o = *out;
+  o = PieceLowered{};
+  o.reason = IMD_PIECE_INVALID;
+  if (const imd_status_t st = piece_struct_status(piece); st != IMD_STATUS_SUCCESS) return st;
   if (piece->rank != X.rank || piece->start == nullptr || piece->extent == nullptr ||
       piece->stride == nullptr)
     return IMD_STATUS_INVALID_VALUE;

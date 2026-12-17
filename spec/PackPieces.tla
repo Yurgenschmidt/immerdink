@@ -1,6 +1,6 @@
 ----------------------------- MODULE PackPieces -----------------------------
 (***************************************************************************)
-(* Packing an operand in pieces (issue 82; design, not implemented).       *)
+(* Packing an operand in pieces (issue 82; implemented, host API 25).      *)
 (*                                                                         *)
 (* A pack is one operand X encoded for the INT8 GEMMs: per row a shift     *)
 (* (sigma) and a flag, then N planes of residues (DESIGN §6b.4). A row is  *)
