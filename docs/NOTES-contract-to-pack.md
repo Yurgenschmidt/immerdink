@@ -13,7 +13,8 @@ ladder intermediate V(abcd) = X(acQ) Y(bdQ), read by t2(ijcd) V(abcd). A prototy
 prototype's limits).
 
 **Status.** Designed (2026-12-17): DESIGN §6j, PROOFS L8 and R7, the certificates, a bit-exact model, and the
-oracle. No library code yet. This note is what the caller (ehrenfest2) may rely on once it exists; DESIGN §6j is
+oracle; in the library, the host query (host API 26). `imd_contract_to_pack` returns NOT_SUPPORTED until its
+kernels exist. This note is what the caller (ehrenfest2) may rely on once it exists; DESIGN §6j is
 the full specification.
 
 ## Terms

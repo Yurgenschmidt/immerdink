@@ -67,4 +67,20 @@ IMD_HOST_INTERNAL std::optional<WorkspaceLayout> hw_workspace_layout(const HwWor
 // k_align not 16 or 64 -> nullopt (a caller that forgot to pass the resolved A).
 IMD_HOST_INTERNAL std::optional<WorkspaceLayout> workspace_layout(const WorkspaceShape& s);
 
+// v1.26 §6j (spec/params.py to_pack_workspace): imd_contract_to_pack's workspace, the writer
+// plan's layout (total `writer_total`, W last) followed by
+//   tv  24 (rows + k_r)  int64 (W offset, sigma index, tau index) per reader row and reader k-bar
+//   tm  rows             u8 marks: rows left to K6X
+//   ts  16               int32 E_r, E_max, any writer flag, 0
+// at 256-aligned offsets (rows = the reader's b r, k_r its k). The regions after W also keep K6's
+// 4-byte loads of W inside the workspace. An empty output (rows k_r = 0) has none and total 0;
+// nullopt on uint64 overflow.
+struct ToPackLayout {
+  uint64_t tv = 0, tm = 0, ts = 0;  // offsets
+  uint64_t total = 0;
+};
+constexpr uint64_t kToPackTsBytes = 16;
+IMD_HOST_INTERNAL std::optional<ToPackLayout> to_pack_layout(uint64_t writer_total, int64_t rows,
+                                                             int64_t k_r);
+
 }  // namespace imd::detail

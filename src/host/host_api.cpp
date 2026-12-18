@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <optional>
 
 #include "analysis.hpp"
 #include "immerdink/immerdink_host.h"
@@ -71,6 +72,13 @@ static_assert(sizeof(imd_pack_layout_t) == 136, "imd_pack_layout_t v1 layout cha
 constexpr uint32_t kPackLayoutV1Size = 136;
 static_assert(sizeof(imd_piece_layout_t) == 40 && sizeof(imd_piece_t) == 32, "piece structs v1 layout changed");
 constexpr uint32_t kPieceLayoutV1Size = 40;
+
+// v1.26 (§6j): imd_output_pack_t, and the scope of imd_contract_to_pack.
+static_assert(sizeof(imd_output_pack_t) == 48, "imd_output_pack_t v1 layout changed");
+constexpr uint32_t kOutputPackV1Size = 48;
+constexpr int kToPackMaxModuli = 8;                     // P < 2^64: X fits one int64 (PROOFS L8a)
+constexpr int64_t kToPackMaxRowLength = int64_t{1} << 24;  // L8c is certified up to there
+constexpr int64_t kToPackKernels = 3;                   // K6P, K6, K6X in K5's place
 
 using imd::detail::analyze_with;
 using imd::detail::PackLowered;
@@ -328,6 +336,76 @@ imd_status_t imd_pack_layout(const imd_pack_desc_t* desc, imd_pack_layout_t* out
     }
     if (st == IMD_STATUS_SUCCESS) r.key_digest = imd::detail::key_digest(pl.key);
     return st;
+  });
+  std::memcpy(out, &r, std::min<size_t>(out->struct_size, sizeof r));
+  return static_cast<imd_status_t>(r.status);
+}
+
+// DESIGN §6j (spec/oracle.py output_pack_layout): the plan's checks (as imd_lowering_packed),
+// the reader's (imd_pack_layout), then the reasons in their order. One hook snapshot for all.
+imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B,
+                                    const imd_tensor_t* C, const imd_options_t* options,
+                                    const imd_packing_t* packing, const imd_pack_desc_t* reader,
+                                    imd_output_pack_t* out) {
+  if (reader == nullptr || out == nullptr || out->struct_size < kOutputPackV1Size)
+    return IMD_STATUS_INVALID_VALUE;
+  imd_output_pack_t r;
+  std::memset(&r, 0, sizeof r);
+  r.struct_size = out->struct_size;
+  r.status = guarded([&] {
+    const imd::detail::KAlignSel sel = imd::detail::k_align_sel();
+    Analysis an;
+    if (const imd_status_t st = analyze_with(A, B, C, options, sel, packing, &an);
+        st != IMD_STATUS_SUCCESS)
+      return st;
+    ExecPlan e;
+    if (const imd_status_t st = imd::detail::plan_data(an, &e); st != IMD_STATUS_SUCCESS)
+      return st;  // §3.2 RN acceptance
+    PackLowered pl;
+    if (const imd_status_t st = imd::detail::pack_lower(*reader, sel, &pl); st != IMD_STATUS_SUCCESS)
+      return st;
+    // The reasons (§6j, in this order). N and rounding are the plan's resolved options.
+    const int N = an.options.num_moduli;
+    const imd_tensor_t& X = *reader->tensor;
+    const auto same_modes = [&] {
+      if (X.rank != C->rank) return false;
+      for (int32_t p = 0; p < X.rank; ++p) {
+        if (X.extent[p] != C->extent[p] || X.stride[p] != C->stride[p]) return false;
+        for (int32_t q = 0; q < p; ++q)
+          if (X.label[q] == X.label[p]) return false;
+      }
+      return true;
+    };
+    if (N > kToPackMaxModuli || pl.N != N) r.reason = IMD_OUTPUT_PACK_MODULI;
+    else if (an.options.rounding != IMD_RN || pl.rounding != IMD_RN) r.reason = IMD_OUTPUT_PACK_ROUNDING;
+    else if (an.options.mode != IMD_EMULATE || e.k <= 1) r.reason = IMD_OUTPUT_PACK_NO_W;
+    else if (!same_modes()) r.reason = IMD_OUTPUT_PACK_MODES;
+    else if (pl.k > kToPackMaxRowLength) r.reason = IMD_OUTPUT_PACK_ROW_LENGTH;
+    if (r.reason != IMD_OUTPUT_PACK_OK) return IMD_STATUS_NOT_SUPPORTED;
+    // The workspace: the plan's layout (packed regions omitted), then tv, tm, ts. An empty
+    // output has none (the writer's total is 0 and so is b r k of the reader).
+    const int64_t rows = pl.b * pl.r;  // b r k = C's element count: no overflow
+    const std::optional<imd::detail::ToPackLayout> tp =
+        imd::detail::to_pack_layout(an.layout.total, rows, pl.k);
+    if (!tp) return IMD_STATUS_INVALID_VALUE;  // §4a: a size past uint64
+    // Launches: the plan's at the reference device, K5 (and k5_nan, §6b.12) replaced by K6P,
+    // K6 and K6X. An empty output launches nothing.
+    int64_t launches = 0;
+    if (e.path != imd::detail::Path::kNoop) {
+      const int64_t k4 = imd::detail::plan_k4_counts(e, imd::detail::production_launch_limits()).launches;
+      const int64_t plan = imd::detail::plan_launches(
+          e, imd::detail::fused_path(e),
+          imd::detail::fused_large(e, IMD_TABLE_SM89, imd::detail::kK4ReferenceSms),
+          an.options.vec_mode == IMD_VEC_RESIDENT, k4);
+      const int64_t k5 = e.packed != 0 ? 2 : 1;
+      launches = plan - k5 + kToPackKernels > INT32_MAX ? INT32_MAX : plan - k5 + kToPackKernels;
+    }
+    r.kernel_launches = static_cast<int32_t>(launches);
+    r.pack_bytes = pl.layout.total;
+    r.ws_bytes = tp->total;
+    r.rows = rows;
+    r.row_length = pl.k;
+    return IMD_STATUS_SUCCESS;
   });
   std::memcpy(out, &r, std::min<size_t>(out->struct_size, sizeof r));
   return static_cast<imd_status_t>(r.status);

@@ -79,6 +79,11 @@ if(Python3_FOUND)
   add_test(NAME host_python
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_host.py"
                    --host-lib "$<TARGET_FILE:immerdink_host>" --suite host -v)
+  # DESIGN v1.26 §6j (issue #135): imd_output_pack_layout == spec/oracle.py output_pack_layout (statuses and
+  # reasons in their order), imd_pack_layout and spec/params.py to_pack_workspace. CPU only, under a second.
+  add_test(NAME host_output_pack
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_output_pack.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
   # DESIGN v1.21 §6i.2 (issue #75 stage 2): the exact IMD_HWGEMM workspace (vec, PA, PB). CPU only.
   add_test(NAME hwgemm_workspace
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hw_workspace.py"

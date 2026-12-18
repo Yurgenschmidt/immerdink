@@ -321,6 +321,40 @@ int main(void) {
       CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE && out.l.rows == 7);
     }
   }
+  { /* §6j (host API 26): imd_output_pack_layout on the §4a example at N = 8: 51 reader rows of 33
+     * (K = j). Writer 28160 (W 19584 at 8448), tv 2016 at 28160, tm 51 at 30208, ts at 30464:
+     * 30720 (spec/params.py cert_workspace, §6j part). */
+    const int32_t kj[1] = {2};
+    imd_options_t o8 = opt;
+    imd_pack_desc_t rd;
+    imd_pack_layout_t rl;
+    struct {
+      imd_output_pack_t o;
+      uint64_t later;
+    } op;
+    o8.num_moduli = 8;
+    memset(&rd, 0, sizeof rd);
+    rd.struct_size = sizeof rd, rd.num_moduli = 8, rd.rounding = IMD_RN;
+    rd.order = IMD_PACK_ORDER_AUTO, rd.tensor = &C, rd.num_contracted = 1, rd.contracted = kj;
+    memset(&rl, 0, sizeof rl);
+    rl.struct_size = sizeof rl;
+    CHECK(imd_pack_layout(&rd, &rl) == IMD_STATUS_SUCCESS);
+    CHECK(sizeof(imd_output_pack_t) == 48 && IMD_HOST_API_VERSION >= 26);
+    memset(&op, 0xA5, sizeof op);
+    op.o.struct_size = sizeof op; /* a later caller: the fields this library knows, no more */
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_SUCCESS);
+    CHECK(op.o.status == 0 && op.o.reason == IMD_OUTPUT_PACK_OK && op.o.ws_bytes == 30720 &&
+          op.o.pack_bytes == rl.pack_bytes && op.o.rows == 51 && op.o.row_length == 33 &&
+          op.o.kernel_launches > 0 && op.later == 0xA5A5A5A5A5A5A5A5u);
+    CHECK(imd_output_pack_layout(&A, &B, &C, &opt, NULL, &rd, &op.o) == IMD_STATUS_NOT_SUPPORTED &&
+          op.o.reason == IMD_OUTPUT_PACK_MODULI && op.o.ws_bytes == 0); /* N = 9 */
+    op.o.struct_size = 47, op.o.rows = 7;
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_INVALID_VALUE &&
+          op.o.rows == 7);
+    op.o.struct_size = sizeof op.o;
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, NULL, &op.o) == IMD_STATUS_INVALID_VALUE);
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, NULL) == IMD_STATUS_INVALID_VALUE);
+  }
   /* The test hook forces A (16 or 64; 0 = AUTO; anything else: 1, nothing changed). */
   CHECK(imd_test_set_k_align(32) == 1 && imd_test_set_k_align(64) == 0);
   {
