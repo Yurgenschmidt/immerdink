@@ -24,11 +24,13 @@ is the full specification.
 | d | K5 + `imd_pack` | K6P + K6 + K6X | Saved per element of V, whole tile |
 |---|---|---|---|
 | 1472 | 45.5 to 45.9 ps | 33.2 ps | 13.2 ps |
-| 1470 | 45.5 to 45.9 ps | 59.4 ps | -11.7 ps (slower) |
+| 1470 | 45.5 to 45.9 ps | 35.8 ps | 9.9 to 10.7 ps |
 
-The call is fast only where K6 can load 4 bytes of a plane at once: the reader's fastest contracted index is the
-writer's fastest output index, and its extent is a multiple of 4 (d above). Elsewhere K6 loads one byte per element and
-the call is slower than the two calls it replaces; the bytes are the same.
+The call is fast where K6 can load 4 bytes of a plane at once: the reader's fastest contracted index is the writer's
+fastest output index (d above). With d a multiple of 4 that is one aligned load; otherwise two aligned loads and a
+shift, about 2.5 ps slower. Where the reader's fastest contracted index is another one, K6 loads one byte per element
+and the call is slower than the two calls it replaces (59.4 ps for K6P + K6 + K6X at d = 1470 when it did so); the
+bytes are the same.
 
 ## Terms
 
@@ -88,7 +90,7 @@ order).
 
 The design draft also had a refusal when a reader row does not run along a writer row (NO_RUN). It is dropped:
 every order is correct, and only the speed differs (the 4-byte loads apply where the reader's fastest contracted
-index is the writer's fastest output index, with an extent that is a multiple of 4; see "Speed, measured"). The
+index is the writer's fastest output index; see "Speed, measured"). The
 maintainer kept this choice (2026-12-17).
 
 ## The bytes guarantee
@@ -118,8 +120,8 @@ index (index vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4
 | Workspace and the partition of the pack | `cert_workspace`, `cert_pack_layout` |
 | Bytes equal the two calls | oracle test (15), and the model `spec/to_pack.py` against it in `spec/test_to_pack.py`, with planted bugs, each caught |
 | L8 and R7 for all inputs | hand proofs in PROOFS.md; not in Lean |
-| The kernels K6P, K6 and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_steps`, `_exact`, `_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle, with K6 on and with the test hook that sends every row to K6X (`--mark-all`); compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
-| K6 decides as the model does | the same test: K6's marks equal `spec/to_pack.py`'s in every case; rows built on a scale step reach K6X (53 in the steps suite), random rows do not |
+| The kernels K6P, K6 and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_steps`, `_exact`, `_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle, rows of 4500 to 8192 elements on each of K6's load paths (byte, aligned, shifted) included, with K6 on and with the test hook that sends every row to K6X (`--mark-all`); compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
+| K6 decides as the model does | the same test: K6's marks equal `spec/to_pack.py`'s in every case; rows built on a scale step reach K6X (65 in the steps suite, 12 of them in rows of 4890 elements), random rows do not |
 | The call launches the query's `kernel_launches` | the same test, with the allocation shim (at the production limits: a test limit on the K chunks changes the plan, not the query) |
 | Every kernel launched is covered by the device-status check | `tests/check_kernel_sites.py` (ctest `device_kernel_sites`) |
 | Bytes on a full ladder tile | `bench/to_pack_tile.cu` (1.5 GB pack, RTX 4090): every byte equal at d = 1470 and 1472 |

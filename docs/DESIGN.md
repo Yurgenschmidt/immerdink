@@ -6437,9 +6437,7 @@ against the oracle and `to_pack_workspace`), and `imd_contract_to_pack` with `IM
 checks, the front half of `imd_contract`, K6P, K6 for the rows it decides, and K6X for the rest (issue 135 steps 4
 and 5). The call launches exactly the query's `kernel_launches`. `tests/test_contract_to_pack.py` checks every byte
 of the pack against `imd_contract_packed` + `imd_pack` and the oracle, and K6's marks against `spec/to_pack.py`.
-Not yet: the Python front end, and 4-byte loads where the reader's fastest K index has an extent that is not a
-multiple of 4 (K6 then loads one byte per element, see "Predicted time"). The agreement with the caller is
-docs/NOTES-contract-to-pack.md.
+Not yet: the Python front end. The agreement with the caller is docs/NOTES-contract-to-pack.md.
 
 **What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
 element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
@@ -6539,8 +6537,10 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 - An element's W offset, σ index and τ index are sums over C's modes of one term each, so tv holds, for every reader
   row and every reader k̄, the three partial sums (int64): `λ m n̂ + ī n̂ + j̄`, `λ m + ī`, `λ n + j̄` split by the modes
   in the reader's row classes and in its K class. K6 adds two entries per element. Where consecutive k̄ of the reader are
-  consecutive bytes of W (the reader's fastest K index is the writer's j̄), K6 loads 4 bytes of a plane at once;
-  elsewhere one. Any order is correct; this one is faster.
+  consecutive bytes of W (the reader's fastest K index is the writer's j̄), K6 loads the 4 bytes of a group of a plane
+  at once: in one aligned 4-byte load when that index's extent and every other W unit are multiples of 4, else from
+  the two aligned words that hold them, with a funnel shift (a group across the end of a run of that index takes one
+  byte per element). Elsewhere one byte per element. Any order is correct; this one is faster.
 - K6 reads W, σ, τ, tv and ts, and writes tm and the rows it decides: W's padding columns j̄ ≥ n are never read. K6X reads W, σ, τ, fA, fB, tv and tm.
 - K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
@@ -6554,7 +6554,7 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 | ts | 16 | int32 E_r, E_max, any writer flag, 0 |
 
 at 256-aligned offsets after the writer's total (b'r' and k' are the reader's rows and k). The regions after W also keep
-K6's 4-byte loads of W inside the workspace. **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
+K6's 4-byte loads of W inside the workspace (a load reads only the aligned words that hold the bytes it needs). **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
 partition the pack)]**
 
 **Predicted time.** Not in the §6c model yet. Measured with the prototype of K6 (one H200 at 560 W, N = 8, the ladder
@@ -6563,10 +6563,11 @@ per element of C on the conversion alone, 6.03 ps over the whole tile. The proto
 and r a multiple of 16, and wrote no K padding, tail or flags; the library's K6P, index vectors and K6X are not in that
 figure. Random rows of 64 elements: 0 of 20,000 undecided (model).
 Measured with the library (`bench/to_pack_tile.cu`, one RTX 4090 at 450 W, N = 8, a 256, b 8, c 64, Q 2976, mixed
-row scales, median of 20 after 10 warm-up pairs): with d = 1472, K6P + K6 + K6X take 33.2 ps per element of C
-against 45.5 to 45.9 for K5 + `imd_pack`, and the call saves 12.5 to 13.2 ps over the writer or the whole tile; with
-d = 1470 the 4-byte loads do not apply (d is not a multiple of 4), K6 takes 59.2 ps and the call is 12.7 ps
-slower than the two calls. No row was undecided in either.
+row scales, median of 20 after 10 warm-up pairs), against 45.5 to 45.9 ps per element of C for K5 + `imd_pack`:
+with d = 1472 (aligned loads) K6 takes 33.1 ps and the call saves 12.0 to 13.3 ps over the writer or the whole tile;
+with d = 1470 (shifted loads) K6 takes 35.6 ps and the call saves 9.6 to 10.7 ps. Predicted for d = 1470: K6 33.5
+to 36.5 ps, from the prototype's 35.0 ps with the same loads. With one byte per element K6 took 59.2 ps at d = 1470.
+No row was undecided.
 
 **Python.** `spec/to_pack.py` is the bit-exact model of K6P, K6 and K6X; `spec/test_to_pack.py` checks it against the
 oracle with planted bugs (each caught); `oracle.contract_to_pack` and `oracle.output_pack_layout` are the reference.
