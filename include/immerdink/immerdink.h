@@ -195,6 +195,21 @@ IMD_API imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const im
                                          const imd_operand_t* B, double beta, double* C,
                                          void* ws, size_t ws_bytes, cudaStream_t stream);
 
+/* A product written as a reader's pack (DESIGN §6j, host API 26). imd_contract_to_pack computes
+ * the plan's contraction and writes, instead of C in FP64, the pack of C under the descriptor of
+ * `reader` (a later contraction that reads C as a packed operand): exactly the bytes of
+ *     imd_contract(plan, 1.0, A, B, 0.0, C, ...);  imd_pack(reader, C, packed, ...)
+ * with no FP64 C. Scope: IMD_EMULATE, N from 2 to 8, IMD_RN; imd_output_pack_layout
+ * (immerdink_host.h) says whether a call is allowed, its pack_bytes and its workspace. A and B are
+ * passed as to imd_contract_packed (the plan may be from imd_plan_create or
+ * imd_plan_create_packed). Not implemented yet in this library: it returns NOT_SUPPORTED, and the
+ * caller falls back to the two calls. Compile-time mark: */
+#define IMD_FEATURE_CONTRACT_TO_PACK 1
+IMD_API imd_status_t imd_contract_to_pack(imd_plan_t plan, const imd_operand_t* A,
+                                          const imd_operand_t* B, imd_pack_t reader, void* packed,
+                                          size_t packed_bytes, void* ws, size_t ws_bytes,
+                                          cudaStream_t stream);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

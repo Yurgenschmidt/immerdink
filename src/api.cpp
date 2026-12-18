@@ -531,6 +531,12 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
   }
 }
 
+// DESIGN §6j: declared with host API 26; the kernels K6P, K6 and K6X come next (issue #135 step 4).
+imd_status_t imd_contract_to_pack(imd_plan_t, const imd_operand_t*, const imd_operand_t*,
+                                  imd_pack_t, void*, size_t, void*, size_t, cudaStream_t) {
+  return IMD_STATUS_NOT_SUPPORTED;
+}
+
 #if defined(IMMERDINK_PROFILE) && IMMERDINK_PROFILE
 // Benchmark-only (src/profile_hooks.h): the plan's post-swap GEMM view.
 IMD_API int imd_prof_plan_dims(imd_plan_t plan, int64_t* out) {
