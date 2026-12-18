@@ -203,8 +203,8 @@ IMD_API imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const im
  * (immerdink_host.h) says whether a call is allowed, its pack_bytes and its workspace. A and B are
  * passed as to imd_contract_packed (the plan may be from imd_plan_create or
  * imd_plan_create_packed). Not implemented yet in this library: it returns NOT_SUPPORTED, and the
- * caller falls back to the two calls. Compile-time mark: */
-#define IMD_FEATURE_CONTRACT_TO_PACK 1
+ * caller falls back to the two calls. IMD_FEATURE_CONTRACT_TO_PACK is defined once the call works
+ * (step 4 of issue 135), so a caller can test for it at compile time. */
 IMD_API imd_status_t imd_contract_to_pack(imd_plan_t plan, const imd_operand_t* A,
                                           const imd_operand_t* B, imd_pack_t reader, void* packed,
                                           size_t packed_bytes, void* ws, size_t ws_bytes,

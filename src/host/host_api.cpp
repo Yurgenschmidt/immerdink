@@ -398,7 +398,7 @@ imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B
           imd::detail::fused_large(e, IMD_TABLE_SM89, imd::detail::kK4ReferenceSms),
           an.options.vec_mode == IMD_VEC_RESIDENT, k4);
       const int64_t k5 = e.packed != 0 ? 2 : 1;
-      launches = plan > INT32_MAX ? INT32_MAX : plan - k5 + kToPackKernels;
+      launches = plan - k5 + kToPackKernels > INT32_MAX ? INT32_MAX : plan - k5 + kToPackKernels;
     }
     r.kernel_launches = static_cast<int32_t>(launches);
     r.pack_bytes = pl.layout.total;

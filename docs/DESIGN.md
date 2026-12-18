@@ -110,7 +110,7 @@ Not implemented yet: no library, API or layout change until §6i's gates pass. C
 
 v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is implemented too (host API 25), marked **[v1.25]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
 
-v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the library code is not. Marked **[v1.26]**.
+v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the host query is implemented (host API 26); the call and its kernels are not. Marked **[v1.26]**.
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -7610,7 +7610,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 
 ## v1.26 (§6j `imd_contract_to_pack`: a product written as a reader's pack; designed 2026-12-17)
 
-- Designed, not implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26), `imd_contract_to_pack` and
+- Implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26); `imd_contract_to_pack` is declared and
+  returns NOT_SUPPORTED. Designed, not implemented: the call itself and
   the macro `IMD_FEATURE_CONTRACT_TO_PACK`, the kernels K6P, K6 and K6X in K5's place, and the workspace rows tv, tm and
   ts after W (§4a). The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
   format, the key, §3 or any existing call.
