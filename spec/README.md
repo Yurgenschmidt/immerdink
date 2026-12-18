@@ -1,6 +1,6 @@
 # spec/ — the executable theory of immerdink
 
-Everything in DESIGN.md that can be checked is checked here, in four complementary ways:
+Everything in DESIGN.md that can be checked is checked here, in four complementary ways, plus one model of a kernel's arithmetic:
 
 | Layer | Tool | Covers | Run |
 |---|---|---|---|
@@ -8,6 +8,7 @@ Everything in DESIGN.md that can be checked is checked here, in four complementa
 | Real-width bounds, symbolically | Apalache (SMT) | the CRT word bound, the int32 chunk bound and the epilogue range **at the real widths**, as inductive invariants over unbounded integers | `spec/apalache/check.sh [name-prefix]` |
 | Real-width arithmetic | `params.py` | every constant and bound **at the real parameters**, exactly | `python3 spec/params.py --check` (`--table`, `--json`) |
 | Numerics end to end | `oracle.py` + `test_oracle.py` | bit-exact reference of DESIGN §3 at real widths, random and adversarial inputs | `python3 spec/test_oracle.py` |
+| A kernel's arithmetic, bit for bit | `to_pack.py` + `test_to_pack.py` | the model of §6j's kernels (K6P, K6, K6X) against the oracle, with planted bugs that must each be caught | `python3 spec/test_to_pack.py` |
 
 The hand proofs of the parametric lemmas (for all k, N and inputs) are in
 `docs/PROOFS.md`, as a Lean blueprint.
@@ -15,8 +16,9 @@ The hand proofs of the parametric lemmas (for all k, N and inputs) are in
 Current status:
 - 468 TLC models, all as expected (about 15 min with the default parallelism);
 - 20 Apalache checks, all as expected (about 30 s, one at a time);
-- 29/29 certificates;
-- the oracle suite passes.
+- 38/38 certificates;
+- the oracle suite passes (tests 1 to 15);
+- `test_to_pack.py` passes, every planted bug caught (27).
 
 ## Conventions
 - `<Module>.tla` is the spec. `MC_<Module>.tla` holds model values; cfgs can't hold
