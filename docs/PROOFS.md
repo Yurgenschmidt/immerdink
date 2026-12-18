@@ -524,7 +524,7 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
 - `X0 = ⌊zP/2^64⌋` is `umulhi64(z mod 2^64, P) − P·[z < 0]`, and `Δ = X − X0` satisfies `|Δ| ≤ D`: `X0 ≤ X + eP/2^64 < X0 + 1`.
 - `u = (W_0 − X0) mod 256` equals `Δ mod 256`, since `p_0 = 256`. Write `Δ = u + 256 j`. As `256 ≡ 1 (mod 255)`,
   `j ≡ W_1 − X0 − u (mod 255)`.
-- If `D ≤ 257`, then `−2 ≤ j < 1`: `j ≥ (−D − 255)/256 ≥ −2` and `j ≤ D/256`. The window `[−2, 252]` holds 255 consecutive
+- If `D ≤ 257`, then `−2 ≤ j ≤ 1`: `j ≥ (−D − 255)/256 ≥ −2` and `j ≤ D/256`. The window `[−2, 252]` holds 255 consecutive
   integers, so `j = ((W_1 − X0 − u + 2) mod 255) − 2`.
 - With `h = X0 mod 2^64`: `|X0| ≤ T² + D < 2^63`, so bit 63 of h is `[X0 < 0]`; the bytes of h sum to `h mod 255`, and
   `2^64 ≡ 1 (mod 255)`, so `s = Σ bytes(h) − bit63(h) ≡ X0 (mod 255)`, with `0 ≤ s ≤ 2040`.

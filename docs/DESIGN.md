@@ -6535,7 +6535,8 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
   in the reader's row classes and in its K class. K6 adds two entries per element. Where consecutive k̄ of the reader are
   consecutive bytes of W (the reader's fastest K index is the writer's j̄), K6 loads 4 bytes of a plane at once;
   elsewhere one. Any order is correct; this one is faster.
-- K6 reads only W, σ, τ and tv: W's padding columns j̄ ≥ n are never read. K6X reads W, σ, τ, fA, fB, tv and tm.
+- K6 reads W, σ, τ, tv and ts, and writes tm and the rows it decides: W's padding columns j̄ ≥ n are never read. K6X reads W, σ, τ, fA, fB, tv and tm.
+- K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
 
 **Workspace** (§4a): the writer plan's regions (§4a, or §6b.6 with packed operands), W last, then
