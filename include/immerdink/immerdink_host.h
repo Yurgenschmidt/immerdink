@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 25 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 26 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -95,7 +95,12 @@ extern "C" {
                                   25: 24 plus packing in pieces (§6b.12, issue 82; planned as 18):
                                       imd_piece_t, imd_pack_piece_layout, IMD_PIECE_*,
                                       imd_perf_predict_pack_piece, IMD_FEATURE_PACK_PIECES. A version
-                                      of 25 does not mean that 20-23's features exist */
+                                      of 25 does not mean that 20-23's features exist;
+                                  26: 25 plus a product written as a reader's pack (§6j):
+                                      imd_output_pack_t, imd_output_pack_layout,
+                                      IMD_OUTPUT_PACK_*, and in immerdink.h imd_contract_to_pack
+                                      with IMD_FEATURE_CONTRACT_TO_PACK. A version of 26 does
+                                      not mean that 20-23's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -509,6 +514,42 @@ IMD_API imd_status_t imd_workspace_layout_packed(const imd_tensor_t* A, const im
 IMD_API imd_status_t imd_lowering_packed(const imd_tensor_t* A, const imd_tensor_t* B,
                                          const imd_tensor_t* C, const imd_options_t* options,
                                          const imd_packing_t* packing, imd_lowering_t* out);
+
+/* ---- A product written as a reader's pack (host API 26, DESIGN §6j) ----------------------
+ * imd_contract_to_pack (immerdink.h) writes the output C of a contraction straight into the pack
+ * a later contraction (the reader) reads C from: the bytes of imd_contract (alpha = 1, beta = 0)
+ * followed by imd_pack(reader, C). This query says whether that call is allowed and what it
+ * needs. reader->tensor describes C under the reader's labels: mode p of it is mode p of C, with
+ * the same extent and stride (labels matched by position). */
+enum { IMD_OUTPUT_PACK_OK = 0,
+       IMD_OUTPUT_PACK_NO_W = 1,       /* the plan has no residues: mode DIRECT or HWGEMM, or k <= 1 */
+       IMD_OUTPUT_PACK_MODULI = 2,     /* N > 8, or the reader's N is not the plan's                 */
+       IMD_OUTPUT_PACK_ROUNDING = 3,   /* the plan or the reader is not IMD_RN                       */
+       IMD_OUTPUT_PACK_MODES = 4,      /* the reader's tensor is not C: another rank, another extent
+                                          or stride at some position, or a label used twice         */
+       IMD_OUTPUT_PACK_ROW_LENGTH = 5  /* the reader's k > 2^24                                      */ };
+typedef struct {
+  uint32_t struct_size;      /* in: sizeof(imd_output_pack_t) as the caller compiled it          */
+  int32_t  status, reason;   /* as returned; reason IMD_OUTPUT_PACK_* (OK unless NOT_SUPPORTED
+                                comes from the reasons below)                                    */
+  int32_t  kernel_launches;  /* the plan's (imd_lowering_packed, the reference device), with K5
+                                (and k5_nan) replaced by K6P, K6, K6X; 0 for an empty output     */
+  uint64_t pack_bytes;       /* imd_pack_layout(reader).pack_bytes                               */
+  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack: the plan's (§4a / §6b.6), then
+                                tv 24 (rows + row_length), tm rows and ts 16 bytes at 256-aligned
+                                offsets; 0 for an empty output                                   */
+  int64_t  rows, row_length; /* the reader's b r and k                                           */
+} imd_output_pack_t;
+/* Needs no GPU. Statuses, in this order: reader or out NULL, or out->struct_size below 48 ->
+ * INVALID_VALUE (out not written); the plan's own checks (imd_lowering_packed's statuses, the
+ * §3.2 RN acceptance included; packing NULL: both operands in-line); imd_pack_layout(reader)'s
+ * status; then NOT_SUPPORTED with the first reason of MODULI, ROUNDING, NO_W, MODES, ROW_LENGTH;
+ * else SUCCESS (reason OK). An empty output is SUCCESS with pack_bytes = ws_bytes = 0. Fields
+ * after reason are valid on SUCCESS only (0 otherwise). */
+IMD_API imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B,
+                                            const imd_tensor_t* C, const imd_options_t* options,
+                                            const imd_packing_t* packing,
+                                            const imd_pack_desc_t* reader, imd_output_pack_t* out);
 
 /* Static, human-readable name of a status ("IMD_STATUS_SUCCESS", ...). */
 IMD_API const char* imd_status_string(imd_status_t status);

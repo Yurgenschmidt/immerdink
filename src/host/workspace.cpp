@@ -108,4 +108,24 @@ std::optional<WorkspaceLayout> workspace_layout(const WorkspaceShape& s) {
   return place(bytes);
 }
 
+std::optional<ToPackLayout> to_pack_layout(uint64_t writer_total, int64_t rows, int64_t k_r) {
+  ToPackLayout L;
+  if (rows == 0 || k_r == 0) return L;
+  const auto tv = product(24, rows);
+  const auto tvk = product(24, k_r);
+  uint64_t tv_bytes = 0;
+  if (!tv || !tvk || !add_u64(*tv, *tvk, &tv_bytes)) return std::nullopt;
+  const uint64_t bytes[3] = {tv_bytes, static_cast<uint64_t>(rows), kToPackTsBytes};
+  uint64_t* const at[3] = {&L.tv, &L.tm, &L.ts};
+  uint64_t off = writer_total;  // a multiple of 256 (§4a)
+  for (int r = 0; r < 3; ++r) {
+    *at[r] = off;
+    uint64_t aligned = 0;
+    if (!align_u64(bytes[r], imd::constants::kRegionAlign, &aligned) || !add_u64(off, aligned, &off))
+      return std::nullopt;
+  }
+  L.total = off;
+  return L;
+}
+
 }  // namespace imd::detail
