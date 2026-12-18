@@ -351,4 +351,24 @@ imd_status_t piece_lower(const imd_tensor_t& X, const PackLowered& pl, const imd
   return IMD_STATUS_SUCCESS;
 }
 
+int32_t output_pack_reason(const imd_options_t& options, int64_t k, const imd_tensor_t& C,
+                           const imd_tensor_t& X, const PackLowered& pl) {
+  const auto same_modes = [&] {
+    if (X.rank != C.rank) return false;
+    for (int32_t p = 0; p < X.rank; ++p) {
+      if (X.extent[p] != C.extent[p] || X.stride[p] != C.stride[p]) return false;
+      for (int32_t q = 0; q < p; ++q)
+        if (X.label[q] == X.label[p]) return false;
+    }
+    return true;
+  };
+  const int N = options.num_moduli;
+  if (N > kToPackMaxModuli || pl.N != N) return IMD_OUTPUT_PACK_MODULI;
+  if (options.rounding != IMD_RN || pl.rounding != IMD_RN) return IMD_OUTPUT_PACK_ROUNDING;
+  if (options.mode != IMD_EMULATE || k <= 1) return IMD_OUTPUT_PACK_NO_W;
+  if (!same_modes()) return IMD_OUTPUT_PACK_MODES;
+  if (pl.k > kToPackMaxRowLength) return IMD_OUTPUT_PACK_ROW_LENGTH;
+  return IMD_OUTPUT_PACK_OK;
+}
+
 }  // namespace imd::detail
