@@ -6515,6 +6515,8 @@ d_m the least d with z ≠ 0, Â a double ≥ B √k 2^-64, ρ = (2T − κ)²/(
     lo = (√s (1 − η) − Â 2^-d_m)² (1 − η),    hi = (√s (1 + η) + Â 2^-d_m)² (1 + η)
     if s > 2^-700, lo > 0 and ⌊log4(ρ/lo)⌋ = ⌊log4(ρ/hi)⌋:  σ' = that value + E_r,  else the row is undecided
 
+The power `2^(−64−d)` is built from its exponent field, which holds it only for d ≤ 958; the clamp at 400 also keeps
+x² ≥ 2^-928 normal (L8c step 4), and s > 2^-700 bounds the error of the clamped elements (L8c step 3).
 Every z = 0 means a zero row (σ' = 0), since z = 0 iff X = 0 (L8b). Each rounding of pass 1 is inside η; that is what
 L8c proves and `cert_to_pack_interval` checks at the real constants. An undecided row and any row of a call whose
 writer has a flag, or an E outside [−960, 1022], takes the exact path. Which rows take it cannot be seen in the bytes

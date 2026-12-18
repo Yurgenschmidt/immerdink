@@ -579,7 +579,10 @@ Still taken as hypotheses:
   (`spec/test_to_pack.py`, test (15)). L8c also takes as hypotheses the IEEE properties of one rounding (relative error
   ≤ u for a normal result; a correctly rounded `sqrt` and int64-to-binary64 conversion) and the bound
   `(1 ± u)^n` on a sum of nonnegative terms along a tree of depth n − 3; its exact-rational inequalities are what
-  the certificate evaluates.
+  the certificate evaluates. The tests also check L8c's conclusion row by row, in exact rationals: on every row K6
+  decides, and on sums s placed where `√s` is just above A, `[lo, hi]` must hold every Q* that steps 3 to 6 allow for
+  the computed s; each x must be `fl(z)·2^{−64−d}` with d ≤ 400 and x² normal; and s > 2^-700. So a weaker η or
+  absolute term fails a test, not only the certificate.
 
 The following are now proved instead of assumed (R4, R5, R6):
 - the residue map's int8 range;
