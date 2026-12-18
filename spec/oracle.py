@@ -1478,6 +1478,89 @@ def lower_packed(A: Desc, B: Desc, C: Desc, mode, packs, N, rounding="RN", build
                "orders": orders}
 
 
+# ---------------------------------------------------------------------------------------
+# §6j imd_contract_to_pack (DESIGN v1.26): a product's output written as a reader's pack
+# ---------------------------------------------------------------------------------------
+#
+# The library writes, from the product's residues W, the bytes of imd_contract (alpha = 1,
+# beta = 0) followed by imd_pack under the reader's descriptor. The oracle is exactly that
+# composition; it adds only the legality rules of imd_output_pack_layout. spec/to_pack.py
+# models the kernels (K6P, K6, K6X) and is checked against contract_to_pack (test (15)).
+
+OUT_PACK_OK, OUT_PACK_NO_W, OUT_PACK_MODULI, OUT_PACK_ROUNDING, OUT_PACK_MODES, OUT_PACK_ROW_LENGTH = range(6)
+TO_PACK_N_MAX = 8                        # §6j: P < 2^64, so X fits a signed 64-bit word
+TO_PACK_K_MAX = 2**24                    # §6j: the longest reader row
+
+
+class ToPackRefused(NotSupported):
+    """imd_contract_to_pack's NOT_SUPPORTED with the query's reason (OUT_PACK_*)."""
+
+    def __init__(self, reason, msg):
+        super().__init__(msg)
+        self.reason = reason
+
+
+def output_pack_layout(A: Desc, B: Desc, C: Desc, mode, pd: PackDesc, N, rounding="RN",
+                       packs=(None, None), fmts=(None, None), k_align=None, fmt=None):
+    """imd_output_pack_layout (§6j): (reason, view, pv). First the writer plan's own checks
+    (lower / lower_packed and §3.2 RN acceptance: their exceptions), then the reader's
+    (pack_lower: its exceptions), then the reasons in this order:
+      MODULI     N > 8, or the reader's N is not the plan's;
+      ROUNDING   the plan or the reader is not RN;
+      NO_W       the plan has no residues: mode DIRECT, or k <= 1 (k = 0, or K empty);
+      MODES      the reader's tensor is not C: another rank, or at some position another
+                 extent or stride, or a label used twice (labels are matched by position);
+      ROW_LENGTH the reader's k > 2^24.
+    `packs`: the PackDesc of the caller's A and B, or None (in-line)."""
+    if any(pk is not None for pk in packs):
+        view, _ = lower_packed(A, B, C, mode, packs, N, rounding, build_vec=False, fmts=fmts,
+                               k_align=k_align)
+    else:
+        view = lower(A, B, C, mode, build_vec=False)
+    if mode == EMULATE and not view.empty_output() and view.k > 1:
+        Plan(N, view.k, rounding)                    # §3.2 RN acceptance (NotSupported)
+    pv = pack_lower(pd, fmt)
+    X = pd.tensor
+    if N > TO_PACK_N_MAX or pd.N != N:
+        reason = OUT_PACK_MODULI
+    elif rounding != "RN" or pd.rounding != "RN":
+        reason = OUT_PACK_ROUNDING
+    elif mode != EMULATE or view.k <= 1:
+        reason = OUT_PACK_NO_W
+    elif (len(X.extent) != len(C.extent) or X.extent != C.extent or X.stride != C.stride
+          or len(set(X.label)) != len(X.label)):
+        reason = OUT_PACK_MODES
+    elif pv.k > TO_PACK_K_MAX:
+        reason = OUT_PACK_ROW_LENGTH
+    else:
+        reason = OUT_PACK_OK
+    return reason, view, pv
+
+
+def contract_to_pack(A: Tensor, B: Tensor, C: Desc, pd: PackDesc, N, g=None,
+                     chunk=K_C_ALIGNED, packs=None, k_align=None, trace=None, fmt=None) -> bytearray:
+    """imd_contract_to_pack (§6j): the bytes of pack(contract_tensor(A, B, C, 1, 0, N), pd).
+    C is only a descriptor (C's FP64 buffer never exists; beta = 0 never reads it). Refused
+    calls raise ToPackRefused (the query's reason) or the plan's / the reader's exception.
+    `packs`: (PackedOperand or None, PackedOperand or None) of the caller's A and B; a packed
+    operand's buf may be None (§6b.12): its data is never needed, since a flagged output is
+    non-finite in every case and imd_pack counts it as 0 with flag 1."""
+    descs = tuple(pk.desc if pk is not None else None for pk in (packs or (None, None)))
+    fmts = tuple(pk.fmt if pk is not None else None for pk in (packs or (None, None)))
+    reason, view, pv = output_pack_layout(A.desc, B.desc, C, EMULATE, pd, N, "RN", descs,
+                                          fmts, k_align, fmt)
+    if reason != OUT_PACK_OK:
+        raise ToPackRefused(reason, f"imd_contract_to_pack: reason {reason}")
+    if pv.pack_bytes == 0:
+        return bytearray()
+    lo = sum(min(0, s * (e - 1)) for e, s in zip(C.extent, C.stride))
+    hi = sum(max(0, s * (e - 1)) for e, s in zip(C.extent, C.stride))
+    Cbuf = Tensor([math.nan] * (hi - lo + 1), -lo, C)
+    out = contract_tensor(A, B, Cbuf, 1.0, 0.0, N, "RN", g, EMULATE, chunk, trace,
+                          packs=packs, k_align=k_align)
+    return pack(Tensor(out, -lo, pd.tensor), pd, fmt=fmt)
+
+
 def einsum_addresses(A: Desc, B: Desc, C: Desc):
     """Brute-force sorted list of the einsum's (C, A, B) element-offset triples: one per
     assignment of every label (a repeated label takes one index: diagonal). Tests only."""
