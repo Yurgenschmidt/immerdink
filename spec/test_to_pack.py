@@ -8,8 +8,11 @@ followed by imd_pack. The sections:
      binary64 (underflow, overflow, the range [-960, 1022]); the overflow threshold of RN53; zero rows; long sums in one
      lane; flags; the row norm on a step of the shift rule; ties of both roundings. Each row runs through K6 (with K6X for
      the rows K6 marks) and through K6X alone; every sigma, flag and a' is compared with oracle.scale_vector and
-     oracle.quantize of D = RN53(X 2^-E), and every row K6 enters is checked against PROOFS L8a, R7 and L8c in exact
-     arithmetic (|z - 2^64 X / P| <= B, the decoded X, lo <= (1 - u)^2 Q and (1 + u)^2 Q (1 + k 2^-60) <= hi);
+     oracle.quantize of D = RN53(X 2^-E), and every row K6 decides is checked against PROOFS L8a, R7 and L8c in exact
+     arithmetic (|z - 2^64 X / P| <= B, the decoded X, lo <= (1 - u)^2 Q and (1 + u)^2 Q (1 + k 2^-60) <= hi, each x is
+     fl(z) 2^(-64-d) with d <= 400 and x^2 normal, s > 2^-700, and [lo, hi] holds every Q* that L8c allows for the
+     computed s); elements clamped at d = 400 (some past 958) and sums at and below 2^-700; the interval test alone on
+     sums just above the edge lo > 0, where a weaker slack eta or absolute term shows;
   2. chains: a true product V(abcd) = X(ac,h) Y(bd,h) (oracle.contract with its trace), then reader rows that cross the
      writer's rows and columns, with zero rows and columns and Inf / NaN; the reader's own product equals the in-line one;
   3. tensors: contract_to_pack (index vectors, K6P, K6, K6X) on V(a c b d) = X(a c Q) Y(b d Q) shapes and with packed
@@ -31,6 +34,7 @@ from fractions import Fraction as Q
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oracle as o  # noqa: E402
+import params  # noqa: E402
 import to_pack  # noqa: E402
 
 SRC = open(to_pack.__file__).read()
@@ -49,18 +53,70 @@ class Run:
             self.fail.append((name, what))
 
     def probe_for(self, X, c):
-        """L8a, R7 and L8c on a row K6 enters, in exact arithmetic."""
-        def probe(z, E, lo, hi, Er):
-            q = Q(0)
-            for x, zz, e in zip(X, z, E):
+        """L8a, R7 and L8c on a row K6 decides, in exact arithmetic: each x is fl(z) 2^(-64-d) with d clamped at 400
+        and x^2 normal; s > 2^-700; [lo, hi] holds the row's true Q* with margins, and the worst Q* that L8c allows
+        for this s (need())."""
+        def probe(z, E, Er, xs, s, lo, hi):
+            q, dm = Q(0), None
+            for x, zz, e, xx in zip(X, z, E, xs):
                 self.expect(abs(zz - Q(x << 64, c.P)) <= c.B, "L8a: |z - 2^64 X / P| <= B", (c.N, x))
                 self.expect(self.m.exact_x(zz, x % 256, x % 255, c) == x, "R7: X decoded", (c.N, x))
+                d = min(e - Er, params.TO_PACK_DCAP)
+                self.expect(xx == math.ldexp(float(zz), -64 - d) and (xx == 0 or Q(xx)**2 >= Q(1, 2**1022)),
+                            "L8c: x = fl(z) 2^(-64-d), d <= 400, x^2 normal", (c.N, e - Er, xx))
+                if zz:
+                    dm = d if dm is None else min(dm, d)
                 D, t = self.m.rn53(x, 0)
                 q += (Q(D) * Q(2)**(t - e + Er) / c.P)**2
             ck = 1 + Q(len(X), 2**60)
             self.expect(Q(lo) <= (1 - U)**2 * q and (1 + U)**2 * q * ck <= Q(hi), "L8c: Q in [lo, hi] with margins",
                         (c.N, float(q), lo, hi))
+            self.expect(s > 2.0**params.TO_PACK_S_MIN_EXP, "L8c: s > 2^-700", (c.N, s))
+            L, H = need(s, len(X), dm, c)
+            self.expect(L is not None and Q(lo) <= L and Q(hi) >= H, "L8c: [lo, hi] holds every Q* s allows",
+                        (c.N, s, lo, hi))
         return probe
+
+
+def sqrt_bounds(q):
+    """rationals a <= sqrt(q) <= b, b - a <= 2^-120 sqrt(q), for a rational q > 0."""
+    sh = max(0, (250 - q.numerator.bit_length() + q.denominator.bit_length()) // 2)
+    r = math.isqrt(q.numerator * 4**sh // q.denominator)
+    return Q(r, 2**sh), Q(r + 1, 2**sh)
+
+
+def need(s, k, dm, c):
+    """PROOFS L8c steps 3 to 6 for a binary64 sum s: every Q* consistent with s lies in
+    [(1 - u)^-2 L, (1 + u)^-2 H], with ||xi|| in [sqrt(s)((1 + u)^-n - 2^-37) - A, sqrt(s)((1 - u)^-n + 2^-37) + A],
+    A = B sqrt(k) 2^(-64-dm), n = depth + 3 (depth 2^16 + 64, the certified bound). Returns (L, H): K6 needs lo <= L and
+    hi >= H. L is None if the lower bound of ||xi|| is not positive. (1 + u)^-n >= 1 - nu and (1 - u)^-n <= 1 / (1 - nu),
+    as cert_to_pack_interval uses them."""
+    n = params.TO_PACK_DEPTH_MAX + 3
+    sl, sh = sqrt_bounds(Q(s))
+    A = Q(c.B) * sqrt_bounds(Q(k))[1] / 2**(64 + dm)
+    inner_lo = sl * (1 - n * U - Q(1, 2**37)) - A
+    inner_hi = sh * (1 / (1 - n * U) + Q(1, 2**37)) + A
+    H = (1 + U)**4 * (1 + Q(k, 2**60)) * inner_hi**2
+    return ((1 - U)**4 * inner_lo**2 if inner_lo > 0 else None), H
+
+
+def interval_cases(R, N, rng):
+    """The interval test alone (L8c): for sums s near the edge lo > 0 (sqrt(s) just above A, where a weaker slack shows)
+    and at random, lo and hi must hold every Q* that s allows (need()). Only s > 2^-700 with lo normal: L8c's setting."""
+    m, c = R.m, R.m.Const(N)
+    for k in sorted({1, 2, 17, 4096, min(2**24, (c.T - 1)**2)}):
+        for dm in (0, 9, 200):
+            a = float(c.B) * math.sqrt(k) * 2.0**(-64 - dm)
+            ss = [(a * (1 + 2.0**-j * rng.uniform(1, 2)))**2 for j in range(1, 48)]
+            ss += [2.0**rng.uniform(-699, math.log2(k / 4)) for _ in range(10)]
+            for s in ss:
+                iv = m.interval(s, k, dm, c) if s > 2.0**params.TO_PACK_S_MIN_EXP else None
+                if iv is None or not iv[0] >= 2.0**-1022:
+                    continue
+                L, H = need(s, k, dm, c)
+                R.expect(L is not None and Q(iv[0]) <= L and Q(iv[1]) >= H, "L8c: interval holds every Q* s allows",
+                         (N, k, dm, s, iv))
+                R.tests["interval cases"] = R.tests.get("interval cases", 0) + 1
 
 
 def reference(X, E, F, N):
@@ -137,6 +193,20 @@ def cases(R, N, rng, scale=1):
         j = rng.randint(0, max(0, Lb - c.T.bit_length() - 2))
         for dl in (-1, 0, 1, rng.randint(-600, 600)):
             row(R, "norm on a step", [clip(max(1, int(Rr * 2**j) + dl))] + [0] * (k - 1), [7] * k, N)
+    for t in range(4 * scale):                                            # elements clamped at d = 400, some past 958
+        k = rng.choice((2, 5, 40))
+        Er = rng.randint(-960, -300)
+        E = [Er + rng.randint(0, 3)] + [min(1022, Er + rng.choice((0, 2, 399, 401, 700, 958, 959, 1300, 1982)))
+                                        for _ in range(k - 1)]
+        X = [clip(rnd(rng, rng.randint(Lb // 2, Lb))) for _ in range(k)]
+        row(R, "clamped elements", X, E, N, below=min(E) - Er)
+    for t in range(4 * scale):                                            # sums at and below 2^-700
+        k = rng.choice((1, 3, 30))
+        Er = rng.randint(-960, -700)
+        top = rng.choice((410, 460, 1200))
+        E = [Er + rng.randint(270, top) for _ in range(k)]
+        X = [clip(rnd(rng, rng.choice((1, 10, Lb // 2, Lb)))) or 1 for _ in range(k)]
+        row(R, "sums near 2^-700", X, E, N, below=min(E) - Er)
     for t in range(6 * scale):                                            # ties, and values RN53 moves onto a tie
         k = 60
         X = [T2 // 2 - rng.getrandbits(10 if Lb > 20 else 3)] + [0] * (k - 1)
@@ -276,6 +346,7 @@ def run(m, Ns, scale, seed=15):
     for N in Ns:
         rng = random.Random(seed + N)
         cases(R, N, rng, scale)
+        interval_cases(R, N, rng)
         for _ in range(8 * scale):
             chain(R, N, rng)
     tensors(R, random.Random(seed), scale)
@@ -335,6 +406,15 @@ MUTANTS = {
     "row filter never refuses": ("return f_hi + Er if f_hi == f_lo else None", "return f_hi + Er"),
     "ETA = 0": ("ETA = float(params.TO_PACK_ETA)", "ETA = 0.0"),
     "ETA = 2^-52": ("ETA = float(params.TO_PACK_ETA)", "ETA = 2.0**-52"),
+    "ETA = 2^-36": ("ETA = float(params.TO_PACK_ETA)", "ETA = 2.0**-36"),
+    "ETA = 2^-40": ("ETA = float(params.TO_PACK_ETA)", "ETA = 2.0**-40"),
+    "lo times (1 + ETA)": ("lo * lo * (1.0 - ETA)", "lo * lo * (1.0 + ETA)"),
+    "lo with ETA / 4 inside": ("lo = r * (1.0 - ETA) - A", "lo = r * (1.0 - ETA / 4) - A"),
+    "hi with ETA / 4 inside": ("hi = r * (1.0 + ETA) + A", "hi = r * (1.0 + ETA / 4) + A"),
+    "no clamp of d": ("DCAP = params.TO_PACK_DCAP", "DCAP = 10**6"),
+    "clamp at d = 1000": ("DCAP = params.TO_PACK_DCAP", "DCAP = 1000"),
+    "clamp at d = 500": ("DCAP = params.TO_PACK_DCAP", "DCAP = 500"),
+    "no s > 2^-700 gate": ("if not s > S_MIN:", "if False:"),
     "no absolute term": ("hi = r * (1.0 + ETA) + A", "hi = r * (1.0 + ETA)"),
     "absolute term without sqrt(k)": ("s = math.isqrt(k << 120) + 1", "s = 1 << 60"),
     "absolute term at the row's largest shift": ("dm = d if dm is None else min(dm, d)", "dm = d if dm is None else max(dm, d)"),

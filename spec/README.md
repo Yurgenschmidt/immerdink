@@ -18,7 +18,7 @@ Current status:
 - 20 Apalache checks, all as expected (about 30 s, one at a time);
 - 38/38 certificates;
 - the oracle suite passes (tests 1 to 15);
-- `test_to_pack.py` passes, every planted bug caught (27).
+- `test_to_pack.py` passes, every planted bug caught (36).
 
 ## Conventions
 - `<Module>.tla` is the spec. `MC_<Module>.tla` holds model values; cfgs can't hold

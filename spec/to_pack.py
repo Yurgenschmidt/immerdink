@@ -115,6 +115,24 @@ def log4_floor(x):
     return (((bits(x) >> 52) & 2047) - 1023) >> 1
 
 
+def pow2(e):
+    """2^e built from its 11-bit exponent field, as the kernel builds 2^(-64-d): exact for -1022 <= e <= 1023 only
+    (d <= 958); the clamp d <= 400 keeps it there, and keeps x^2 >= 2^-928 normal (PROOFS L8c step 4)."""
+    return struct.unpack("<d", struct.pack("<Q", ((e + 1023) & 2047) << 52))[0]
+
+
+def interval(s, k, dm, c):
+    """L8c: [lo, hi] around the row's scaled sum of squares Q*, from the binary64 sum s > 0 and the least shift dm of a
+    nonzero element; None when the lower end is not positive."""
+    rho, ahat = plan_doubles(c, k)
+    r, A = math.sqrt(s), math.ldexp(ahat, -dm)
+    lo = r * (1.0 - ETA) - A
+    if not lo > 0.0:
+        return None
+    hi = r * (1.0 + ETA) + A
+    return lo * lo * (1.0 - ETA), hi * hi * (1.0 + ETA)
+
+
 def pass1(z, E, Er, k, c, lanes, probe=None):
     """K6 pass 1 of one row: 'zero' (every z = 0), the shift sigma', or None (undecided: the row is marked).
     lanes: the block's threads, a power of two; lane t sums its elements t, t + lanes, ... in order, then a halving
@@ -122,11 +140,12 @@ def pass1(z, E, Er, k, c, lanes, probe=None):
     assert lanes & (lanes - 1) == 0
     depth = -(-k // lanes) + lanes.bit_length() - 1
     assert depth <= DEPTH_MAX, f"summation depth {depth} > {DEPTH_MAX}: more threads per block"
-    acc, dm = [0.0] * lanes, None
+    acc, dm, xs = [0.0] * lanes, None, []
     for h in range(k):
         d = min(E[h] - Er, DCAP)
         assert d >= 0, "E_r must be <= every E"
-        x = math.ldexp(float(z[h]), -64 - d)                              # binary64(z) rounds once; the power of 2 is exact
+        x = float(z[h]) * pow2(-64 - d)                                   # binary64(z) rounds once; the power of 2 is exact
+        xs.append(x)
         acc[h % lanes] = math.fma(x, x, acc[h % lanes])
         if z[h] != 0:
             dm = d if dm is None else min(dm, d)
@@ -140,15 +159,13 @@ def pass1(z, E, Er, k, c, lanes, probe=None):
         return "zero"
     if not s > S_MIN:
         return None
-    rho, ahat = plan_doubles(c, k)
-    r, A = math.sqrt(s), math.ldexp(ahat, -dm)
-    lo = r * (1.0 - ETA) - A
-    if not lo > 0.0:
+    iv = interval(s, k, dm, c)
+    if iv is None:
         return None
-    hi = r * (1.0 + ETA) + A
-    lo, hi = lo * lo * (1.0 - ETA), hi * hi * (1.0 + ETA)
+    lo, hi = iv
     if probe is not None:
-        probe(z, E, lo, hi, Er)
+        probe(z, E, Er, xs, s, lo, hi)
+    rho = plan_doubles(c, k)[0]
     f_hi = log4_floor(rho / hi)
     f_lo = log4_floor(rho / lo if lo > 0.0 else math.inf)                # the device's division by +0 gives +Inf
     return f_hi + Er if f_hi == f_lo else None
