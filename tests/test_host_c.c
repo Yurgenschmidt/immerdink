@@ -322,8 +322,8 @@ int main(void) {
     }
   }
   { /* §6j (host API 26): imd_output_pack_layout on the §4a example at N = 8: 51 reader rows of 33
-     * (K = j). Writer 28160 (W 19584 at 8448), tv 2016 at 28160, tm 51 at 30208, ts at 30464:
-     * 30720 (spec/params.py cert_workspace, §6j part). */
+     * (K = j). Writer 28160 (W 19584 at 8448), wg 4 at 28032 (W's gap), tv 2016 at 28160, tm 51
+     * at 30208, ts at 30464: 30720 (spec/params.py cert_workspace, §6j part). */
     const int32_t kj[1] = {2};
     imd_options_t o8 = opt;
     imd_pack_desc_t rd;

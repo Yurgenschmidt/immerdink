@@ -620,7 +620,7 @@ imd_status_t imd_contract_to_pack(imd_plan_t plan, const imd_operand_t* A, const
       return IMD_STATUS_NOT_SUPPORTED;
     const int64_t rows = pl.b * pl.r;
     const std::optional<imd::detail::ToPackLayout> tp =
-        imd::detail::to_pack_layout(e.layout.total, rows, pl.k);
+        imd::detail::to_pack_layout(e.layout, rows, pl.k);
     if (!tp) return IMD_STATUS_INVALID_VALUE;
     const uint64_t need = pl.layout.total, need_ws = tp->total;
     // The null rule: an in-line operand's data (k >= 2: it is read), a packed one's buffer.

@@ -3028,7 +3028,8 @@ imd_status_t enqueue_pack_piece(const ExecPlan& whole, const PackLayout& pl, con
 // After enqueue_front has left the product's residues W in the workspace, two kernels run in
 // K5's place (K6, the fast row kernel, is not built yet: every row takes the exact path):
 //   K6P  the pack's bytes that belong to no row (the gaps after sig and flag, the tail and the
-//        last gap) and every row's K padding [k, k_hat) in every plane; the index vectors tv
+//        last gap) and every row's K padding [k, k_hat) in every plane; the guard wg after W
+//        (zero: K6's Shift load reads it unused); the index vectors tv
 //        (K0's generator over the reader's modes, with the writer's units as the three
 //        "strides"); the marks tm; and, in block 0, the per-call state ts (E_r, E_max, any
 //        writer flag).
@@ -3057,6 +3058,7 @@ struct K6pArgs {
   const uint8_t* fA;
   const uint8_t* fB;
   int64_t na, nb;                       // b m sigma / fA entries, b n tau / fB entries
+  uint32_t* wg;                         // the 4-byte guard after W (zeroed)
 };
 
 template <int Cap>
@@ -3066,6 +3068,7 @@ __global__ void __launch_bounds__(kThreads)
   const uint64_t gs = uint64_t{gridDim.x} * blockDim.x;
   for (uint64_t q = gt; q < static_cast<uint64_t>(v.start[9]); q += gs)
     v.out[q] = k0_entry(v, static_cast<int64_t>(q));
+  if (gt == 0) *a.wg = 0;
   for (uint64_t i = a.g0_lo + gt; i < a.g0_hi; i += gs) a.packed[i] = 0;
   for (uint64_t i = a.g1_lo + gt; i < a.g1_hi; i += gs) a.packed[i] = 0;
   for (uint64_t i = a.t_lo + kVec * gt; i < a.t_hi; i += kVec * gs)
@@ -3239,9 +3242,9 @@ namespace ck = imd::constants;
 // kThreads = 256 and group = 4 (K6_LANES, K6_GROUP), marks included (depth 4 ceil(k / 1024) + 8
 // <= kToPackDepthMax for k <= 2^24).
 // Loads (the host's rule, enqueue below): Word, the four bytes of a plane in one aligned 4-byte
-// load; Shift, the two aligned words that hold them and a funnel shift, for a group inside one
-// run of the fastest k-bar mode (a group across a run's end, and the row's last group, by bytes);
-// Byte, one byte per element.
+// load; Shift, the aligned word that holds the first byte and the next one, and a funnel shift,
+// for a group inside one run of the fastest k-bar mode (a group across a run's end, and the row's
+// last group, by bytes); Byte, one byte per element.
 struct K6Args {
   const int64_t *rw, *rs, *rt, *kw, *ks, *kt;  // tv
   uint8_t* tm;
@@ -3267,9 +3270,10 @@ static_assert(4 * (ck::kToPackKMax / kK6Step) + 8 <= ck::kToPackDepthMax, "K6's 
 
 // The four k-bar h0 .. h0 + 3 of the row (rw, rs, rt): byte e of w[l] is W_l, E[e] = sigma + tau
 // (k-bar >= k: zero bytes, E = 0). in_run (Shift): h0 .. h0 + 3 lie in one run of the fastest
-// k-bar mode, so they are the W bytes o .. o + 3 and the tau entries after one sigma entry. The
-// two aligned words at o and o + 3 (the same word when o is aligned) hold them: no byte outside
-// the four is read.
+// k-bar mode, so they are the W bytes o .. o + 3 and the tau entries after one sigma entry. Shift
+// reads the aligned word that holds byte o and the next aligned word (an immediate offset, so no
+// address per plane): when o is aligned the shift is 0 and the second word is read but unused, so
+// up to 4 bytes past W's last byte are read (the workspace's guard wg).
 template <int N, int Load>
 __device__ __forceinline__ void k6_load(const K6Args& a, int64_t rw, int64_t rs, int64_t rt, int64_t h0,
                                         bool in_run, uint32_t (&w)[N], int (&E)[4]) {
@@ -3282,12 +3286,11 @@ __device__ __forceinline__ void k6_load(const K6Args& a, int64_t rw, int64_t rs,
       for (int l = 0; l < N; ++l) w[l] = *reinterpret_cast<const uint32_t*>(a.W + o + l * a.plane);
     } else {
       const uint8_t* p = a.W + (o & ~int64_t{3});
-      const int64_t o2 = ((o + 3) & ~int64_t{3}) - (o & ~int64_t{3});  // 0 or 4
       const unsigned sh = 8 * static_cast<unsigned>(o & 3);
 #pragma unroll
       for (int l = 0; l < N; ++l) {
-        const uint8_t* pl = p + l * a.plane;
-        w[l] = __funnelshift_r(*reinterpret_cast<const uint32_t*>(pl), *reinterpret_cast<const uint32_t*>(pl + o2), sh);
+        const uint32_t* pl = reinterpret_cast<const uint32_t*>(p + l * a.plane);
+        w[l] = __funnelshift_r(pl[0], pl[1], sh);
       }
     }
 #pragma unroll
@@ -3477,6 +3480,7 @@ imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const 
   a.ts = reinterpret_cast<int32_t*>(base + tp.ts);
   a.sA = out.sA, a.sB = out.sB, a.fA = out.fA, a.fB = out.fB;
   a.na = w.b * w.m, a.nb = w.b * w.n;
+  a.wg = reinterpret_cast<uint32_t*>(base + tp.wg);
   const int64_t work = std::max({3 * (rows + k_r), rows, a.plane_rows * (r.k_hat - r.k),
                                  static_cast<int64_t>((a.t_hi - a.t_lo) / kVec), int64_t{1}});
   const unsigned grid = blocks_for(work);

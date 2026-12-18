@@ -1673,17 +1673,23 @@ def cert_to_pack_interval():
 
 def to_pack_workspace(m, n, k, b, N, g, rows, k_r, vec=VEC_GENERATE, packed=(), k_align=None):
     """§6j workspace of imd_contract_to_pack: the writer plan's §4a / §6b.6 regions (W last), then
+       wg  4                 the guard: the 4 bytes right after W's last byte (in W's alignment gap unless W ends on a
+                             multiple of 256). K6's Shift load reads the aligned word after a group's first word, so
+                             up to these 4 bytes past W; K6P zeroes them
        tv  24 (rows + k_r)   int64 (W offset, sigma index, tau index) per reader row and per reader k-bar
        tm  rows              u8 marks: rows left to K6X
        ts  16                int32 E_r, E_max, any flag, 0
-    at 256-aligned offsets after the writer's total. ([], 0) for an empty output (b m n = rows k_r = 0). The writer is
+    tv, tm and ts at 256-aligned offsets after wg. ([], 0) for an empty output (b m n = rows k_r = 0). The writer is
     an emulated GEMM (mode EMULATE, k >= 2): §6j refuses every other plan (NO_W)."""
     need(rows * k_r == b * m * n, "the reader's elements are C's")
     if b * m * n == 0:
         return [], 0
     need(k >= 2 and N <= TO_PACK_N_MAX, "NO_W / MODULI")
     regs = region_offsets(m, n, k, b, N, g, EMULATE, vec, packed, k_align)
-    off = workspace_size(m, n, k, b, N, g, EMULATE, vec, packed, k_align)
+    wend = regs[-1][2]
+    need(regs[-1][0] == "W" and wend % 16 == 0, "W last, ending on a multiple of 16")
+    regs.append(("wg", wend, wend + 4))
+    off = align_up(wend + 4, REGION_ALIGN)
     for name, nbytes in (("tv", 24 * (rows + k_r)), ("tm", rows), ("ts", 16)):
         regs.append((name, off, off + nbytes))
         off = align_up(off + nbytes, REGION_ALIGN)
@@ -3089,16 +3095,24 @@ def cert_workspace():
     need(plan_device_bytes(17, 33, 5, 3, VEC_RESIDENT) == 952, "plan device bytes")
     need(plan_device_bytes(17, 33, 5, 3) == 0 and plan_device_bytes(0, 33, 5, 3, VEC_RESIDENT) == 0,
          "plan device bytes (GENERATE / empty)")
-    # §6j (v1.26) imd_contract_to_pack: the writer's regions, then tv, tm, ts at 256-aligned offsets after its total;
-    # K6's 4-byte loads of W (up to 3 bytes past W's last byte) stay inside the workspace. Hand-computed (DESIGN §6j):
+    # §6j (v1.26) imd_contract_to_pack: the writer's regions, then the guard wg right after W (K6's Shift loads read up
+    # to 4 bytes past W's last byte), then tv, tm, ts at 256-aligned offsets. Hand-computed (DESIGN §6j):
     #  (17,33,5,3,N=8,g=2), 51 reader rows of 33: writer as cert_workspace's first example with N = 8: W 8*3*17*48 =
-    #   19584 at 8448 (-> 28160); tv 24*(51+33) = 2016 at 28160 (-> 30208); tm 51 at 30208 (-> 30464); ts 16 at 30464;
-    #   total 30720
-    #  the same, both operands packed (post-swap A and B), 99 rows of 17: vec 0..952, W 1024..20608 (-> 20736);
+    #   19584 at 8448 (-> 28032); wg 4 at 28032 (W's gap); tv 24*(51+33) = 2016 at 28160 (-> 30208); tm 51 at 30208
+    #   (-> 30464); ts 16 at 30464; total 30720
+    #  the same, both operands packed (post-swap A and B), 99 rows of 17: vec 0..952, W 1024..20608; wg at 20608;
     #   tv 24*116 = 2784 at 20736 (-> 23552); tm 99 at 23552 (-> 23808); ts at 23808; total 24064
-    tp_worked = [(((17, 33, 5, 3, 8, 2, 51, 33), {}), 30720, [("tv", 28160, 30176), ("tm", 30208, 30259), ("ts", 30464, 30480)]),
+    #  (16,16,2,1,N=8,g=8), 16 rows of 16, both packed: vec 8*(32+32+4+3) = 568 at 0, W 8*16*16 = 2048 at 768, ending
+    #   on a multiple of 256 (2816): wg at 2816 (-> 3072, the one case that adds 256 bytes); tv 24*32 = 768 at 3072
+    #   (-> 3840); tm 16 at 3840 (-> 4096); ts at 4096; total 4352
+    tp_worked = [(((17, 33, 5, 3, 8, 2, 51, 33), {}), 30720,
+                  [("wg", 28032, 28036), ("tv", 28160, 30176), ("tm", 30208, 30259), ("ts", 30464, 30480)]),
                  (((17, 33, 5, 3, 8, 2, 99, 17), {"packed": ("A", "B")}), 24064,
-                  [("vec", 0, 952), ("W", 1024, 20608), ("tv", 20736, 23520), ("tm", 23552, 23651), ("ts", 23808, 23824)])]
+                  [("vec", 0, 952), ("W", 1024, 20608), ("wg", 20608, 20612), ("tv", 20736, 23520), ("tm", 23552, 23651),
+                   ("ts", 23808, 23824)]),
+                 (((16, 16, 2, 1, 8, 8, 16, 16), {"packed": ("A", "B")}), 4352,
+                  [("vec", 0, 568), ("W", 768, 2816), ("wg", 2816, 2820), ("tv", 3072, 3840), ("tm", 3840, 3856),
+                   ("ts", 4096, 4112)])]
     for (args, kw), want, regs_want in tp_worked:
         regs, total = to_pack_workspace(*args, k_align=16, **kw)
         need(total == want and all(r in regs for r in regs_want), f"to_pack example {args}: {regs} {total}")
@@ -3115,10 +3129,12 @@ def cert_workspace():
                             need(regs == [] and total == 0, "to_pack empty")
                             continue
                         wt = workspace_size(m, n, k, b, N, 1, EMULATE, vec, packed)
-                        need([r[0] for r in regs[-3:]] == ["tv", "tm", "ts"] and regs[-3][1] == wt, "to_pack order")
-                        need(all(r[1] % 256 == 0 and r[1] >= q[2] for q, r in zip(regs, regs[1:])), "to_pack aligned, disjoint")
                         wend = dict((r[0], r[2]) for r in regs)["W"]
-                        need(wend + 3 < total, "K6's word loads past W stay inside the workspace")
+                        need([r[0] for r in regs[-4:]] == ["wg", "tv", "tm", "ts"] and regs[-4][1:] == (wend, wend + 4)
+                             and regs[-3][1] == align_up(wend + 4, 256) and regs[-3][1] - wt in (0, 256), "to_pack order")
+                        need(all((r[1] % 256 == 0 or r[0] == "wg") and r[1] >= q[2] for q, r in zip(regs, regs[1:])),
+                             "to_pack aligned (wg: right after W), disjoint")
+                        need(regs[-4][2] <= total, "K6's word loads past W (up to wg's end) stay inside the workspace")
                         need(total == align_up(regs[-1][2], 256), "to_pack total")
     ex = workspace_size(8192, 8192, 8192, 1, 14, 14)
     return (f"{n_cases} shapes, {len(worked)} hand-computed examples; 8192^3 N=14: {ex / 2**30:.3f} GiB; "

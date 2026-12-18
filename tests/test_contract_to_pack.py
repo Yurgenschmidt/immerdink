@@ -22,7 +22,8 @@ Suites:
          of 16 or 64 and r not a multiple of 16; scale steps and ties (integers, powers of two);
          zero rows; extreme shifts (subnormal and overflowing outputs); writer flags (Inf, NaN);
          the reader's classes and orders over C's modes in many ways (AUTO and GIVEN); rows longer
-         than one K6 step (4 x 256) on each of K6's loads: byte, aligned word, and shifted words
+         than one K6 step (4 x 256) on each of K6's loads: byte, aligned word, and shifted words;
+         shifted loads that read the guard wg after W
   steps  rows on and next to a step of the shift rule (spec/test_to_pack.py "norm on a step"):
          the interval straddles the step, so K6 leaves them to K6X (at least one row must; also in
          rows of 4890 elements), and
@@ -403,6 +404,16 @@ def suite_exact(lib, cuda, verbose):
     TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
     run_case(lib, cuda, "long shift ladder-like K=(c, d) d=30", A, B, Cd, TA, TB, 8,
              reader(Cd, 8, (2, 3), rows_order=[0, 1]), rng=rng, verbose=verbose)
+    # Shifted loads (K = (c, d), d not a multiple of 4) where n = c d is a multiple of 16: the last
+    # group of the last row is aligned, so its unused second word is the 4 bytes after W, the guard
+    # wg. W = N m n bytes ends off (720, 1200) and on (3072) a multiple of 256; under initcheck
+    # (IMD_TEST_POISON=0) a guard left unwritten is reported.
+    for m, c, d, N in ((5, 8, 6, 3), (3, 16, 5, 5), (8, 16, 3, 8)):
+        A, B = T([m, 7], [I, K]), T([7, c, d], [K, J, Y])
+        Cd = T([m, c, d], [I, J, Y])
+        TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
+        run_case(lib, cuda, f"shift to W's end m={m} K=(c, d)=({c}, {d}) N={N}", A, B, Cd, TA, TB, N,
+                 reader(Cd, N, (1, 2)), rng=rng, verbose=verbose)
     if not MARK_ALL and STATS["long_loads"] != {"byte", "word", "shift"}:
         raise Fail(f"long rows: K6's loads {sorted(STATS['long_loads'])}, not byte, word and shift")
 

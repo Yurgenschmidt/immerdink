@@ -205,7 +205,7 @@ def fixed_cases(lib):
         n += 1
         return got
 
-    # The worked example: 51 reader rows of 33 (K = j); writer W at 8448, tv 28160, total 30720.
+    # The worked example: 51 reader rows of 33 (K = j); writer W at 8448, wg 28032, tv 28160, total 30720.
     got = run(base + (rd(),), "SUCCESS", "OK", "worked example")
     if got[3:] != (host.pack_layout(rd()).pack_bytes, 30720, 51, 33):
         raise Fail(f"worked example: {got}")

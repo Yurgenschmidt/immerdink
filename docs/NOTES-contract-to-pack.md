@@ -109,8 +109,9 @@ take it cannot be seen in the bytes (L8e).
 
 ## Workspace
 
-The writer plan's workspace, then three small regions: 24 bytes per reader row plus 24 per reader contracted
-index (index vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4a and §6j give the offsets.
+The writer plan's workspace, then a 4-byte guard right after W (inside W's alignment gap, so free, unless W ends
+on a multiple of 256) and three small regions: 24 bytes per reader row plus 24 per reader contracted index (index
+vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4a and §6j give the offsets.
 
 ## What is checked, and what is not
 

@@ -1001,7 +1001,9 @@ workspace_size = Σ_regions align(bytes), regions in this order at 256-aligned o
 plan device bytes (imd_plan_device_bytes) [v1.2]
                = 8·(2m + 2n + 2k + 3b)   if vec_mode = IMD_VEC_RESIDENT and b·m·n > 0
                = 0                       otherwise
-[v1.26] imd_contract_to_pack only (§6j), after the total above (b'r' rows of k' in the reader's pack):
+[v1.26] imd_contract_to_pack only (§6j), after W (b'r' rows of k' in the reader's pack):
+wg          4                           the 4 bytes right after W's last byte (K6's Shift load reads them; K6P zeroes them);
+                                        in W's alignment gap unless W ends on a multiple of 256
 tv          24·(b'r' + k')              int64 W offset, σ index, τ index per reader row and per reader k̄
 tm          1·b'r'                      u8 marks: rows left to K6X
 ts          16                          int32 E_r, E_max, any writer flag, 0
@@ -6465,7 +6467,7 @@ typedef struct {
   int32_t  status, reason;   /* as returned; reason IMD_OUTPUT_PACK_*                            */
   int32_t  kernel_launches;  /* the plan's, with K5 (and k5_nan) replaced by K6P, K6, K6X        */
   uint64_t pack_bytes;       /* imd_pack_layout(reader).pack_bytes                               */
-  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack (§4a, rows tv, tm, ts)         */
+  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack (§4a, rows wg, tv, tm, ts)     */
   int64_t  rows, row_length; /* the reader's b·r (one block of K6 each) and k                    */
 } imd_output_pack_t;
 imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B, const imd_tensor_t* C,
@@ -6530,7 +6532,7 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 
 | Kernel | Grid | What it does |
 |---|---|---|
-| K6P | small | writes the pack's bytes that belong to no row (alignment gaps, the tail) and each row's K padding [k, k̂) in every plane; the index vectors (tv); E_r = min σ + min τ, E_max = max σ + max τ and "any writer flag" (ts); clears the marks (tm) |
+| K6P | small | writes the pack's bytes that belong to no row (alignment gaps, the tail) and each row's K padding [k, k̂) in every plane; the guard after W (wg, zero); the index vectors (tv); E_r = min σ + min τ, E_max = max σ + max τ and "any writer flag" (ts); clears the marks (tm) |
 | K6 | one block per reader row, ≥ 256 threads (L8c's depth bound at k = 2^24) | if ts says so, marks the row and returns. Pass 1: z, d, s, d_m, reduced over the block; the interval test; σ' and flag 0, or a mark. Pass 2: z, X, a', and the residues SMod(a', p_l) of every plane through the pack emitter (§3.4.1) |
 | K6X | one block per reader row | returns unless the row is marked. K5's decode of each element (CRT, RN53; a flagged writer side or an overflow is non-finite), K1's integer row rule (§3.2), the pack emitter: the row's σ', flag and residues |
 
@@ -6539,9 +6541,11 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
   in the reader's row classes and in its K class. K6 adds two entries per element. Where consecutive k̄ of the reader are
   consecutive bytes of W (the reader's fastest K index is the writer's j̄), K6 loads the 4 bytes of a group of a plane
   at once: in one aligned 4-byte load when that index's extent and every other W unit are multiples of 4, else from
-  the two aligned words that hold them, with a funnel shift (a group across the end of a run of that index takes one
-  byte per element). Elsewhere one byte per element. Any order is correct; this one is faster.
-- K6 reads W, σ, τ, tv and ts, and writes tm and the rows it decides: W's padding columns j̄ ≥ n are never read. K6X reads W, σ, τ, fA, fB, tv and tm.
+  the aligned word that holds the first byte and the next aligned word (an immediate offset: no address per plane),
+  with a funnel shift (a group across the end of a run of that index takes one byte per element). Elsewhere one byte
+  per element. Any order is correct; this one is faster.
+- K6 reads W, σ, τ, tv and ts, and writes tm and the rows it decides. W's padding columns j̄ ≥ n, and the guard wg,
+  are read only as the unused second word of an aligned Shift group (shift 0): their values reach no byte. K6X reads W, σ, τ, fA, fB, tv and tm.
 - K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
 
@@ -6549,12 +6553,15 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 
 | Region | Bytes | Contents |
 |---|---|---|
+| wg | 4 | the guard: the 4 bytes right after W's last byte (K6P zeroes them) |
 | tv | 24·(b'r' + k') | int64 (W offset, σ index, τ index) per reader row and per reader k̄ |
 | tm | b'r' | u8 marks: rows left to K6X |
 | ts | 16 | int32 E_r, E_max, any writer flag, 0 |
 
-at 256-aligned offsets after the writer's total (b'r' and k' are the reader's rows and k). The regions after W also keep
-K6's 4-byte loads of W inside the workspace (a load reads only the aligned words that hold the bytes it needs). **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
+wg right after W, then tv, tm and ts at 256-aligned offsets (b'r' and k' are the reader's rows and k). W ends on a
+multiple of 16, so wg lies in W's alignment gap and costs nothing, unless W ends on a multiple of 256 (then 256 bytes).
+K6's Shift load reads the aligned word that holds a group's first byte and the next aligned word, so up to 4 bytes
+past W's last byte: wg keeps them inside the workspace and written. **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
 partition the pack)]**
 
 **Predicted time.** Not in the §6c model yet. Measured with the prototype of K6 (one H200 at 560 W, N = 8, the ladder
@@ -7623,7 +7630,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 
 - Implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26); `imd_contract_to_pack` with the macro
   `IMD_FEATURE_CONTRACT_TO_PACK`, the kernels K6P and K6X in K5's place (every row on the exact path), and the
-  workspace rows tv, tm and ts after W (§4a); then K6, the fast row kernel, between them (K6X writes only the rows
+  workspace rows wg, tv, tm and ts after W (§4a); then K6, the fast row kernel, between them (K6X writes only the rows
   K6 leaves). K6P, K6X and K6 are extra kernel indexes 26, 27 and 28. The call launches the query's
   `kernel_launches`. Not yet: the Python front end. The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
   format, the key, §3 or any existing call.
