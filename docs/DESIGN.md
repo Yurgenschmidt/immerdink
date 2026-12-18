@@ -6534,7 +6534,7 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 | Kernel | Grid | What it does |
 |---|---|---|
 | K6P | small | writes the pack's bytes that belong to no row (alignment gaps, the tail) and each row's K padding [k, k̂) in every plane; the guard after W (wg, zero); the index vectors (tv), and the group records (tg) when K6 reads them; E_r = min σ + min τ, E_max = max σ + max τ and "any writer flag" (ts); clears the marks (tm) |
-| K6 | one block per reader row, ≥ 256 threads (L8c's depth bound at k = 2^24) | if ts says so, marks the row and returns. Pass 1: z, d, s, d_m, reduced over the block; the interval test; σ' and flag 0, or a mark. Pass 2: z, X, a', and the residues SMod(a', p_l) of every plane through the pack emitter (§3.4.1) |
+| K6 | one block per reader row, ≥ 256 threads (L8c's depth bound at k = 2^24); on the Shift load compiled for at least 4 resident blocks per SM (`kK6MinBlocks`, a launch bound: at most 64 registers; the Byte and Word loads have none, the Word load having measured no gain from it on the RTX 4090 and the Byte load not timed) | if ts says so, marks the row and returns. Pass 1: z, d, s, d_m, reduced over the block; the interval test; σ' and flag 0, or a mark. Pass 2: z, X, a', and the residues SMod(a', p_l) of every plane through the pack emitter (§3.4.1) |
 | K6X | one block per reader row | returns unless the row is marked. K5's decode of each element (CRT, RN53; a flagged writer side or an overflow is non-finite), K1's integer row rule (§3.2), the pack emitter: the row's σ', flag and residues |
 
 - An element's W offset, σ index and τ index are sums over C's modes of one term each, so tv holds, for every reader
@@ -6582,6 +6582,14 @@ with d = 1472 (aligned loads) K6 takes 33.1 ps and the call saves 12.0 to 13.3 p
 with d = 1470 (shifted loads) K6 takes 35.6 ps and the call saves 9.6 to 10.7 ps. Predicted for d = 1470: K6 33.5
 to 36.5 ps, from the prototype's 35.0 ps with the same loads. With one byte per element K6 took 59.2 ps at d = 1470.
 No row was undecided.
+Then K6's shifted load read its second word at +4 (sm_90: 195.6 instructions per element against 205.1), its index
+from the group records tg, and, on the Shift load only, a launch bound of 4 blocks per SM. Measured with the library on one H200 at 560 W
+(N = 8, the ladder tile a 1024, b 16, c 64, d 1470, Q 2976, two runs; K5 + `imd_pack` 18.7 to 18.9 ps per element of
+C): K6 13.45 to 13.51 ps (14.58 to 14.67 before the three changes), the conversion saves 5.15 to 5.30 ps and the whole
+call 5.10 to 5.55 ps (3.2 to 3.9 before). The record layout alone took K6 to 14.02 to 14.09 ps (4 blocks per SM by
+its registers): the bound is what turns its fewer L2 sectors (1.9 per request against 4.5) into time. On the RTX
+4090 (a 256, b 8) K6 takes 34.3 to 34.5 ps against 35.4 to 35.6, the change small because K6 there is bound by DRAM,
+not by issue.
 
 **Python.** `spec/to_pack.py` is the bit-exact model of K6P, K6 and K6X; `spec/test_to_pack.py` checks it against the
 oracle with planted bugs (each caught); `oracle.contract_to_pack` and `oracle.output_pack_layout` are the reference.
@@ -7638,7 +7646,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26); `imd_contract_to_pack` with the macro
   `IMD_FEATURE_CONTRACT_TO_PACK`, the kernels K6P and K6X in K5's place (every row on the exact path), and the
   workspace rows wg, tv, tg, tm and ts after W (§4a); then K6, the fast row kernel, between them (K6X writes only the rows
-  K6 leaves). K6P, K6X and K6 are extra kernel indexes 26, 27 and 28. The call launches the query's
+  K6 leaves). K6P, K6X and K6 are extra kernel indexes 26, 27 and 28. K6 reads its index from the group records tg
+  where every entry fits int32 (else tv), and on the Shift load is compiled for at least 4 blocks per SM (`kK6MinBlocks`). The call launches the query's
   `kernel_launches`. Not yet: the Python front end. The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
   format, the key, §3 or any existing call.
 - Proofs: PROOFS L8 (the fixed point z, z = 0 iff X = 0, the interval test, the element step) and R7 (X from z and two

@@ -19,12 +19,17 @@ the exact path K6X. Which rows take which path never changes a byte. The call la
 `kernel_launches`. Not yet: the Python front end. This note is what the caller (ehrenfest2) may rely on; DESIGN §6j
 is the full specification.
 
-**Speed, measured** (`bench/to_pack_tile.cu`, one RTX 4090, N = 8, the ladder tile a 256, b 8, c 64, Q 2976):
+**Speed, measured** (`bench/to_pack_tile.cu`, N = 8, the ladder tile with c 64, Q 2976; per element of V; K6P and
+K6X add 0.1 to 0.2 ps to K6):
 
-| d | K5 + `imd_pack` | K6P + K6 + K6X | Saved per element of V, whole tile |
-|---|---|---|---|
-| 1472 | 45.5 to 45.9 ps | 33.2 ps | 13.2 ps |
-| 1470 | 45.5 to 45.9 ps | 35.8 ps | 9.9 to 10.7 ps |
+| Card | Tile | d | K5 + `imd_pack` | K6 | Saved, whole tile |
+|---|---|---|---|---|---|
+| RTX 4090 at 450 W | a 256, b 8 | 1472 | 45.5 to 45.9 ps | 33.1 ps (before the group records and the bound; not re-measured) | 13.2 ps |
+| RTX 4090 at 450 W | a 256, b 8 | 1470 | 45.5 to 45.9 ps | 34.3 to 34.5 ps (35.4 to 35.6 before) | 11.1 to 12.2 ps |
+| H200 at 560 W | a 1024, b 16 | 1470 | 18.7 to 18.9 ps | 13.45 to 13.51 ps (14.58 to 14.67 before) | 5.10 to 5.55 ps |
+
+"Before" is K6 with its index from the int64 vectors, the second word of a shifted load at a computed offset, and no
+launch bound (DESIGN §6j "Predicted time").
 
 The call is fast where K6 can load 4 bytes of a plane at once: the reader's fastest contracted index is the writer's
 fastest output index (d above). With d a multiple of 4 that is one aligned load; otherwise two aligned loads and a

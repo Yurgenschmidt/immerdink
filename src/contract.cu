@@ -3290,6 +3290,17 @@ enum K6Load { kK6Byte, kK6Word, kK6Shift };
 enum K6Index { kK6Vec, kK6Group };
 
 constexpr int kK6Step = 4 * kThreads;  // k-bar per block and step
+// K6's minimum resident blocks per SM (its __launch_bounds__) on the Shift load: 4 blocks of
+// kThreads, so ptxas keeps K6 at 64 registers or fewer. Measured (ladder tile a 1024 b 16 c 64
+// d 1470, N 8, shifted loads with the group records): H200 at 560 W, K6 13.45 to 13.51 ps per
+// element against 14.02 to 14.09 with no bound; RTX 4090 at 450 W (bench/to_pack_tile.cu, a 256
+// b 8), 34.3 to 34.5 ps against 35.0 to 35.3. Without the bound this load already ran 4 blocks
+// per SM (54 registers); the bound changes ptxas's allocation (60 registers), not the occupancy,
+// and why that is faster was not measured. A heuristic: no other bound was timed. The Byte and
+// Word loads have no minimum: on the 4090 at d 1472 (Word, group records) the bound took K6 from
+// 42 to 64 registers and measured no gain (33.33 to 33.37 ps against 33.06 to 33.37 without), and
+// the Byte load was not timed with it.
+constexpr int kK6MinBlocks = 4;
 static_assert(kThreads == 256, "K6: the model's K6_LANES (spec/to_pack.py)");
 static_assert(4 * (ck::kToPackKMax / kK6Step) + 8 <= ck::kToPackDepthMax, "K6's sum of squares: depth (L8c)");
 
@@ -3348,7 +3359,7 @@ __device__ __forceinline__ int log4_floor(double x) {  // x > 0 or +Inf
 }
 
 template <int N, int Load, int Index>
-__global__ void __launch_bounds__(kThreads) k6(const K6Args a) {
+__device__ __forceinline__ void k6_body(const K6Args& a) {
   namespace tpk = imd::kernels::to_pack;
   constexpr int kW = kThreads / 32;
   constexpr int kUndecided = INT_MIN;
@@ -3447,6 +3458,14 @@ __global__ void __launch_bounds__(kThreads) k6(const K6Args a) {
     __syncthreads();  // s_sum, s_dm and s_sigma are reused by the next row
   }
 }
+
+// K6 on the Shift load: at least kK6MinBlocks blocks per SM, as measured (above).
+template <int N, int Load, int Index, std::enable_if_t<Load == kK6Shift, int> = 0>
+__global__ void __launch_bounds__(kThreads, kK6MinBlocks) k6(const K6Args a) { k6_body<N, Load, Index>(a); }
+// K6 on the Byte and Word loads: no minimum (above). A minimum of 1 is not the same as none: on
+// sm_90 ptxas then gives the Word load 80 to 94 registers, against 42 to 48 with none.
+template <int N, int Load, int Index, std::enable_if_t<Load != kK6Shift, int> = 0>
+__global__ void __launch_bounds__(kThreads) k6(const K6Args a) { k6_body<N, Load, Index>(a); }
 
 template <int N = 2>
 bool launch_k6_for(int n, int load, bool group, unsigned grid, const K6Args& a, cudaStream_t stream) {
