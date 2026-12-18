@@ -537,8 +537,8 @@ typedef struct {
   uint64_t pack_bytes;       /* imd_pack_layout(reader).pack_bytes                               */
   uint64_t ws_bytes;         /* workspace of imd_contract_to_pack: the plan's (§4a / §6b.6), the
                                 guard wg (4 bytes right after W), then tv 24 (rows + row_length),
-                                tm rows and ts 16 bytes at 256-aligned offsets; 0 for an empty
-                                output                                                           */
+                                tg 16 ceil(row_length / 4), tm rows and ts 16 bytes at 256-aligned
+                                offsets; 0 for an empty output                                   */
   int64_t  rows, row_length; /* the reader's b r and k                                           */
 } imd_output_pack_t;
 /* Needs no GPU. Statuses, in this order: reader or out NULL, or out->struct_size below 48 ->

@@ -74,12 +74,14 @@ IMD_HOST_INTERNAL std::optional<WorkspaceLayout> workspace_layout(const Workspac
 //                        256). K6's Shift load reads the aligned word after a group's first word,
 //                        so up to these 4 bytes past W; K6P zeroes them, so they are written
 //   tv  24 (rows + k_r)  int64 (W offset, sigma index, tau index) per reader row and reader k-bar
+//   tg  16 ceil(k_r / 4) int32 (W offset, sigma index, tau index, 0) of the first k-bar of each
+//                        group of 4: K6's index where every entry fits int32 (else unused)
 //   tm  rows             u8 marks: rows left to K6X
 //   ts  16               int32 E_r, E_max, any writer flag, 0
-// tv, tm and ts at 256-aligned offsets after wg (rows = the reader's b r, k_r its k). An empty
+// tv, tg, tm and ts at 256-aligned offsets after wg (rows = the reader's b r, k_r its k). An empty
 // output (rows k_r = 0) has none and total 0; nullopt on uint64 overflow.
 struct ToPackLayout {
-  uint64_t wg = 0, tv = 0, tm = 0, ts = 0;  // offsets
+  uint64_t wg = 0, tv = 0, tg = 0, tm = 0, ts = 0;  // offsets
   uint64_t total = 0;
 };
 constexpr uint64_t kToPackWgBytes = 4;

@@ -23,7 +23,8 @@ Suites:
          zero rows; extreme shifts (subnormal and overflowing outputs); writer flags (Inf, NaN);
          the reader's classes and orders over C's modes in many ways (AUTO and GIVEN); rows longer
          than one K6 step (4 x 256) on each of K6's loads: byte, aligned word, and shifted words;
-         shifted loads that read the guard wg after W
+         shifted loads that read the guard wg after W; both of K6's index layouts (the group records
+         tg, and the vectors tv through the test hook), each as spec/to_pack.py's rule says
   steps  rows on and next to a step of the shift rule (spec/test_to_pack.py "norm on a step"):
          the interval straddles the step, so K6 leaves them to K6X (at least one row must; also in
          rows of 4890 elements), and
@@ -58,11 +59,13 @@ I, J, K, L, X, Y, Z = tc.I, tc.J, tc.K, tc.L, tc.X, tc.Y, tc.Z
 GUARD = tc.GUARD
 POISON_P, POISON_W = 0xA5, 0x5A
 MARK_ALL = False   # --mark-all: the test hook (K6 marks every row)
+FORCE_TV = [False]  # the test hook: K6 reads the index vectors tv where its group records fit
 CURRENT = [""]     # the suite running (undecided rows per suite)
 REASONS = ["OK", "NO_W", "MODULI", "ROUNDING", "MODES", "ROW_LENGTH"]
 STATS = {"cases": 0, "bytes": 0, "rows": 0, "flag1_rows": 0, "zero_rows": 0, "roles": set(),
          "formats": set(), "refusals": set(), "statuses": set(), "rows_ts": 0, "rows_undecided": 0,
-         "word_cases": 0, "shift_cases": 0, "long_loads": set()}
+         "word_cases": 0, "shift_cases": 0, "long_loads": set(), "k6_index": set()}
+K6_LOADS, K6_INDEX = ("byte", "word", "shift"), ("tv", "tg")
 SUITE_UNDECIDED = {}
 
 
@@ -86,6 +89,18 @@ def bind(lib):
         L_.imd_test_set_to_pack_mark_all.restype = C.c_int
         L_.imd_test_to_pack_doubles.argtypes = [C.c_int, C.c_int64, C.POINTER(C.c_double)]
         L_.imd_test_to_pack_doubles.restype = C.c_int
+        L_.imd_test_set_to_pack_vectors.argtypes = [C.c_int]
+        L_.imd_test_set_to_pack_vectors.restype = C.c_int
+        L_.imd_test_k6_launch_counts.argtypes = [C.c_int, C.POINTER(C.c_int64)]
+        L_.imd_test_k6_launch_counts.restype = C.c_int
+
+
+def k6_launches(lib):
+    """K6 launches since the last call as {(load, index): count} (the test hook; zeroes them)."""
+    out = (C.c_int64 * 6)()
+    if lib.lib.imd_test_k6_launch_counts(1, out) != 0:
+        raise Fail("imd_test_k6_launch_counts")
+    return {(K6_LOADS[i // 2], K6_INDEX[i % 2]): out[i] for i in range(6) if out[i]}
 
 
 def to_pack(lib, plan, opA, opB, reader, packed, packed_bytes, ws, ws_bytes):
@@ -205,6 +220,8 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
             cuda.memset(dP, POISON_P, pb + 2 * GUARD)
             cuda.memset(dW, POISON_W, wsb + 2 * GUARD)
         a0, l0 = lib.alloc_count(), lib.launch_count()
+        if lib.has_test_hooks:
+            k6_launches(lib)
         st = to_pack(lib, plan, opA, opB, rh, dP.value + GUARD, pb, dW.value + GUARD, wsb)
         if st != "SUCCESS":
             raise Fail(f"{name}: imd_contract_to_pack {st}")
@@ -240,6 +257,15 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
         model = tpk.contract_to_pack(trace["view"], Cd.label, pv, pd.tensor.label, wsim, lanes=tpk.K6_LANES,
                                      group=tpk.K6_GROUP, mark_all=MARK_ALL, marks=marks)
         rv, kv = tpk.index_vectors(trace["view"], Cd.label, pv, pd.tensor.label)
+        if lib.has_test_hooks:
+            # K6's index layout: the group records tg where spec/to_pack.py's rule says they fit
+            # (word and shifted loads; the hook can force tv), else the vectors tv
+            k6 = k6_launches(lib)
+            (ld, ix), = k6 if len(k6) == 1 and sum(k6.values()) == 1 else [(None, None)]
+            want_ix = "tg" if ld != "byte" and not FORCE_TV[0] and tpk.k6_group_records(kv) else "tv"
+            if ld is None or ix != want_ix:
+                raise Fail(f"{name}: K6 launches {k6}, expected one with index {want_ix}")
+            STATS["k6_index"].add((ld, ix))
         # K6's loads (the launcher's rule, seen in the index vectors): Shift when the first run of
         # k-bar (h, 0, h) has length >= 4, Word when moreover every group is aligned and in a run
         run = next((h for h in range(1, pv.k) if tuple(kv[h]) != (kv[0][0] + h, kv[0][1], kv[0][2] + h)), pv.k)
@@ -416,6 +442,28 @@ def suite_exact(lib, cuda, verbose):
                  reader(Cd, N, (1, 2)), rng=rng, verbose=verbose)
     if not MARK_ALL and STATS["long_loads"] != {"byte", "word", "shift"}:
         raise Fail(f"long rows: K6's loads {sorted(STATS['long_loads'])}, not byte, word and shift")
+    # Both of K6's index layouts on the word and shifted loads: the long rows and a group that reads
+    # the guard again, with the test hook keeping the vectors tv where the records tg fit (no case
+    # here has an entry past int32: that needs a W plane over 2 GB).
+    if lib.has_test_hooks:
+        FORCE_TV[0] = lib.lib.imd_test_set_to_pack_vectors(1) == 0
+        try:
+            for (m, n, k), N in (((3, 8192, 4), 8), ((3, 6001, 4), 5)):
+                A, B, Cd = tc.matrix(rng, m, n, k, c_jfast=True)
+                TA, TB = tc.gen(rng, (m, k), "wide"), tc.gen(rng, (k, n), "wide")
+                run_case(lib, cuda, f"long k-bar={n} N={N}, index tv", A, B, Cd, TA, TB, N, reader(Cd, N, (1,)),
+                         rng=rng, verbose=verbose)
+            A, B = T([5, 7], [I, K]), T([7, 8, 6], [K, J, Y])
+            Cd = T([5, 8, 6], [I, J, Y])
+            TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
+            run_case(lib, cuda, "shift to W's end K=(8, 6) N=3, index tv", A, B, Cd, TA, TB, 3,
+                     reader(Cd, 3, (1, 2)), rng=rng, verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_to_pack_vectors(0)
+            FORCE_TV[0] = False
+        both = {(ld, ix) for ld in ("word", "shift") for ix in K6_INDEX}
+        if not both <= STATS["k6_index"]:
+            raise Fail(f"K6's index layouts: {sorted(STATS['k6_index'])} lack {sorted(both - STATS['k6_index'])}")
 
     # Several K chunks and residue groups (writer k = 300, K_c 64, g < N).
     A, B, Cd = tc.matrix(rng, 9, 12, 300)
@@ -763,6 +811,8 @@ def main():
           f"range), {STATS['rows_undecided']} undecided by K6 {dict(SUITE_UNDECIDED)}; marks equal to spec/to_pack.py "
           f"in every case; {STATS['word_cases']} cases with K6's 4-byte loads possible, "
           f"{STATS['shift_cases']} with shifted loads")
+    if STATS["k6_index"]:
+        print(f"K6 index layouts equal to spec/to_pack.py k6_group_records: {sorted(STATS['k6_index'])}")
     return 0
 
 

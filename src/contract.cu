@@ -2402,6 +2402,11 @@ int& to_pack_mark_all() {
   return v;
 }
 
+int& to_pack_force_tv() {
+  static int v = 0;  // only the test hook changes it (K6 reads tv even where the records tg fit)
+  return v;
+}
+
 int64_t& k5_one_elem_per_sm() {
   static int64_t v = kK5OneElemPerSm;  // only the test hook changes it
   return v;
@@ -2493,6 +2498,12 @@ void test_kl_launch_counts(bool reset, int64_t* out) {
 }
 // Issue 21 task 28: KF launches by [E = 4 / 16][Kf 0..3: bit 0 kff64, bit 1 kfaff], counted in test builds (a forced bit that ran the shipped KF shows as Kf 0).
 static std::atomic<int64_t> g_kf_launches[2][4];
+static std::atomic<int64_t> g_k6_launches[3][2];  // §6j: [load: Byte, Word, Shift][index: tv, tg]
+void test_note_k6_launch(int load, bool group) { g_k6_launches[load][group ? 1 : 0].fetch_add(1, std::memory_order_relaxed); }
+void test_k6_launch_counts(bool reset, int64_t* out) {
+  for (int l = 0; l < 3; ++l)
+    for (int g = 0; g < 2; ++g) out[2 * l + g] = reset ? g_k6_launches[l][g].exchange(0) : g_k6_launches[l][g].load();
+}
 void test_note_kf_launch(int E, int kf) { g_kf_launches[E == 4 ? 0 : 1][kf & 3].fetch_add(1, std::memory_order_relaxed); }
 void test_kf_launch_counts(bool reset, int64_t* out) {
   for (int e = 0; e < 2; ++e)
@@ -3059,6 +3070,8 @@ struct K6pArgs {
   const uint8_t* fB;
   int64_t na, nb;                       // b m sigma / fA entries, b n tau / fB entries
   uint32_t* wg;                         // the 4-byte guard after W (zeroed)
+  int4* kg;                             // tg, K6's group records, or nullptr when K6 reads tv
+  int64_t groups;                       // ceil(k / 4)
 };
 
 template <int Cap>
@@ -3068,6 +3081,12 @@ __global__ void __launch_bounds__(kThreads)
   const uint64_t gs = uint64_t{gridDim.x} * blockDim.x;
   for (uint64_t q = gt; q < static_cast<uint64_t>(v.start[9]); q += gs)
     v.out[q] = k0_entry(v, static_cast<int64_t>(q));
+  if (a.kg != nullptr)  // group g: kw, ks and kt of k-bar 4 g (the host proved that each fits int32)
+    for (uint64_t g = gt; g < static_cast<uint64_t>(a.groups); g += gs) {
+      const int64_t h = 4 * static_cast<int64_t>(g);
+      a.kg[g] = make_int4(static_cast<int>(k0_offset(v, 2, 0, h)), static_cast<int>(k0_offset(v, 2, 1, h)),
+                          static_cast<int>(k0_offset(v, 2, 2, h)), 0);
+    }
   if (gt == 0) *a.wg = 0;
   for (uint64_t i = a.g0_lo + gt; i < a.g0_hi; i += gs) a.packed[i] = 0;
   for (uint64_t i = a.g1_lo + gt; i < a.g1_hi; i += gs) a.packed[i] = 0;
@@ -3245,8 +3264,13 @@ namespace ck = imd::constants;
 // load; Shift, the aligned word that holds the first byte and the next one, and a funnel shift,
 // for a group inside one run of the fastest k-bar mode (a group across a run's end, and the row's
 // last group, by bytes); Byte, one byte per element.
+// Index of a Word or Shift group (the host's rule, enqueue below): Group, one 16-byte record
+// (int32 kw, ks, kt, 0) per group, neighbouring threads' records adjacent, when every entry fits
+// int32; else Vec, the group's first k-bar's kw, ks and kt from tv (three 8-byte loads,
+// neighbouring threads 32 bytes apart). Byte reads tv.
 struct K6Args {
   const int64_t *rw, *rs, *rt, *kw, *ks, *kt;  // tv
+  const int4* kg;                              // tg (Group)
   uint8_t* tm;
   const int32_t* ts;
   const uint8_t* W;  // [l][lambda][m][n_hat]
@@ -3263,6 +3287,7 @@ struct K6Args {
 };
 
 enum K6Load { kK6Byte, kK6Word, kK6Shift };
+enum K6Index { kK6Vec, kK6Group };
 
 constexpr int kK6Step = 4 * kThreads;  // k-bar per block and step
 static_assert(kThreads == 256, "K6: the model's K6_LANES (spec/to_pack.py)");
@@ -3274,13 +3299,19 @@ static_assert(4 * (ck::kToPackKMax / kK6Step) + 8 <= ck::kToPackDepthMax, "K6's 
 // reads the aligned word that holds byte o and the next aligned word (an immediate offset, so no
 // address per plane): when o is aligned the shift is 0 and the second word is read but unused, so
 // up to 4 bytes past W's last byte are read (the workspace's guard wg).
-template <int N, int Load>
+template <int N, int Load, int Index>
 __device__ __forceinline__ void k6_load(const K6Args& a, int64_t rw, int64_t rs, int64_t rt, int64_t h0,
                                         bool in_run, uint32_t (&w)[N], int (&E)[4]) {
   if (Load == kK6Word || (Load == kK6Shift && in_run)) {
-    const int64_t o = rw + a.kw[h0];
-    const int si = a.sA[rs + a.ks[h0]];
-    const int16_t* tp = a.sB + rt + a.kt[h0];
+    int64_t o;
+    int si;
+    const int16_t* tp;
+    if constexpr (Index == kK6Group) {
+      const int4 g = a.kg[h0 >> 2];  // h0 is a multiple of 4
+      o = rw + g.x, si = a.sA[rs + g.y], tp = a.sB + rt + g.z;
+    } else {
+      o = rw + a.kw[h0], si = a.sA[rs + a.ks[h0]], tp = a.sB + rt + a.kt[h0];
+    }
     if constexpr (Load == kK6Word) {
 #pragma unroll
       for (int l = 0; l < N; ++l) w[l] = *reinterpret_cast<const uint32_t*>(a.W + o + l * a.plane);
@@ -3316,7 +3347,7 @@ __device__ __forceinline__ int log4_floor(double x) {  // x > 0 or +Inf
   return ((static_cast<int>(static_cast<uint32_t>(__double2hiint(x)) >> 20) & 2047) - 1023) >> 1;
 }
 
-template <int N, int Load>
+template <int N, int Load, int Index>
 __global__ void __launch_bounds__(kThreads) k6(const K6Args a) {
   namespace tpk = imd::kernels::to_pack;
   constexpr int kW = kThreads / 32;
@@ -3343,7 +3374,7 @@ __global__ void __launch_bounds__(kThreads) k6(const K6Args a) {
     for (int64_t h0 = int64_t{4} * tid; h0 < a.k; h0 += kK6Step) {
       uint32_t w[N];
       int E[4];
-      k6_load<N, Load>(a, rw, rs, rt, h0, r + 4 <= a.run, w, E);
+      k6_load<N, Load, Index>(a, rw, rs, rt, h0, r + 4 <= a.run, w, E);
       if constexpr (Load == kK6Shift) r = r + a.run_step >= a.run ? r + a.run_step - a.run : r + a.run_step;
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
@@ -3401,7 +3432,7 @@ __global__ void __launch_bounds__(kThreads) k6(const K6Args a) {
       for (int64_t h0 = int64_t{4} * tid; h0 < a.k; h0 += kK6Step) {
         uint32_t w[N];
         int E[4];
-        k6_load<N, Load>(a, rw, rs, rt, h0, r + 4 <= a.run, w, E);
+        k6_load<N, Load, Index>(a, rw, rs, rt, h0, r + 4 <= a.run, w, E);
         if constexpr (Load == kK6Shift) r = r + a.run_step >= a.run ? r + a.run_step - a.run : r + a.run_step;
         uint32_t lo[4], neg[4];
 #pragma unroll
@@ -3418,17 +3449,21 @@ __global__ void __launch_bounds__(kThreads) k6(const K6Args a) {
 }
 
 template <int N = 2>
-bool launch_k6_for(int n, int load, unsigned grid, const K6Args& a, cudaStream_t stream) {
+bool launch_k6_for(int n, int load, bool group, unsigned grid, const K6Args& a, cudaStream_t stream) {
   if constexpr (N > imd::detail::kToPackMaxModuli) {
     return false;
   } else {
-    if (n != N) return launch_k6_for<N + 1>(n, load, grid, a, stream);
-    if (load == kK6Word)
-      k6<N, kK6Word><<<grid, kThreads, 0, stream>>>(a);
+    if (n != N) return launch_k6_for<N + 1>(n, load, group, grid, a, stream);
+    if (load == kK6Word && group)
+      k6<N, kK6Word, kK6Group><<<grid, kThreads, 0, stream>>>(a);
+    else if (load == kK6Word)
+      k6<N, kK6Word, kK6Vec><<<grid, kThreads, 0, stream>>>(a);
+    else if (load == kK6Shift && group)
+      k6<N, kK6Shift, kK6Group><<<grid, kThreads, 0, stream>>>(a);
     else if (load == kK6Shift)
-      k6<N, kK6Shift><<<grid, kThreads, 0, stream>>>(a);
+      k6<N, kK6Shift, kK6Vec><<<grid, kThreads, 0, stream>>>(a);
     else
-      k6<N, kK6Byte><<<grid, kThreads, 0, stream>>>(a);
+      k6<N, kK6Byte, kK6Vec><<<grid, kThreads, 0, stream>>>(a);
     return true;
   }
 }
@@ -3481,7 +3516,28 @@ imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const 
   a.sA = out.sA, a.sB = out.sB, a.fA = out.fA, a.fB = out.fB;
   a.na = w.b * w.m, a.nb = w.b * w.n;
   a.wg = reinterpret_cast<uint32_t*>(base + tp.wg);
-  const int64_t work = std::max({3 * (rows + k_r), rows, a.plane_rows * (r.k_hat - r.k),
+  a.groups = (k_r + 3) / 4;
+  // K6's loads (§6j). When the reader's fastest k-bar mode is the writer's j-bar (W unit 1, tau
+  // unit 1, sigma unit 0), a group inside one of its runs is four consecutive bytes of each plane:
+  // Shift. Word when moreover its extent and every other W unit are multiples of 4, so every group
+  // is in a run and 4-byte aligned. Byte otherwise.
+  int load = kK6Byte, run = 0, run_step = 0;
+  if (tv.count[2] > 0) {
+    const VecMode& f = tv.modes[static_cast<size_t>(tv.first[2])];
+    if (f.stride[0] == 1 && f.stride[1] == 0 && f.stride[2] == 1) {
+      bool aligned = f.extent % 4 == 0;
+      for (size_t t = 0; t < tv.modes.size(); ++t)
+        if (t != static_cast<size_t>(tv.first[2]) && tv.modes[t].stride[0] % 4 != 0) aligned = false;
+      load = aligned ? kK6Word : kK6Shift;
+      run = static_cast<int>(f.extent);  // <= k <= 2^24
+      run_step = static_cast<int>(kK6Step % f.extent);
+    }
+  }
+  // K6's index of a Word or Shift group: the records tg (K6P writes them) when every entry fits
+  // int32, else tv (the test hook can force tv).
+  const bool group = load != kK6Byte && to_pack_force_tv() == 0 && to_pack_group_records_fit(tv);
+  a.kg = group ? reinterpret_cast<int4*>(base + tp.tg) : nullptr;
+  const int64_t work = std::max({3 * (rows + k_r), rows, a.plane_rows * (r.k_hat - r.k), a.groups,
                                  static_cast<int64_t>((a.t_hi - a.t_lo) / kVec), int64_t{1}});
   const unsigned grid = blocks_for(work);
   if (tv.modes.size() <= static_cast<size_t>(kK0SmallModes))
@@ -3501,23 +3557,12 @@ imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const 
   k6a.rows = rows, k6a.k = r.k, k6a.k_hat = r.k_hat;
   if (!to_pack_doubles(r.N, r.k, &k6a.rho, &k6a.ahat)) return IMD_STATUS_NOT_SUPPORTED;  // N <= 8, k <= 2^24 (the reasons)
   k6a.mark_all = to_pack_mark_all();
-  // Loads (§6j). When the reader's fastest k-bar mode is the writer's j-bar (W unit 1, tau unit 1,
-  // sigma unit 0), a group inside one of its runs is four consecutive bytes of each plane: Shift.
-  // Word when moreover its extent and every other W unit are multiples of 4, so every group is in
-  // a run and 4-byte aligned. Byte otherwise.
-  int load = kK6Byte;
-  if (tv.count[2] > 0) {
-    const VecMode& f = tv.modes[static_cast<size_t>(tv.first[2])];
-    if (f.stride[0] == 1 && f.stride[1] == 0 && f.stride[2] == 1) {
-      bool aligned = f.extent % 4 == 0;
-      for (size_t t = 0; t < tv.modes.size(); ++t)
-        if (t != static_cast<size_t>(tv.first[2]) && tv.modes[t].stride[0] % 4 != 0) aligned = false;
-      load = aligned ? kK6Word : kK6Shift;
-      k6a.run = static_cast<int>(f.extent);  // <= k <= 2^24
-      k6a.run_step = static_cast<int>(kK6Step % f.extent);
-    }
-  }
-  if (!launch_k6_for(r.N, load, blocks_for(rows, 1), k6a, stream)) return IMD_STATUS_NOT_SUPPORTED;
+  k6a.kg = a.kg;
+  k6a.run = run, k6a.run_step = run_step;
+#ifdef IMD_BUILD_TEST_HOOKS
+  test_note_k6_launch(load, group);
+#endif
+  if (!launch_k6_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)) return IMD_STATUS_NOT_SUPPORTED;
   IMD_PROF(stream, "K6");
   K6xArgs x{};
   x.rw = tvp, x.rs = tvp + rows, x.rt = tvp + 2 * rows;
@@ -3653,7 +3698,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 25: return permute_kernel_versions(binary, ptx);  // src/permute.cu (docs/NOTES-PERMUTE.md)
     case 26: return versions_of(k6p<kK0MaxModes>, binary, ptx);  // §6j imd_contract_to_pack: K6P
     case 27: return versions_of(k6x<imd::constants::kNMin>, binary, ptx);  // §6j: K6X (one instance per N, same module)
-    case 28: return versions_of(k6<imd::constants::kNMin, true>, binary, ptx);  // §6j: K6 (one instance per N and load width, same module)
+    case 28: return versions_of(k6<imd::constants::kNMin, kK6Word, kK6Group>, binary, ptx);  // §6j: K6 (one instance per N, load and index, same module)
     default: return cudaErrorInvalidValue;
   }
 }

@@ -113,17 +113,18 @@ std::optional<ToPackLayout> to_pack_layout(const WorkspaceLayout& writer, int64_
   if (rows == 0 || k_r == 0) return L;
   const auto tv = product(24, rows);
   const auto tvk = product(24, k_r);
+  const auto tg = product(16, k_r / 4 + (k_r % 4 != 0));
   uint64_t tv_bytes = 0;
-  if (!tv || !tvk || !add_u64(*tv, *tvk, &tv_bytes)) return std::nullopt;
+  if (!tv || !tvk || !tg || !add_u64(*tv, *tvk, &tv_bytes)) return std::nullopt;
   // wg right after W (W is the writer's last region; W's end <= the writer's total)
   const int w = static_cast<int>(Region::W);
   L.wg = writer.bytes[w] > 0 ? writer.offset[w] + writer.bytes[w] : writer.total;
   uint64_t off = 0;
   if (!add_u64(L.wg, kToPackWgBytes, &off) || !align_u64(off, imd::constants::kRegionAlign, &off))
     return std::nullopt;
-  const uint64_t bytes[3] = {tv_bytes, static_cast<uint64_t>(rows), kToPackTsBytes};
-  uint64_t* const at[3] = {&L.tv, &L.tm, &L.ts};
-  for (int r = 0; r < 3; ++r) {
+  const uint64_t bytes[4] = {tv_bytes, *tg, static_cast<uint64_t>(rows), kToPackTsBytes};
+  uint64_t* const at[4] = {&L.tv, &L.tg, &L.tm, &L.ts};
+  for (int r = 0; r < 4; ++r) {
     *at[r] = off;
     uint64_t aligned = 0;
     if (!align_u64(bytes[r], imd::constants::kRegionAlign, &aligned) || !add_u64(off, aligned, &off))

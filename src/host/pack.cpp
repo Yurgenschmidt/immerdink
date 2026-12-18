@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 
 #include "analysis.hpp"  // kappa_at_least_T
@@ -9,6 +10,7 @@
 #include "immerdink/detail/constants.hpp"
 #include "index_map.hpp"
 #include "k_hat.hpp"
+#include "plan_data.hpp"  // VecDesc
 
 namespace imd::detail {
 namespace {
@@ -413,6 +415,19 @@ double ratio_rn(u128 n, u128 d) {
 
 static_assert(kToPackMaxModuli == c::kToPackNMax && kToPackMaxRowLength == c::kToPackKMax,
               "the reasons' limits are the certificate's (spec/params.py)");
+
+bool to_pack_group_records_fit(const VecDesc& tv) {
+  for (int x = 0; x < 3; ++x) {
+    int64_t hi = 0;
+    for (int32_t t = tv.first[2]; t < tv.first[2] + tv.count[2]; ++t) {
+      const VecMode& md = tv.modes[static_cast<size_t>(t)];
+      if (md.extent <= 1 || md.stride[x] == 0) continue;
+      if (md.stride[x] < 0 || md.extent - 1 > (INT32_MAX - hi) / md.stride[x]) return false;  // no overflow
+      hi += (md.extent - 1) * md.stride[x];
+    }
+  }
+  return true;
+}
 
 bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat) {
   if (N < c::kNMin || N > c::kToPackNMax || k < 1 || k > c::kToPackKMax) return false;

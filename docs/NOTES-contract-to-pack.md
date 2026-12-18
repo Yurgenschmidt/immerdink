@@ -110,8 +110,9 @@ take it cannot be seen in the bytes (L8e).
 ## Workspace
 
 The writer plan's workspace, then a 4-byte guard right after W (inside W's alignment gap, so free, unless W ends
-on a multiple of 256) and three small regions: 24 bytes per reader row plus 24 per reader contracted index (index
-vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4a and §6j give the offsets.
+on a multiple of 256) and four small regions: 24 bytes per reader row plus 24 per reader contracted index (index
+vectors), 4 per reader contracted index (the same entries in 32 bits, one record per group of 4), one byte per reader
+row (marks), and 16 bytes. DESIGN §4a and §6j give the offsets.
 
 ## What is checked, and what is not
 
@@ -121,7 +122,8 @@ vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4a and §6j gi
 | Workspace and the partition of the pack | `cert_workspace`, `cert_pack_layout` |
 | Bytes equal the two calls | oracle test (15), and the model `spec/to_pack.py` against it in `spec/test_to_pack.py`, with planted bugs, each caught |
 | L8 and R7 for all inputs | hand proofs in PROOFS.md; not in Lean |
-| The kernels K6P, K6 and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_steps`, `_exact`, `_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle, rows of 4500 to 8192 elements on each of K6's load paths (byte, aligned, shifted) included, with K6 on and with the test hook that sends every row to K6X (`--mark-all`); compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
+| The kernels K6P, K6 and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_steps`, `_exact`, `_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle, rows of 4500 to 8192 elements on each of K6's load paths (byte, aligned, shifted) included, both index layouts of the aligned and shifted loads (the group records, and the vectors through a test hook) each where `spec/to_pack.py` `k6_group_records` says, shifted groups that read the guard after W, with K6 on and with the test hook that sends every row to K6X (`--mark-all`); compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
+| K6's index layout rule at the int32 limit (a W plane over 2 GB, too large for a GPU test) | ctest `host_to_pack_index`: the host rule against brute-force maxima and at 2^31 − 1 |
 | K6 decides as the model does | the same test: K6's marks equal `spec/to_pack.py`'s in every case; rows built on a scale step reach K6X (65 in the steps suite, 12 of them in rows of 4890 elements), random rows do not |
 | The call launches the query's `kernel_launches` | the same test, with the allocation shim (at the production limits: a test limit on the K chunks changes the plan, not the query) |
 | Every kernel launched is covered by the device-status check | `tests/check_kernel_sites.py` (ctest `device_kernel_sites`) |

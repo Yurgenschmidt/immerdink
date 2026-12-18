@@ -177,6 +177,9 @@ int& fused_override();
 int64_t& k5_one_elem_per_sm();
 // v1.26 §6j test hook (imd_test_set_to_pack_mark_all): K6 marks every row for K6X when nonzero.
 int& to_pack_mark_all();
+// v1.26 §6j test hook (imd_test_set_to_pack_vectors): K6 reads the index vectors tv, not the
+// group records tg, when nonzero (both index layouts stay covered by the byte tests).
+int& to_pack_force_tv();
 // A5: K5's elements per thread forced to 1, 2 or 4 (0: the launch rule), read by
 // imd_contract; changed only by the hooks imd_test_set_k5_elems / imd_prof_set_k5_elems.
 int& k5_elems_override();
@@ -215,6 +218,9 @@ int test_kl_timers(bool reset, unsigned long long* out, int n);
 // finish (issue 21, seq bit 8192; also counted in [variant]); test_note_k5_fin_launch is called by launch_k5 only when one runs.
 void test_note_k5_fin_launch(int variant);
 void test_k5_fin_counts(bool reset, int64_t* out);
+// v1.26 §6j: K6 launches ([load: Byte, Word, Shift][index: tv, tg], int64[6]; optionally zeroes them).
+void test_note_k6_launch(int load, bool group);
+void test_k6_launch_counts(bool reset, int64_t* out);
 #endif
 
 // The execution data of a plan (api.cpp), for the test hooks; nullptr for a null plan.

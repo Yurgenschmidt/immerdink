@@ -322,6 +322,14 @@ def index_vectors(view, c_labels, pv, x_labels):
     return vectors(pv.order["R"] + pv.order["L"]), vectors(pv.order["K"])
 
 
+def k6_group_records(kv):
+    """K6's index layout (§6j) for the reader's k-bar part kv of index_vectors: True when every entry fits int32, so
+    K6P writes one record (W offset, sigma index, tau index, 0) per group of 4 k-bar (workspace region tg) and K6's
+    word and shifted loads read it; else they read the int64 vectors tv. The library proves it from the units: every
+    unit is >= 0, so the largest entry is the sum of (extent - 1) unit. Either way the bytes are the same."""
+    return all(0 <= x <= 2**31 - 1 for e in kv for x in e)
+
+
 def k6p_state(sig, tau, fa, fb):
     """K6P's per-call state: E_r = min sigma + min tau (<= every E), E_max = max sigma + max tau, and bad = a writer flag
     is set or [E_r, E_max] leaves [-960, 1022] (then every row goes to K6X)."""
