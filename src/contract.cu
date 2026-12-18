@@ -2645,11 +2645,15 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
   return IMD_STATUS_SUCCESS;
 }
 
-}  // namespace
-
-imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, const double* B,
-                              double beta, double* C, void* ws, cudaStream_t stream,
-                              const void* const* packed) {
+// enqueue_contract in two halves (issue 135), so that imd_contract_to_pack can run the front
+// half and then write a reader's pack from W in place of the finish. The front half queues
+// everything up to the product's residues W in the workspace: K0, K1 / KL / KF, and K2 to K4
+// per residue group. It sets `residues` when W is complete and `out` holds K5's arguments;
+// it leaves it clear when the call is already done (noop, HWGEMM, beta-only, DIRECT) or failed.
+imd_status_t enqueue_front(const ExecPlan& p, double alpha, const double* A, const double* B,
+                           double beta, double* C, void* ws, cudaStream_t stream,
+                           const void* const* packed, OutArgs& out, bool& residues) {
+  residues = false;
   if (p.path == Path::kNoop) return IMD_STATUS_SUCCESS;
   if (p.path == Path::kHwGemm && (!p.hw.fully_affine() || hw_own_override()))
     return enqueue_hwgemm_own(p, alpha, A, B, beta, C, ws, stream);
@@ -2706,7 +2710,7 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
   }
   const VecOffsets vo = vec_offsets(p);
 
-  OutArgs out{};
+  out = OutArgs{};
   out.A = A;
   out.B = B;
   out.C = C;
@@ -2831,10 +2835,15 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
       return st;
   }
 
-  // K5
   out.sA = sA, out.sB = sB, out.fA = fA, out.fB = fB, out.W = W;
+  residues = true;
+  return IMD_STATUS_SUCCESS;
+}
+
+// The finish: K5 decodes W into C (CRT, alpha and beta), then k5_nan for a packed operand.
+imd_status_t enqueue_finish(const ExecPlan& p, OutArgs out, cudaStream_t stream) {
   // §6b.12: without the FP64 data of a packed operand the native path must not read: no k-bar.
-  const bool has_data = A != nullptr && B != nullptr;
+  const bool has_data = out.A != nullptr && out.B != nullptr;
   if (!has_data) out.k = 0;
   if (!launch_k5_for(p, out, stream)) return IMD_STATUS_CUDA_ERROR;  // unreachable: N in 2..20
   if (p.packed != 0)
@@ -2842,6 +2851,19 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
         out, has_data ? kFlagNeverPacked : kFlagNeverPacked | kFlagNonFinite);
   IMD_PROF(stream, "K5 crt");
   return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
+}
+
+}  // namespace
+
+imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, const double* B,
+                              double beta, double* C, void* ws, cudaStream_t stream,
+                              const void* const* packed) {
+  OutArgs out{};
+  bool residues = false;
+  const imd_status_t st =
+      enqueue_front(p, alpha, A, B, beta, C, ws, stream, packed, out, residues);
+  if (st != IMD_STATUS_SUCCESS || !residues) return st;
+  return enqueue_finish(p, out, stream);
 }
 
 // ---- imd_pack (DESIGN v1.7 §6b): X's scatter vectors and the packed buffer's zero bytes,
