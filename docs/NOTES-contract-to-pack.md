@@ -104,5 +104,5 @@ index (index vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4
 | Workspace and the partition of the pack | `cert_workspace`, `cert_pack_layout` |
 | Bytes equal the two calls | oracle test (15), and the model `spec/to_pack.py` against it in `spec/test_to_pack.py`, with planted bugs, each caught |
 | L8 and R7 for all inputs | hand proofs in PROOFS.md; not in Lean |
-| The kernels K6P and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_exact`, `contract_to_pack_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle; compute-sanitizer initcheck and memcheck clean |
+| The kernels K6P and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_exact`, `contract_to_pack_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle; compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
 | K6 | not written yet |
