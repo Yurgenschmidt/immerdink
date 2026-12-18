@@ -127,6 +127,12 @@ IMD_HOST_INTERNAL int32_t output_pack_reason(const imd_options_t& options, int64
                                              const imd_tensor_t& C, const imd_tensor_t& X,
                                              const PackLowered& pl);
 
+// v1.26 §6j: K6's two per-call doubles for N moduli (2..8) and the reader's row length k (1..2^24),
+// as spec/to_pack.py plan_doubles computes them in exact integers: rho = RN((2T - kappa)^2 / (4 P^2)),
+// kappa = ceil(sqrt(k)), and Ahat, the smallest double >= B (isqrt(k 2^120) + 1) 2^-124 >= B sqrt(k) 2^-64
+// (B = b_num / b_den, constants.hpp kToPack). False outside those ranges, or if kappa >= T (no such plan).
+IMD_HOST_INTERNAL bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat);
+
 // A pack as a plan sees it (imd_pack_t's copy, or a host query's descriptor): the labels of
 // the pack's X by mode position (they map onto the plan's X by position) and its lowering.
 struct PackSource {
