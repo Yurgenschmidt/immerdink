@@ -21,9 +21,11 @@ Suites:
          too, rows never packed); several K chunks and residue groups; reader k not a multiple
          of 16 or 64 and r not a multiple of 16; scale steps and ties (integers, powers of two);
          zero rows; extreme shifts (subnormal and overflowing outputs); writer flags (Inf, NaN);
-         the reader's classes and orders over C's modes in many ways (AUTO and GIVEN)
+         the reader's classes and orders over C's modes in many ways (AUTO and GIVEN); rows longer
+         than one K6 step (4 x 256) on each of K6's loads: byte, aligned word, and shifted words
   steps  rows on and next to a step of the shift rule (spec/test_to_pack.py "norm on a step"):
-         the interval straddles the step, so K6 leaves them to K6X (at least one row must), and
+         the interval straddles the step, so K6 leaves them to K6X (at least one row must; also in
+         rows of 4890 elements), and
          random rows, which K6 decides (the undecided count is reported)
   api    every refusal reason (the query's status and reason, nothing written), and the
          INVALID_VALUE, PACK_MISMATCH, ALIASING, MISALIGNED and INSUFFICIENT_WORKSPACE statuses
@@ -59,7 +61,7 @@ CURRENT = [""]     # the suite running (undecided rows per suite)
 REASONS = ["OK", "NO_W", "MODULI", "ROUNDING", "MODES", "ROW_LENGTH"]
 STATS = {"cases": 0, "bytes": 0, "rows": 0, "flag1_rows": 0, "zero_rows": 0, "roles": set(),
          "formats": set(), "refusals": set(), "statuses": set(), "rows_ts": 0, "rows_undecided": 0,
-         "word_cases": 0}
+         "word_cases": 0, "shift_cases": 0, "long_loads": set()}
 SUITE_UNDECIDED = {}
 
 
@@ -237,10 +239,20 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
         model = tpk.contract_to_pack(trace["view"], Cd.label, pv, pd.tensor.label, wsim, lanes=tpk.K6_LANES,
                                      group=tpk.K6_GROUP, mark_all=MARK_ALL, marks=marks)
         rv, kv = tpk.index_vectors(trace["view"], Cd.label, pv, pd.tensor.label)
+        # K6's loads (the launcher's rule, seen in the index vectors): Shift when the first run of
+        # k-bar (h, 0, h) has length >= 4, Word when moreover every group is aligned and in a run
+        run = next((h for h in range(1, pv.k) if tuple(kv[h]) != (kv[0][0] + h, kv[0][1], kv[0][2] + h)), pv.k)
+        load = "byte"
         if pv.k % 4 == 0 and all(r[0] % 4 == 0 for r in rv) and all(
                 kv[h][0] == kv[h - h % 4][0] + h % 4 and kv[h][0] % 4 == h % 4 and kv[h][1] == kv[h - h % 4][1]
                 and kv[h][2] == kv[h - h % 4][2] + h % 4 for h in range(pv.k)):
             STATS["word_cases"] += 1   # four consecutive k-bar are four aligned consecutive W bytes
+            load = "word"
+        elif run >= 4:
+            STATS["shift_cases"] += 1
+            load = "shift"
+        if pv.k > 4 * tpk.K6_LANES:   # a thread takes more than one group: K6's multi-step paths
+            STATS["long_loads"].add(load)
         tm = img[tm_at:tm_at + rows]
         if set(np.nonzero(tm)[0].tolist()) != set(marks) or ((tm != 0) & (tm != 1)).any():
             raise Fail(f"{name}: K6 marked rows {np.nonzero(tm)[0].tolist()[:8]} ({int((tm != 0).sum())}), "
@@ -378,6 +390,22 @@ def suite_exact(lib, cuda, verbose):
         run_case(lib, cuda, f"long rows K={Kp} L={Lp} N={N}", A, B, Cd, TA, TB, N,
                  reader(Cd, N, Kp, Lp), "AB" if N == 5 else "", rng=rng, verbose=verbose)
 
+    # Rows longer than one K6 step (4 x 256 k-bar), so each thread loops: the byte loads (the
+    # reader's K is the writer's i), the word loads (K = j, extent a multiple of 4), the shifted
+    # loads (K = j of extent 6001, and the ladder-like c d with d = 30 and misaligned groups).
+    for nm, (m, n, k), Kp, N in (("bytes", (5000, 3, 4), (0,), 8), ("words", (3, 8192, 4), (1,), 8),
+                                 ("shift", (3, 6001, 4), (1,), 5)):
+        A, B, Cd = tc.matrix(rng, m, n, k, c_jfast=True)
+        TA, TB = tc.gen(rng, (m, k), "wide"), tc.gen(rng, (k, n), "wide")
+        run_case(lib, cuda, f"long {nm} k-bar={(m, n)[Kp[0]]} N={N}", A, B, Cd, TA, TB, N, reader(Cd, N, Kp),
+                 rng=rng, verbose=verbose)
+    A, B, Cd = T([2, 150, 8], [I, X, K]), T([3, 30, 8], [J, Y, K]), T([2, 3, 150, 30], [I, J, X, Y])
+    TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
+    run_case(lib, cuda, "long shift ladder-like K=(c, d) d=30", A, B, Cd, TA, TB, 8,
+             reader(Cd, 8, (2, 3), rows_order=[0, 1]), rng=rng, verbose=verbose)
+    if not MARK_ALL and STATS["long_loads"] != {"byte", "word", "shift"}:
+        raise Fail(f"long rows: K6's loads {sorted(STATS['long_loads'])}, not byte, word and shift")
+
     # Several K chunks and residue groups (writer k = 300, K_c 64, g < N).
     A, B, Cd = tc.matrix(rng, 9, 12, 300)
     TA, TB = tc.gen(rng, (9, 300), "phi"), tc.gen(rng, (300, 12), "phi")
@@ -473,6 +501,24 @@ def suite_steps(lib, cuda, verbose):
             TA[:, 1] = [rng.choice((0.0, 1.0)) for _ in range(m)]
         run_case(lib, cuda, f"steps[{t}] N={N} n={n}", A, B, Cd, TA, TB, N, reader(Cd, N, (1,)),
                  rng=rng, verbose=verbose)
+    # Long rows on a step (k-bar 4890 > one K6 step, shifted loads): the multi-step sum must mark
+    # them as the model does. ceil_sqrt(4890) = 70; with an odd ceil_sqrt (as at 4998) these rows
+    # are all decided.
+    N, m, n = 8, 12, 4890
+    c = tpk.Const(N)
+    A, B, Cd = tc.matrix(rng, m, n, 2, c_jfast=True)
+    base = 2 * c.T - tpk.ceil_sqrt(n)
+    TA = np.zeros((m, 2))
+    for i in range(m):
+        s_ = rng.choice((0, 4, 8))
+        TA[i, 0] = math.ldexp(base * 2**s_ + (rng.choice((-1, 0, 1)) if s_ else 0), rng.randint(-40, 40) - s_)
+    TB = np.zeros((2, n))
+    TB[0, rng.randrange(n)] = 1.0
+    u0 = STATS["rows_undecided"]
+    run_case(lib, cuda, f"steps long N={N} n={n}", A, B, Cd, TA, TB, N, reader(Cd, N, (1,)), rng=rng,
+             verbose=verbose)
+    if not MARK_ALL and STATS["rows_undecided"] == u0:
+        raise Fail("steps long: K6 decided every row on a step; none reached K6X")
     if not MARK_ALL and STATS["rows_undecided"] == before:
         raise Fail("steps: K6 decided every row on a step; none reached K6X")
     SUITE_UNDECIDED["steps (on a step)"] = STATS["rows_undecided"] - before
@@ -704,7 +750,8 @@ def main():
           f"{sorted(STATS['statuses'])} in {time.time() - t0:.1f}s")
     print(f"K6X rows: {STATS['rows_ts']} sent by ts{' or the hook' if MARK_ALL else ''} (a writer flag, E out of "
           f"range), {STATS['rows_undecided']} undecided by K6 {dict(SUITE_UNDECIDED)}; marks equal to spec/to_pack.py "
-          f"in every case; {STATS['word_cases']} cases with K6's 4-byte loads possible")
+          f"in every case; {STATS['word_cases']} cases with K6's 4-byte loads possible, "
+          f"{STATS['shift_cases']} with shifted loads")
     return 0
 
 
