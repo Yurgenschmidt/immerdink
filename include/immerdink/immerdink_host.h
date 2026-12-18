@@ -99,7 +99,7 @@ extern "C" {
                                   26: 25 plus a product written as a reader's pack (§6j):
                                       imd_output_pack_t, imd_output_pack_layout,
                                       IMD_OUTPUT_PACK_*, and in immerdink.h imd_contract_to_pack
-                                      (a stub until IMD_FEATURE_CONTRACT_TO_PACK). A version of 26 does
+                                      with IMD_FEATURE_CONTRACT_TO_PACK. A version of 26 does
                                       not mean that 20-23's features exist */
 
 typedef enum {
