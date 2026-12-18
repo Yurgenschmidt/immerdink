@@ -578,6 +578,15 @@ if(Python3_FOUND)
     set_tests_properties(packed_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim}")
   endforeach()
+  # DESIGN v1.26 §6j (issue #135): imd_contract_to_pack, every byte of the reader's pack against
+  # imd_contract_packed + imd_pack and spec/oracle.py, with the allocation shim; refusals and statuses.
+  foreach(suite exact api)
+    add_test(NAME contract_to_pack_${suite}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract_to_pack.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
+    set_tests_properties(contract_to_pack_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                         ENVIRONMENT "LD_PRELOAD=${shim}")
+  endforeach()
   # Packed operands through the Hopper (wgmma) K4, forced, with its launch counters. Registered on every device, as
   # k4_wgmma_exact: off sm_90 the ordinary K4 runs and the counters stay 0.
   add_test(NAME packed_wgmma

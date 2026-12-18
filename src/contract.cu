@@ -3017,6 +3017,281 @@ imd_status_t enqueue_pack_piece(const ExecPlan& whole, const PackLayout& pl, con
 }
 
 
+// ---- v1.26 imd_contract_to_pack (DESIGN §6j): the product written as a reader's pack -------
+//
+// After enqueue_front has left the product's residues W in the workspace, two kernels run in
+// K5's place (K6, the fast row kernel, is not built yet: every row takes the exact path):
+//   K6P  the pack's bytes that belong to no row (the gaps after sig and flag, the tail and the
+//        last gap) and every row's K padding [k, k_hat) in every plane; the index vectors tv
+//        (K0's generator over the reader's modes, with the writer's units as the three
+//        "strides"); the marks tm; and, in block 0, the per-call state ts (E_r, E_max, any
+//        writer flag).
+//   K6X  one block per marked reader row: K5's decode of each element (the CRT and RN53 of
+//        crt_planes_n / crt_round; a flagged writer row or column is non-finite, as K5 and
+//        k5_nan make it), K1's integer row rule (§3.2: gamma, S, largest_u) and the pack
+//        emitter, so the row's sigma, flag and residues are those of imd_pack by construction.
+// tv holds six int64 vectors: rows' W offset, sigma index, tau index (b r each), then k-bar's
+// (k each); an element (q, h) is at W offset rw[q] + kw[h], sigma index rs[q] + ks[h], tau
+// index rt[q] + kt[h].
+
+namespace {
+
+struct K6pArgs {
+  uint8_t* packed;
+  uint64_t g0_lo, g0_hi, g1_lo, g1_hi;  // the gaps after sig and after flag (< 256 B each)
+  uint64_t t_lo, t_hi;                  // the tail and the last gap: 16-byte aligned
+  uint64_t res;                         // the residue planes
+  int64_t plane_rows, k, k_hat;         // N b r rows of k_hat bytes; K padding [k, k_hat)
+  uint8_t* tm;
+  int64_t rows;
+  uint8_t mark;                         // every row's mark (1: K6X takes it)
+  int32_t* ts;
+  const int16_t* sA;
+  const int16_t* sB;
+  const uint8_t* fA;
+  const uint8_t* fB;
+  int64_t na, nb;                       // b m sigma / fA entries, b n tau / fB entries
+};
+
+template <int Cap>
+__global__ void __launch_bounds__(kThreads)
+    k6p(const __grid_constant__ K0Args<Cap> v, const K6pArgs a) {
+  const uint64_t gt = blockIdx.x * uint64_t{blockDim.x} + threadIdx.x;
+  const uint64_t gs = uint64_t{gridDim.x} * blockDim.x;
+  for (uint64_t q = gt; q < static_cast<uint64_t>(v.start[9]); q += gs)
+    v.out[q] = k0_entry(v, static_cast<int64_t>(q));
+  for (uint64_t i = a.g0_lo + gt; i < a.g0_hi; i += gs) a.packed[i] = 0;
+  for (uint64_t i = a.g1_lo + gt; i < a.g1_hi; i += gs) a.packed[i] = 0;
+  for (uint64_t i = a.t_lo + kVec * gt; i < a.t_hi; i += kVec * gs)
+    *reinterpret_cast<uint4*>(a.packed + i) = make_uint4(0, 0, 0, 0);
+  const int64_t pad = a.k_hat - a.k;
+  if (pad > 0) {
+    const uint64_t total = static_cast<uint64_t>(a.plane_rows) * static_cast<uint64_t>(pad);
+    for (uint64_t i = gt; i < total; i += gs) {
+      int64_t pr, t;
+      divmod(static_cast<int64_t>(i), pad, &pr, &t);
+      a.packed[a.res + static_cast<uint64_t>(pr * a.k_hat + a.k + t)] = 0;
+    }
+  }
+  for (uint64_t q = gt; q < static_cast<uint64_t>(a.rows); q += gs) a.tm[q] = a.mark;
+  if (blockIdx.x != 0) return;
+  // ts: E_r = min sigma + min tau (<= every E), E_max = max sigma + max tau, any writer flag
+  constexpr int kW = kThreads / 32;
+  __shared__ int s_v[4][kW];
+  int lo_s = INT_MAX, hi_s = INT_MIN, lo_t = INT_MAX, hi_t = INT_MIN;
+  unsigned fl = 0;
+  for (int64_t i = threadIdx.x; i < a.na; i += blockDim.x) {
+    const int s = a.sA[i];
+    lo_s = min(lo_s, s), hi_s = max(hi_s, s), fl |= a.fA[i];
+  }
+  for (int64_t i = threadIdx.x; i < a.nb; i += blockDim.x) {
+    const int s = a.sB[i];
+    lo_t = min(lo_t, s), hi_t = max(hi_t, s), fl |= a.fB[i];
+  }
+  lo_s = __reduce_min_sync(0xffffffffu, lo_s), hi_s = __reduce_max_sync(0xffffffffu, hi_s);
+  lo_t = __reduce_min_sync(0xffffffffu, lo_t), hi_t = __reduce_max_sync(0xffffffffu, hi_t);
+  fl = __reduce_or_sync(0xffffffffu, fl);
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  __shared__ unsigned s_fl[kW];
+  if (lane == 0) s_v[0][warp] = lo_s, s_v[1][warp] = hi_s, s_v[2][warp] = lo_t, s_v[3][warp] = hi_t, s_fl[warp] = fl;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int w = 1; w < kW; ++w) {
+      lo_s = min(lo_s, s_v[0][w]), hi_s = max(hi_s, s_v[1][w]);
+      lo_t = min(lo_t, s_v[2][w]), hi_t = max(hi_t, s_v[3][w]), fl |= s_fl[w];
+    }
+    a.ts[0] = lo_s + lo_t;  // b m, b n > 0 (an empty output launches nothing)
+    a.ts[1] = hi_s + hi_t;
+    a.ts[2] = fl != 0 ? 1 : 0;
+    a.ts[3] = 0;
+  }
+}
+
+struct K6xArgs {
+  const int64_t *rw, *rs, *rt, *kw, *ks, *kt;  // tv
+  const uint8_t* tm;
+  const uint8_t* W;  // [l][lambda][m][n_hat]
+  int64_t plane;     // b m n_hat
+  const int16_t* sA;
+  const int16_t* sB;
+  const uint8_t* fA;
+  const uint8_t* fB;
+  int16_t* sig;      // the pack's regions
+  uint8_t* flag;
+  int8_t* res;
+  int64_t rows, k, k_hat;
+  uint64_t rhs[4];   // the reader's §3.2 constants (pack_exec)
+  int rhs_bits, lhs_shift;
+};
+
+// K5's value of the writer's element (W offset w, sigma index i, tau index j) as binary64 bits:
+// the CRT of its N residues rounded once at 2^-(sigma_i + tau_j) (crt_planes_n, crt_round), or a
+// NaN when its writer row or column is flagged (K5's native path and k5_nan are non-finite there,
+// §3.7, §6b.12; imd_pack counts any non-finite value alike).
+template <int N>
+__device__ __forceinline__ uint64_t k6x_elem(const K6xArgs& a, int64_t w, int64_t i, int64_t j) {
+  constexpr int L = imd::constants::kTables.L32[N];
+  if ((a.fA[i] | a.fB[j]) != 0) return 0x7FF8000000000000ull;
+  uint32_t wv[N];
+#pragma unroll
+  for (int l = 0; l < N; ++l) wv[l] = a.W[w + l * a.plane];
+  uint32_t x[1][L];
+#pragma unroll
+  for (int t = 0; t < L; ++t) x[0][t] = 0;
+  crt_planes_n<N, L, 1>(x, wv);
+  return to_bits(crt_round<L, N, false>(x[0], -(int{a.sA[i]} + int{a.sB[j]})));
+}
+
+// K6X: one block per marked reader row (grid-strided). Three passes over the row's elements,
+// each decoding them again (no scratch): K1's pass 1 (flag, gamma) and pass 2 (S), then the
+// emitter over 16 consecutive k-bar per thread (k-bar >= k are zero, as in imd_pack's tiles).
+template <int N>
+__global__ void __launch_bounds__(kThreads) k6x(const K6xArgs a) {
+  constexpr int kW = kThreads / 32;
+  __shared__ int s_max[kW];
+  __shared__ int s_flag[kW];
+  __shared__ u128 s_sum[kW];
+  __shared__ int s_sigma;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  for (int64_t q = blockIdx.x; q < a.rows; q += gridDim.x) {
+    if (a.tm[q] == 0) continue;  // the whole block: a row K6 decided
+    const int64_t rw = a.rw[q], rs = a.rs[q], rt = a.rt[q];
+    int gmax = INT_MIN, flag = 0;
+    for (int64_t h = threadIdx.x; h < a.k; h += blockDim.x) {
+      const uint64_t bits = k6x_elem<N>(a, rw + a.kw[h], rs + a.ks[h], rt + a.kt[h]);
+      if (non_finite(bits)) flag = 1;
+      else if (finite_nonzero(bits)) gmax = max(gmax, ilogb_bits(bits));
+    }
+    gmax = __reduce_max_sync(0xffffffffu, gmax);
+    flag = __reduce_or_sync(0xffffffffu, static_cast<unsigned>(flag));
+    if (lane == 0) s_max[warp] = gmax, s_flag[warp] = flag;
+    __syncthreads();
+    gmax = INT_MIN, flag = 0;
+    for (int w = 0; w < kW; ++w) gmax = max(gmax, s_max[w]), flag |= s_flag[w];
+    if (gmax != INT_MIN) {
+      u128 S = 0;
+      for (int64_t h = threadIdx.x; h < a.k; h += blockDim.x) {
+        const uint64_t bits = k6x_elem<N>(a, rw + a.kw[h], rs + a.ks[h], rt + a.kt[h]);
+        if (finite_nonzero(bits)) S += square_term_n(bits, gmax);
+      }
+      for (int d = 16; d > 0; d /= 2) S += shfl_down_u128(S, d);
+      if (lane == 0) s_sum[warp] = S;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      int sigma = 0;  // zero row (every element zero or non-finite): sigma = 0
+      if (gmax != INT_MIN) {
+        u128 tot = 0;
+        for (int w = 0; w < kW; ++w) tot += s_sum[w];
+        sigma = largest_u(tot, a.lhs_shift, a.rhs, a.rhs_bits) - gmax;
+      }
+      a.sig[q] = static_cast<int16_t>(sigma);
+      a.flag[q] = static_cast<uint8_t>(flag);
+      s_sigma = sigma;
+    }
+    __syncthreads();
+    const int sigma = s_sigma;
+    for (int64_t h0 = int64_t{kVec} * threadIdx.x; h0 < a.k; h0 += int64_t{kVec} * blockDim.x) {
+      uint64_t bits[kVec];
+#pragma unroll
+      for (int e = 0; e < kVec; ++e) {
+        const int64_t h = h0 + e;
+        bits[e] = h < a.k ? k6x_elem<N>(a, rw + a.kw[h], rs + a.ks[h], rt + a.kt[h]) : 0;
+      }
+      PackEmitterT<kVec, pack_words(N)> em;
+      em.load(bits, sigma, false);
+      int8_t* dst = a.res + q * a.k_hat + h0;
+      const int64_t plane = a.rows * a.k_hat;
+#pragma unroll
+      for (int l = 0; l < N; ++l) em.store(l, dst + l * plane);
+    }
+    __syncthreads();  // s_max, s_sum and s_sigma are reused by the next row
+  }
+}
+
+template <int N = 2>
+bool launch_k6x_for(int n, unsigned grid, const K6xArgs& a, cudaStream_t stream) {
+  if constexpr (N > imd::detail::kToPackMaxModuli) {
+    return false;
+  } else {
+    if (n != N) return launch_k6x_for<N + 1>(n, grid, a, stream);
+    k6x<N><<<grid, kThreads, 0, stream>>>(a);
+    return true;
+  }
+}
+
+template <int Cap>
+void launch_k6p(const VecDesc& tv, int64_t rows, int64_t k_r, int64_t* out, unsigned grid,
+                const K6pArgs& a, cudaStream_t stream) {
+  K0Args<Cap> v{};
+  const int64_t starts[10] = {0, rows, 2 * rows, 3 * rows, 3 * rows + k_r, 3 * rows + 2 * k_r,
+                              3 * (rows + k_r), 3 * (rows + k_r), 3 * (rows + k_r), 3 * (rows + k_r)};
+  constexpr int8_t cls[9] = {0, 0, 0, 2, 2, 2, 0, 0, 0}, tensor[9] = {0, 1, 2, 0, 1, 2, 0, 0, 0};
+  for (int s = 0; s < 10; ++s) v.start[s] = starts[s];
+  for (int s = 0; s < 9; ++s) v.cls[s] = cls[s], v.tensor[s] = tensor[s];
+  for (int c = 0; c < 4; ++c) v.first[c] = tv.first[c], v.count[c] = tv.count[c];
+  for (size_t t = 0; t < tv.modes.size(); ++t) {
+    v.extent[t] = tv.modes[t].extent;
+    for (int x = 0; x < 3; ++x) v.stride[t][x] = tv.modes[t].stride[x];
+  }
+  v.out = out;
+  k6p<Cap><<<grid, kThreads, 0, stream>>>(v, a);
+}
+
+}  // namespace
+
+imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const double* B,
+                                      const void* const* packed_in, const ExecPlan& r,
+                                      const PackLayout& pl, const VecDesc& tv,
+                                      const ToPackLayout& tp, void* packed, void* ws,
+                                      cudaStream_t stream) {
+  OutArgs out{};
+  bool residues = false;
+  if (const imd_status_t st = enqueue_front(w, 1.0, A, B, 0.0, nullptr, ws, stream, packed_in, out, residues);
+      st != IMD_STATUS_SUCCESS)
+    return st;
+  if (!residues) return IMD_STATUS_NOT_SUPPORTED;  // unreachable: the reasons leave the emulated GEMM only
+  auto* base = static_cast<unsigned char*>(ws);
+  auto* tvp = reinterpret_cast<int64_t*>(base + tp.tv);
+  auto* tm = base + tp.tm;
+  auto* out8 = static_cast<uint8_t*>(packed);
+  const int64_t rows = r.b * r.m, k_r = r.k;
+  K6pArgs a{};
+  a.packed = out8;
+  a.g0_lo = pl.offset[kPackSig] + pl.bytes[kPackSig], a.g0_hi = pl.offset[kPackFlag];
+  a.g1_lo = pl.offset[kPackFlag] + pl.bytes[kPackFlag], a.g1_hi = pl.offset[kPackRes];
+  a.t_lo = planes_end_of(r, pl), a.t_hi = pl.total;
+  a.res = pl.offset[kPackRes];
+  a.plane_rows = int64_t{r.N} * rows, a.k = r.k, a.k_hat = r.k_hat;
+  a.tm = tm, a.rows = rows, a.mark = 1;  // no K6 yet (issue 135 step 5): every row to K6X
+  a.ts = reinterpret_cast<int32_t*>(base + tp.ts);
+  a.sA = out.sA, a.sB = out.sB, a.fA = out.fA, a.fB = out.fB;
+  a.na = w.b * w.m, a.nb = w.b * w.n;
+  const int64_t work = std::max({3 * (rows + k_r), rows, a.plane_rows * (r.k_hat - r.k),
+                                 static_cast<int64_t>((a.t_hi - a.t_lo) / kVec), int64_t{1}});
+  const unsigned grid = blocks_for(work);
+  if (tv.modes.size() <= static_cast<size_t>(kK0SmallModes))
+    launch_k6p<kK0SmallModes>(tv, rows, k_r, tvp, grid, a, stream);
+  else
+    launch_k6p<kK0MaxModes>(tv, rows, k_r, tvp, grid, a, stream);
+  IMD_PROF(stream, "K6P");
+  K6xArgs x{};
+  x.rw = tvp, x.rs = tvp + rows, x.rt = tvp + 2 * rows;
+  x.kw = tvp + 3 * rows, x.ks = x.kw + k_r, x.kt = x.kw + 2 * k_r;
+  x.tm = tm;
+  x.W = out.W, x.plane = w.b * w.m * w.n_hat;
+  x.sA = out.sA, x.sB = out.sB, x.fA = out.fA, x.fB = out.fB;
+  x.sig = reinterpret_cast<int16_t*>(out8 + pl.offset[kPackSig]);
+  x.flag = out8 + pl.offset[kPackFlag];
+  x.res = reinterpret_cast<int8_t*>(out8 + pl.offset[kPackRes]);
+  x.rows = rows, x.k = r.k, x.k_hat = r.k_hat;
+  for (int t = 0; t < 4; ++t) x.rhs[t] = r.rhs[t];
+  x.rhs_bits = r.rhs_bits, x.lhs_shift = r.lhs_shift;
+  if (!launch_k6x_for(r.N, blocks_for(rows, 1), x, stream)) return IMD_STATUS_NOT_SUPPORTED;  // N <= 8 (the reasons)
+  IMD_PROF(stream, "K6X");
+  return cudaPeekAtLastError() == cudaSuccess ? IMD_STATUS_SUCCESS : IMD_STATUS_CUDA_ERROR;
+}
+
 // ---- v1.10 (DESIGN §6c.1): occupancy of every kernel for the performance-model calibration --
 namespace {
 
@@ -3132,6 +3407,8 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 23: return versions_of(k5_nan, binary, ptx);   // issue 82: NaN for flagged outputs of a packed call
     case 24: return versions_of(kp_begin, binary, ptx);  // issue 82: imd_pack_begin
     case 25: return permute_kernel_versions(binary, ptx);  // src/permute.cu (docs/NOTES-PERMUTE.md)
+    case 26: return versions_of(k6p<kK0MaxModes>, binary, ptx);  // §6j imd_contract_to_pack: K6P
+    case 27: return versions_of(k6x<imd::constants::kNMin>, binary, ptx);  // §6j: K6X (one instance per N, same module)
     default: return cudaErrorInvalidValue;
   }
 }

@@ -115,6 +115,18 @@ IMD_HOST_INTERNAL uint64_t key_digest(const std::vector<int64_t>& key);
 IMD_HOST_INTERNAL int32_t key_mismatch(const std::vector<int64_t>& slot,
                                        const std::vector<int64_t>& pack);
 
+// v1.26 §6j: the IMD_OUTPUT_PACK_* reason of writing a plan's output C as the pack of `reader`
+// (pl, the reader's SUCCESS lowering of the tensor X), in this order: MODULI (N > 8, or the
+// reader's N), ROUNDING (the plan or the reader not RN), NO_W (mode not EMULATE, or k <= 1),
+// MODES (X is not C by position, or repeats a label), ROW_LENGTH (the reader's k > 2^24); else
+// OK. `options` are the plan's resolved options and k its post-lowering k. imd_output_pack_layout
+// and imd_contract_to_pack use this one rule.
+constexpr int kToPackMaxModuli = 8;                        // P < 2^64: X fits one int64 (PROOFS L8a)
+constexpr int64_t kToPackMaxRowLength = int64_t{1} << 24;  // L8c is certified up to there
+IMD_HOST_INTERNAL int32_t output_pack_reason(const imd_options_t& options, int64_t k,
+                                             const imd_tensor_t& C, const imd_tensor_t& X,
+                                             const PackLowered& pl);
+
 // A pack as a plan sees it (imd_pack_t's copy, or a host query's descriptor): the labels of
 // the pack's X by mode position (they map onto the plan's X by position) and its lowering.
 struct PackSource {
