@@ -75,7 +75,7 @@ cudaError_t kernel_occupancy_w(int32_t kernel, int32_t w, int32_t* out);
 cudaError_t kernel_versions(int32_t kernel, int32_t w, int32_t* binary, int32_t* ptx);
 // The same for the launches without an IMD_PERF_KERNEL_* id (index 0 .. kExtraKernels - 1; cudaErrorInvalidValue
 // beyond). Their failing_kernel id in imd_device_info_t is IMD_PERF_KERNEL_COUNT + index.
-constexpr int32_t kExtraKernels = 28;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions); 23: k5_nan, 24: kp_begin (§6b.12), 25: permute_chunk; 26, 27: k6p, k6x (§6j)
+constexpr int32_t kExtraKernels = 29;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions); 23: k5_nan, 24: kp_begin (§6b.12), 25: permute_chunk; 26, 27, 28: k6p, k6x, k6 (§6j)
 cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx);
 
 // K0 (contract.cu): write the p.vec_count scatter vectors to `vec` from p.vec_desc, on
@@ -175,6 +175,8 @@ int& fused_override();
 // K5's one-element-per-thread limit (contract.cu; elements per SM), read by imd_contract;
 // changed only by the test hook imd_test_set_k5_one_elem (not thread-safe, like the hooks).
 int64_t& k5_one_elem_per_sm();
+// v1.26 §6j test hook (imd_test_set_to_pack_mark_all): K6 marks every row for K6X when nonzero.
+int& to_pack_mark_all();
 // A5: K5's elements per thread forced to 1, 2 or 4 (0: the launch rule), read by
 // imd_contract; changed only by the hooks imd_test_set_k5_elems / imd_prof_set_k5_elems.
 int& k5_elems_override();

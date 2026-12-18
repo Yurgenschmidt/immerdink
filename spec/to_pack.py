@@ -39,6 +39,7 @@ DCAP = params.TO_PACK_DCAP
 E_LO, E_HI = params.TO_PACK_E_LO, params.TO_PACK_E_HI
 S_MIN = 2.0 ** params.TO_PACK_S_MIN_EXP
 T_CLAMP = params.TO_PACK_T_CLAMP
+K6_LANES, K6_GROUP = 256, 4                  # the library's K6: 256 threads, 4 consecutive elements each per step
 MAGIC = 6755399441055744.0                   # 1.5 2^52: x + MAGIC rounds x to an integer, ties to even
 M64 = (1 << 64) - 1
 POISON = 0xA5                                # the model's output buffer starts as this byte: every byte must be written
@@ -133,12 +134,14 @@ def interval(s, k, dm, c):
     return lo * lo * (1.0 - ETA), hi * hi * (1.0 + ETA)
 
 
-def pass1(z, E, Er, k, c, lanes, probe=None):
+def pass1(z, E, Er, k, c, lanes, probe=None, group=1):
     """K6 pass 1 of one row: 'zero' (every z = 0), the shift sigma', or None (undecided: the row is marked).
-    lanes: the block's threads, a power of two; lane t sums its elements t, t + lanes, ... in order, then a halving
-    tree (s[t] += s[t + half]) adds the lanes, as a shared-memory reduction does."""
-    assert lanes & (lanes - 1) == 0
-    depth = -(-k // lanes) + lanes.bit_length() - 1
+    lanes: the block's threads, a power of two; group: consecutive elements per thread and step. Lane t sums its
+    elements, the groups t, t + lanes, ... (element h is in group h // group), in order, then a halving tree
+    (s[t] += s[t + half]) adds the lanes, as a shared-memory reduction does. The library's K6 runs lanes = 256 and
+    group = 4 (K6_LANES, K6_GROUP): its decision is this function's at those values."""
+    assert lanes & (lanes - 1) == 0 and group >= 1
+    depth = -(-k // (lanes * group)) * group + lanes.bit_length() - 1
     assert depth <= DEPTH_MAX, f"summation depth {depth} > {DEPTH_MAX}: more threads per block"
     acc, dm, xs = [0.0] * lanes, None, []
     for h in range(k):
@@ -146,7 +149,8 @@ def pass1(z, E, Er, k, c, lanes, probe=None):
         assert d >= 0, "E_r must be <= every E"
         x = float(z[h]) * pow2(-64 - d)                                   # binary64(z) rounds once; the power of 2 is exact
         xs.append(x)
-        acc[h % lanes] = math.fma(x, x, acc[h % lanes])
+        t = (h // group) % lanes
+        acc[t] = math.fma(x, x, acc[t])
         if z[h] != 0:
             dm = d if dm is None else min(dm, d)
     half = lanes >> 1
@@ -180,10 +184,10 @@ def elem(z, r0, r1, E, sigma, c):
     return lo - (neg << 32)
 
 
-def k6_row(W, E, Er, c, lanes=256, probe=None, stat=None):
+def k6_row(W, E, Er, c, lanes=256, probe=None, stat=None, group=1):
     """K6 on one reader row: (sigma', [a']) or None (marked for K6X)."""
     z = [fixed(w, c) for w in W]
-    sig = pass1(z, E, Er, len(W), c, lanes, probe)
+    sig = pass1(z, E, Er, len(W), c, lanes, probe, group)
     if sig is None:
         _add(stat, "rows undecided")
         return None
@@ -262,11 +266,11 @@ def k6x_row(W, E, F, c, stat=None):
     return sigma, flag, [quant(m, e + sigma) for m, e in D]
 
 
-def convert_row(W, E, F, N, Er, bad, lanes=256, stat=None, probe=None, fast=True):
+def convert_row(W, E, F, N, Er, bad, lanes=256, stat=None, probe=None, fast=True, group=1):
     """One reader row through K6, and K6X if K6 marks it or K6P sent every row there (bad)."""
     c = Const(N)
     if fast and not bad:
-        got = k6_row(W, E, Er, c, lanes, probe, stat)
+        got = k6_row(W, E, Er, c, lanes, probe, stat, group)
         if got is not None:
             return got[0], 0, got[1]
     return k6x_row(W, E, F, c, stat)
@@ -347,10 +351,12 @@ def ws_from_trace(trace, N, junk=None):
     return ws
 
 
-def contract_to_pack(view, c_labels, pv, x_labels, ws, lanes=256, mark_all=False, stat=None, probe=None):
+def contract_to_pack(view, c_labels, pv, x_labels, ws, lanes=256, mark_all=False, stat=None, probe=None, group=1,
+                     marks=None):
     """Every byte of the reader's pack from the writer's workspace image ws = {"W": N planes of b m n_hat bytes,
     "sigma": b m int16, "tau": b n, "fA": b m flags, "fB": b n}: K6P, then K6 on every row, then K6X on the marked
-    rows. mark_all: the test hook that marks every row. The output starts as POISON bytes."""
+    rows. mark_all: the test hook that marks every row. The output starts as POISON bytes. marks: a list that receives
+    the rows K6X takes (as K6 leaves them in tm)."""
     N, kh, k, rows = pv.N, pv.k_hat, pv.k, pv.b * pv.r
     out = bytearray([POISON]) * pv.pack_bytes
     if pv.pack_bytes == 0:
@@ -366,7 +372,7 @@ def contract_to_pack(view, c_labels, pv, x_labels, ws, lanes=256, mark_all=False
             out[base + k:base + kh] = bytes(kh - k)
     Er, _, bad = k6p_state(ws["sigma"], ws["tau"], ws["fA"], ws["fB"])
     rv, kv = index_vectors(view, c_labels, pv, x_labels)
-    marks = []
+    todo = []
     for q in range(rows):
         W, E, F = [], [], []
         for h in range(k):
@@ -374,12 +380,14 @@ def contract_to_pack(view, c_labels, pv, x_labels, ws, lanes=256, mark_all=False
             W.append([ws["W"][l][w] for l in range(N)])
             E.append(ws["sigma"][i] + ws["tau"][j])
             F.append(ws["fA"][i] or ws["fB"][j])
-        got = None if (bad or mark_all) else k6_row(W, E, Er, c, lanes, probe, stat)
+        got = None if (bad or mark_all) else k6_row(W, E, Er, c, lanes, probe, stat, group)
         if got is None:
-            marks.append((q, W, E, F))
+            todo.append((q, W, E, F))
             continue
         _emit(out, pv, q, got[0], 0, got[1], c)
-    for q, W, E, F in marks:                                                  # K6X
+    if marks is not None:
+        marks.extend(q for q, *_ in todo)
+    for q, W, E, F in todo:                                                   # K6X
         sigma, flag, a = k6x_row(W, E, F, c, stat)
         _emit(out, pv, q, sigma, flag, a, c)
     return out

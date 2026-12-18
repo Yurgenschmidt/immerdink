@@ -127,7 +127,7 @@ def reference(X, E, F, N):
     return s, int(f), [mu << ep for mu, ep in (o.quantize(x, s, "RN") for x in row)]
 
 
-def row(R, name, X, E, N, F=None, lanes=256, below=0):
+def row(R, name, X, E, N, F=None, lanes=256, below=0, group=1):
     m, c = R.m, R.m.Const(N)
     F = F or [0] * len(X)
     assert all(abs(x) <= c.T**2 for x in X)
@@ -136,7 +136,7 @@ def row(R, name, X, E, N, F=None, lanes=256, below=0):
     Er, Emax, bad = m.k6p_state([min(E) - below, max(E)], [0], F, [0])
     for fast in (True, False):
         got = m.convert_row(W, E, F, N, Er, bad, lanes, R.stat if fast else None,
-                            R.probe_for(X, c) if fast else None, fast)
+                            R.probe_for(X, c) if fast else None, fast, group)
         R.expect(got == want, name + (" [K6]" if fast else " [K6X]"), (N, len(X), got[:2], want[:2]))
     R.expect(sum(a * a for a in want[2]) <= c.T**2, "norm <= T")
     R.tests["elements"] = R.tests.get("elements", 0) + len(X)
@@ -158,7 +158,7 @@ def cases(R, N, rng, scale=1):
         sp = rng.choice((0, 8, 40, 90))
         X = [clip(rnd(rng, Lb - lost)) for _ in range(k)]
         row(R, "random", X, [30 + rng.randint(0, sp) for _ in range(k)], N, lanes=rng.choice((1, 4, 32, 256)),
-            below=rng.choice((0, 3, 60, 300)))
+            below=rng.choice((0, 3, 60, 300)), group=rng.choice((1, 4)))
     for t in range(5 * scale):                                            # +-T^2, 0, +-1
         k = rng.choice((1, 4, 100))
         X = [rng.choice((T2, -T2, T2 - 1, 1 - T2, 0, 1, -1)) for _ in range(k)]
@@ -310,7 +310,7 @@ def tensor_case(R, rng, N, ext, packed=None, nodata=False, flags=0.0, hook=False
     junk = iter(lambda: rng.randrange(256), None)
     ws = R.m.ws_from_trace(tr, N, junk)
     got = R.m.contract_to_pack(tr["view"], Cd.label, pv, xl, ws, lanes=rng.choice((4, 32, 256)), mark_all=hook,
-                               stat=R.stat)
+                               stat=R.stat, group=rng.choice((1, R.m.K6_GROUP)))
     R.expect(bytes(got) == bytes(want), "tensor: every byte" + (" [hook]" if hook else ""),
              (N, ext, packed, nodata, flag2, [i for i, (x, y) in enumerate(zip(got, want)) if x != y][:5]))
     return True

@@ -10,7 +10,10 @@ workspace) and compares EVERY byte of [packed, packed + pack_bytes) with
 It checks the query (imd_output_pack_layout: SUCCESS, pack_bytes, ws_bytes), that no byte outside
 the pack and the workspace is written, that the inputs (A, B and their packs) are unchanged, and,
 with the allocation shim, that the call allocates nothing and launches the plan's kernels with K5
-replaced by K6P and K6X (the query also counts K6, which comes with issue 135 step 5).
+replaced by K6P, K6 and K6X (the query's kernel_launches). It reads K6P's state ts and K6's marks
+tm back from the workspace: the rows K6 leaves to K6X are exactly spec/to_pack.py's at K6's
+lanes = 256 and group = 4, and every byte of the pack is also the model's.
+--mark-all: the test hook makes K6 mark every row (K6X writes the whole pack); the same bytes.
 With IMD_TEST_POISON=0 the pack and the workspace are fresh allocations (compute-sanitizer
 initcheck then reports a kernel reading a byte nobody wrote) and the guard checks are skipped.
 Suites:
@@ -19,6 +22,9 @@ Suites:
          of 16 or 64 and r not a multiple of 16; scale steps and ties (integers, powers of two);
          zero rows; extreme shifts (subnormal and overflowing outputs); writer flags (Inf, NaN);
          the reader's classes and orders over C's modes in many ways (AUTO and GIVEN)
+  steps  rows on and next to a step of the shift rule (spec/test_to_pack.py "norm on a step"):
+         the interval straddles the step, so K6 leaves them to K6X (at least one row must), and
+         random rows, which K6 decides (the undecided count is reported)
   api    every refusal reason (the query's status and reason, nothing written), and the
          INVALID_VALUE, PACK_MISMATCH, ALIASING, MISALIGNED and INSUFFICIENT_WORKSPACE statuses
          and the empty output (SUCCESS, nothing written)
@@ -48,9 +54,13 @@ Fail = tc.Fail
 I, J, K, L, X, Y, Z = tc.I, tc.J, tc.K, tc.L, tc.X, tc.Y, tc.Z
 GUARD = tc.GUARD
 POISON_P, POISON_W = 0xA5, 0x5A
+MARK_ALL = False   # --mark-all: the test hook (K6 marks every row)
+CURRENT = [""]     # the suite running (undecided rows per suite)
 REASONS = ["OK", "NO_W", "MODULI", "ROUNDING", "MODES", "ROW_LENGTH"]
 STATS = {"cases": 0, "bytes": 0, "rows": 0, "flag1_rows": 0, "zero_rows": 0, "roles": set(),
-         "formats": set(), "refusals": set(), "statuses": set()}
+         "formats": set(), "refusals": set(), "statuses": set(), "rows_ts": 0, "rows_undecided": 0,
+         "word_cases": 0}
+SUITE_UNDECIDED = {}
 
 
 class OutputPack(C.Structure):   # imd_output_pack_t (host API 26)
@@ -68,6 +78,11 @@ def bind(lib):
     L_.imd_output_pack_layout.argtypes = [C.POINTER(hz.Tensor)] * 3 + \
         [C.POINTER(hz.Options), C.c_void_p, C.POINTER(hz.PackDesc), C.POINTER(OutputPack)]
     L_.imd_output_pack_layout.restype = C.c_int
+    if lib.has_test_hooks:
+        L_.imd_test_set_to_pack_mark_all.argtypes = [C.c_int]
+        L_.imd_test_set_to_pack_mark_all.restype = C.c_int
+        L_.imd_test_to_pack_doubles.argtypes = [C.c_int, C.c_int64, C.POINTER(C.c_double)]
+        L_.imd_test_to_pack_doubles.restype = C.c_int
 
 
 def to_pack(lib, plan, opA, opB, reader, packed, packed_bytes, ws, ws_bytes):
@@ -193,10 +208,12 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
         if a0 is not None and lib.alloc_count() != a0:
             raise Fail(f"{name}: imd_contract_to_pack allocated")
         if l0 is not None and lib.has_test_hooks:
-            # imd_contract_packed's launches with K5 (and k5_nan) replaced by K6P and K6X
-            want_l = lib.plan_kernels(plan)[1] - (2 if which else 1) + 2
-            if lib.launch_count() - l0 != want_l:
-                raise Fail(f"{name}: {lib.launch_count() - l0} launches, expected {want_l}")
+            # imd_contract_packed's launches with K5 (and k5_nan) replaced by K6P, K6 and K6X: the
+            # query's kernel_launches
+            want_l = lib.plan_kernels(plan)[1] - (2 if which else 1) + 3
+            if lib.launch_count() - l0 != want_l or q.kernel_launches != want_l:
+                raise Fail(f"{name}: {lib.launch_count() - l0} launches, query {q.kernel_launches}, "
+                           f"expected {want_l}")
         cuda.sync()
         got = download(cuda, dP.value, pb + 2 * GUARD)
         wsg = download(cuda, dW.value, wsb + 2 * GUARD)
@@ -205,16 +222,33 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
         if tc.POISON and ((wsg[:GUARD] != POISON_W).any() or (wsg[GUARD + wsb:] != POISON_W).any()):
             raise Fail(f"{name}: bytes outside [ws, ws + ws_bytes) were written")
         got = got[GUARD:GUARD + pb]
-        # K6P's state after the writer's regions (§4a): ts (the last 256 bytes) and tm (every
-        # row marked for K6X in this step)
+        # K6P's state after the writer's regions (§4a): ts (the last 256 bytes), and K6's marks
+        # tm: the model's at K6's lanes and group (all rows when ts sends them, or the hook)
         img, rows = wsg[GUARD:GUARD + wsb], pv.b * pv.r
         ts = img[wsb - 256:wsb - 240].view(np.int32)
         tm_at = wsb - 256 - -(-rows // 256) * 256
         wsim = tpk.ws_from_trace(trace, N)
-        er, emax, _ = tpk.k6p_state(wsim["sigma"], wsim["tau"], wsim["fA"], wsim["fB"])
+        er, emax, bad = tpk.k6p_state(wsim["sigma"], wsim["tau"], wsim["fA"], wsim["fB"])
         flagged = int(any(wsim["fA"]) or any(wsim["fB"]))
-        if list(ts) != [er, emax, flagged, 0] or (img[tm_at:tm_at + rows] != 1).any():
-            raise Fail(f"{name}: ts {list(ts)}, expected {[er, emax, flagged, 0]}, or a row not marked")
+        if list(ts) != [er, emax, flagged, 0]:
+            raise Fail(f"{name}: ts {list(ts)}, expected {[er, emax, flagged, 0]}")
+        marks = []
+        model = tpk.contract_to_pack(trace["view"], Cd.label, pv, pd.tensor.label, wsim, lanes=tpk.K6_LANES,
+                                     group=tpk.K6_GROUP, mark_all=MARK_ALL, marks=marks)
+        rv, kv = tpk.index_vectors(trace["view"], Cd.label, pv, pd.tensor.label)
+        if pv.k % 4 == 0 and all(r[0] % 4 == 0 for r in rv) and all(
+                kv[h][0] == kv[h - h % 4][0] + h % 4 and kv[h][0] % 4 == h % 4 and kv[h][1] == kv[h - h % 4][1]
+                and kv[h][2] == kv[h - h % 4][2] + h % 4 for h in range(pv.k)):
+            STATS["word_cases"] += 1   # four consecutive k-bar are four aligned consecutive W bytes
+        tm = img[tm_at:tm_at + rows]
+        if set(np.nonzero(tm)[0].tolist()) != set(marks) or ((tm != 0) & (tm != 1)).any():
+            raise Fail(f"{name}: K6 marked rows {np.nonzero(tm)[0].tolist()[:8]} ({int((tm != 0).sum())}), "
+                       f"spec/to_pack.py {sorted(marks)[:8]} ({len(marks)})")
+        if bad or MARK_ALL:
+            STATS["rows_ts"] += len(marks)
+        else:
+            STATS["rows_undecided"] += len(marks)
+            SUITE_UNDECIDED[CURRENT[0]] = SUITE_UNDECIDED.get(CURRENT[0], 0) + len(marks)
         # the GPU's two calls: imd_contract_packed into C, then imd_pack(reader, C)
         dC = cuda.malloc(8 * lenC)
         allocs.append(dC)
@@ -232,7 +266,9 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
         two = download(cuda, dP2.value, pb)
         want = np.frombuffer(bytes(want), dtype=np.uint8)
         regs = {nm: off for nm, (off, _) in pv.regs.items()}
-        for what, ref in (("imd_contract_packed + imd_pack", two), ("the oracle", want)):
+        model = np.frombuffer(bytes(model), dtype=np.uint8)
+        for what, ref in (("imd_contract_packed + imd_pack", two), ("the oracle", want),
+                          ("spec/to_pack.py", model)):
             bad = np.nonzero(got != ref)[0]
             if len(bad):
                 i = int(bad[0])
@@ -390,6 +426,64 @@ def suite_exact(lib, cuda, verbose):
     TA, TB = tc.gen(rng, (7, 33), "phi"), tc.gen(rng, (33, 9), "phi")
     run_case(lib, cuda, "vec resident", A, B, Cd, TA, TB, 6, reader(Cd, 6, (1, 0)), "A", rng=rng,
              verbose=verbose, vec=hz.VEC_RESIDENT)
+
+
+def suite_steps(lib, cuda, verbose):
+    """Rows on a step of the shift rule: one nonzero D = (2T - kappa) 2^j (the norm at which sigma'
+    changes, spec/test_to_pack.py "norm on a step"), and next to it, (2T - kappa) 2^j + delta 2^(j - s).
+    The interval straddles the step for the rows on it, so K6 must leave some to K6X; every byte and
+    the marks are checked by run_case. Then random rows of several shapes and data, which K6
+    decides (the undecided count is reported). And K6's two doubles against the model's."""
+    rng = random.Random(1355)
+    if lib.has_test_hooks:
+        out = (C.c_double * 2)()
+        for N in range(2, 9):
+            c = tpk.Const(N)
+            for k in sorted({1, 2, 3, 4, 15, 16, 17, 94080, 2**20 - 1, 2**24, rng.randint(1, 2**24)}):
+                if tpk.ceil_sqrt(k) >= c.T:      # refused by the plan's RN acceptance (kappa >= T)
+                    if lib.lib.imd_test_to_pack_doubles(N, k, out) != 1:
+                        raise Fail(f"to_pack_doubles N={N} k={k}: kappa >= T accepted")
+                    continue
+                if lib.lib.imd_test_to_pack_doubles(N, k, out) != 0 or (out[0], out[1]) != tpk.plan_doubles(c, k):
+                    raise Fail(f"to_pack_doubles N={N} k={k}: {(out[0], out[1])}, model {tpk.plan_doubles(c, k)}")
+        for bad_arg in ((1, 5), (9, 5), (8, 0), (8, 2**24 + 1)):
+            if lib.lib.imd_test_to_pack_doubles(*bad_arg, out) != 1:
+                raise Fail(f"to_pack_doubles {bad_arg}: accepted")
+        if verbose:
+            print("  ok  K6's doubles rho and Ahat equal spec/to_pack.py plan_doubles", flush=True)
+    before = STATS["rows_undecided"]
+    for t in range(14):
+        N = 2 + t % 7
+        c = tpk.Const(N)
+        m, n = rng.choice((8, 12, 20)), rng.choice((1, 3, 4, 5, 9, 16, 40))
+        n = max(n, 2)
+        A, B, Cd = tc.matrix(rng, m, n, 2, c_jfast=t % 3 != 2)
+        base = 2 * c.T - tpk.ceil_sqrt(n)
+        TA = np.zeros((m, 2))
+        for i in range(m):
+            j = rng.randint(-40, 40)
+            s_ = rng.choice((0, 0, 0, 4, 8, 12, 16))
+            delta = rng.choice((0, 0, -1, 1)) if s_ else 0
+            TA[i, 0] = math.ldexp(base * 2**s_ + delta, j - s_) * rng.choice((1, -1))
+        TB = np.zeros((2, n))
+        TB[0, rng.randrange(n)] = 1.0
+        if t % 2:
+            TB[1, rng.randrange(n)] = 2.0**rng.randint(-200, -120)   # one tiny second element in some rows
+            TA[:, 1] = [rng.choice((0.0, 1.0)) for _ in range(m)]
+        run_case(lib, cuda, f"steps[{t}] N={N} n={n}", A, B, Cd, TA, TB, N, reader(Cd, N, (1,)),
+                 rng=rng, verbose=verbose)
+    if not MARK_ALL and STATS["rows_undecided"] == before:
+        raise Fail("steps: K6 decided every row on a step; none reached K6X")
+    SUITE_UNDECIDED["steps (on a step)"] = STATS["rows_undecided"] - before
+    CURRENT[0] = "steps (random)"
+    for t in range(12):
+        N = 2 + t % 7
+        m, n, k = rng.choice((16, 33, 64)), rng.choice((16, 40, 64, 100)), rng.choice((7, 64, 300))
+        A, B, Cd = tc.matrix(rng, m, n, k, c_jfast=t % 4 != 3)
+        kind = ("uniform", "phi", "wide", "ints")[t % 4]
+        TA, TB = tc.gen(rng, (m, k), kind), tc.gen(rng, (k, n), kind)
+        run_case(lib, cuda, f"random[{t}] {kind} N={N}", A, B, Cd, TA, TB, N,
+                 reader(Cd, N, ((1,), (0,), (0, 1))[t % 3]), rng=rng, verbose=verbose)
 
 
 def suite_api(lib, cuda, verbose):
@@ -571,24 +665,32 @@ def suite_api(lib, cuda, verbose):
         lib.plan_destroy(plan)
 
 
-SUITES = {"exact": suite_exact, "api": suite_api}
+SUITES = {"exact": suite_exact, "steps": suite_steps, "api": suite_api}
 
 
 def main():
+    global MARK_ALL
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--lib", default=hz.default_lib())
     ap.add_argument("--shim", help="tests/alloc_shim.c, already in LD_PRELOAD")
     ap.add_argument("--suite", action="append", choices=sorted(SUITES))
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--mark-all", action="store_true", help="the test hook: K6 marks every row")
     args = ap.parse_args()
     lib, cuda = hz.Library(args.lib), hz.Cuda()
     bind(lib)
+    if args.mark_all:
+        if not lib.has_test_hooks or lib.lib.imd_test_set_to_pack_mark_all(1) != 0:
+            print("FAIL  --mark-all needs a library with the test hooks")
+            return 1
+        MARK_ALL = True
     if args.shim:
         lib.load_alloc_shim(args.shim)
     t0 = time.time()
     try:
         for s in args.suite or list(SUITES):
             t1 = time.time()
+            CURRENT[0] = s
             SUITES[s](lib, cuda, args.verbose)
             print(f"PASS  {s:8s} {time.time() - t1:6.1f}s", flush=True)
     except Fail as e:
@@ -599,6 +701,9 @@ def main():
           f"+ imd_pack and to spec/oracle.py; packed roles {sorted(STATS['roles'])}; k_hat of 64 "
           f"{sorted(STATS['formats'])}; refusals {sorted(STATS['refusals'])}; statuses "
           f"{sorted(STATS['statuses'])} in {time.time() - t0:.1f}s")
+    print(f"K6X rows: {STATS['rows_ts']} sent by ts{' or the hook' if MARK_ALL else ''} (a writer flag, E out of "
+          f"range), {STATS['rows_undecided']} undecided by K6 {dict(SUITE_UNDECIDED)}; marks equal to spec/to_pack.py "
+          f"in every case; {STATS['word_cases']} cases with K6's 4-byte loads possible")
     return 0
 
 
