@@ -365,11 +365,11 @@ imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B
     // The reasons (§6j, in this order): the plan's resolved options and k (pack.cpp).
     r.reason = imd::detail::output_pack_reason(an.options, e.k, *C, *reader->tensor, pl);
     if (r.reason != IMD_OUTPUT_PACK_OK) return IMD_STATUS_NOT_SUPPORTED;
-    // The workspace: the plan's layout (packed regions omitted), then tv, tm, ts. An empty
+    // The workspace: the plan's layout (packed regions omitted), then wg, tv, tg, tm, ts. An empty
     // output has none (the writer's total is 0 and so is b r k of the reader).
     const int64_t rows = pl.b * pl.r;  // b r k = C's element count: no overflow
     const std::optional<imd::detail::ToPackLayout> tp =
-        imd::detail::to_pack_layout(an.layout.total, rows, pl.k);
+        imd::detail::to_pack_layout(an.layout, rows, pl.k);
     if (!tp) return IMD_STATUS_INVALID_VALUE;  // §4a: a size past uint64
     // Launches: the plan's at the reference device, K5 (and k5_nan, §6b.12) replaced by K6P,
     // K6 and K6X. An empty output launches nothing.

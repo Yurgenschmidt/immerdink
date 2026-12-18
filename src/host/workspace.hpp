@@ -68,19 +68,25 @@ IMD_HOST_INTERNAL std::optional<WorkspaceLayout> hw_workspace_layout(const HwWor
 IMD_HOST_INTERNAL std::optional<WorkspaceLayout> workspace_layout(const WorkspaceShape& s);
 
 // v1.26 §6j (spec/params.py to_pack_workspace): imd_contract_to_pack's workspace, the writer
-// plan's layout (total `writer_total`, W last) followed by
+// plan's layout `writer` (W last) followed by
+//   wg  4                the guard: the 4 bytes right after W's last byte (W's end is a multiple
+//                        of 16, so wg is inside W's alignment gap unless W ends on a multiple of
+//                        256). K6's Shift load reads the aligned word after a group's first word,
+//                        so up to these 4 bytes past W; K6P zeroes them, so they are written
 //   tv  24 (rows + k_r)  int64 (W offset, sigma index, tau index) per reader row and reader k-bar
+//   tg  16 ceil(k_r / 4) int32 (W offset, sigma index, tau index, 0) of the first k-bar of each
+//                        group of 4: K6's index where every entry fits int32 (else unused)
 //   tm  rows             u8 marks: rows left to K6X
 //   ts  16               int32 E_r, E_max, any writer flag, 0
-// at 256-aligned offsets (rows = the reader's b r, k_r its k). The regions after W also keep K6's
-// 4-byte loads of W inside the workspace. An empty output (rows k_r = 0) has none and total 0;
-// nullopt on uint64 overflow.
+// tv, tg, tm and ts at 256-aligned offsets after wg (rows = the reader's b r, k_r its k). An empty
+// output (rows k_r = 0) has none and total 0; nullopt on uint64 overflow.
 struct ToPackLayout {
-  uint64_t tv = 0, tm = 0, ts = 0;  // offsets
+  uint64_t wg = 0, tv = 0, tg = 0, tm = 0, ts = 0;  // offsets
   uint64_t total = 0;
 };
+constexpr uint64_t kToPackWgBytes = 4;
 constexpr uint64_t kToPackTsBytes = 16;
-IMD_HOST_INTERNAL std::optional<ToPackLayout> to_pack_layout(uint64_t writer_total, int64_t rows,
+IMD_HOST_INTERNAL std::optional<ToPackLayout> to_pack_layout(const WorkspaceLayout& writer, int64_t rows,
                                                              int64_t k_r);
 
 }  // namespace imd::detail

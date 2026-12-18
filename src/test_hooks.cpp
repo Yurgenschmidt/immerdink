@@ -61,6 +61,10 @@
 //       v1.26 §6j: K6 marks every row for K6X (1) or decides (0, production); K6's two per-call
 //       doubles rho and Ahat as the host computes them (tests/test_contract_to_pack.py checks them
 //       against spec/to_pack.py plan_doubles).
+//   imd_test_set_to_pack_vectors(on) / imd_test_k6_launch_counts(reset, out[6])
+//       v1.26 §6j: K6 reads the index vectors tv even where its group records tg fit (1) or by
+//       the host's rule (0, production); K6 launches since the last reset as [load: Byte, Word,
+//       Shift][index: tv, tg] (reset != 0 zeroes them). The bytes are the same either way.
 //
 //   imd_test_k4_align_check(mode)
 //       v1.13 §4b.5: mode 1 enables the check that every K4 operand pointer (call_of in
@@ -222,6 +226,20 @@ IMD_API int imd_test_set_k5_one_elem(int64_t per_sm) {
 IMD_API int imd_test_set_to_pack_mark_all(int on) {
   if (on != 0 && on != 1) return 1;
   imd::detail::to_pack_mark_all() = on;
+  return 0;
+}
+
+// v1.26 §6j: 1 makes K6 read the index vectors tv where its group records tg fit, 0 restores the rule.
+IMD_API int imd_test_set_to_pack_vectors(int on) {
+  if (on != 0 && on != 1) return 1;
+  imd::detail::to_pack_force_tv() = on;
+  return 0;
+}
+
+// v1.26 §6j: K6 launches since the last reset, int64[6]: [load: Byte, Word, Shift][index: tv, tg].
+IMD_API int imd_test_k6_launch_counts(int reset, int64_t* out) {
+  if (out == nullptr) return 1;
+  imd::detail::test_k6_launch_counts(reset != 0, out);
   return 0;
 }
 

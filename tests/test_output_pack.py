@@ -205,16 +205,16 @@ def fixed_cases(lib):
         n += 1
         return got
 
-    # The worked example: 51 reader rows of 33 (K = j); writer W at 8448, tv 28160, total 30720.
+    # The worked example: 51 reader rows of 33 (K = j); writer W at 8448, wg 28032, tv 28160, tg 30208, total 30976.
     got = run(base + (rd(),), "SUCCESS", "OK", "worked example")
-    if got[3:] != (host.pack_layout(rd()).pack_bytes, 30720, 51, 33):
+    if got[3:] != (host.pack_layout(rd()).pack_bytes, 30976, 51, 33):
         raise Fail(f"worked example: {got}")
-    # ... with both operands packed (post-swap A and B): 24064 for 99 rows of 17 (K = i).
+    # ... with both operands packed (post-swap A and B): 24320 for 99 rows of 17 (K = i).
     pk = tuple(host.pack_desc_for(descs, operand=x, N=8, g=2, rounding="RN", mode="EMULATE",
                                   vec_mode="GENERATE") for x in (0, 1))
     got = run((descs, 8, 2, "RN", "EMULATE", "GENERATE", pk, rd(K=(1,))), "SUCCESS", "OK",
               "worked example, packed")
-    if got[4:] != (24064, 99, 17):
+    if got[4:] != (24320, 99, 17):
         raise Fail(f"worked example, packed: {got}")
     lw = host.lowering(descs, N=8, g=2, rounding="RN", mode="EMULATE", vec_mode="GENERATE")
     if got[2] != host.lowering(descs, N=8, g=2, packing=pk).kernel_launches - 2 + 3 or \
@@ -313,7 +313,7 @@ def fixed_cases(lib):
     bg = Bigger()
     bg.o.struct_size, bg.later = C.sizeof(Bigger), 77
     if lib.imd_output_pack_layout(*call.args(), None, C.byref(rarg.d), C.byref(bg)) != 0 or \
-            bg.later != 77 or bg.o.ws_bytes != 30720 or bg.o.struct_size != C.sizeof(Bigger):
+            bg.later != 77 or bg.o.ws_bytes != 30976 or bg.o.struct_size != C.sizeof(Bigger):
         raise Fail("a larger struct: the library writes its own 48 bytes only")
     if lib.imd_host_api_version() != 26:
         raise Fail(f"host API {lib.imd_host_api_version()}")

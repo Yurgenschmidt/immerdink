@@ -19,12 +19,17 @@ the exact path K6X. Which rows take which path never changes a byte. The call la
 `kernel_launches`. Not yet: the Python front end. This note is what the caller (ehrenfest2) may rely on; DESIGN §6j
 is the full specification.
 
-**Speed, measured** (`bench/to_pack_tile.cu`, one RTX 4090, N = 8, the ladder tile a 256, b 8, c 64, Q 2976):
+**Speed, measured** (`bench/to_pack_tile.cu`, N = 8, the ladder tile with c 64, Q 2976; per element of V; K6P and
+K6X add 0.1 to 0.2 ps to K6):
 
-| d | K5 + `imd_pack` | K6P + K6 + K6X | Saved per element of V, whole tile |
-|---|---|---|---|
-| 1472 | 45.5 to 45.9 ps | 33.2 ps | 13.2 ps |
-| 1470 | 45.5 to 45.9 ps | 35.8 ps | 9.9 to 10.7 ps |
+| Card | Tile | d | K5 + `imd_pack` | K6 | Saved, whole tile |
+|---|---|---|---|---|---|
+| RTX 4090 at 450 W | a 256, b 8 | 1472 | 45.5 to 45.9 ps | 33.1 ps (before the group records and the bound; not re-measured) | 13.2 ps |
+| RTX 4090 at 450 W | a 256, b 8 | 1470 | 45.5 to 45.9 ps | 34.3 to 34.5 ps (35.4 to 35.6 before) | 11.1 to 12.2 ps |
+| H200 at 560 W | a 1024, b 16 | 1470 | 18.7 to 18.9 ps | 13.45 to 13.51 ps (14.58 to 14.67 before) | 5.10 to 5.55 ps |
+
+"Before" is K6 with its index from the int64 vectors, the second word of a shifted load at a computed offset, and no
+launch bound (DESIGN §6j "Predicted time").
 
 The call is fast where K6 can load 4 bytes of a plane at once: the reader's fastest contracted index is the writer's
 fastest output index (d above). With d a multiple of 4 that is one aligned load; otherwise two aligned loads and a
@@ -109,8 +114,10 @@ take it cannot be seen in the bytes (L8e).
 
 ## Workspace
 
-The writer plan's workspace, then three small regions: 24 bytes per reader row plus 24 per reader contracted
-index (index vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4a and §6j give the offsets.
+The writer plan's workspace, then a 4-byte guard right after W (inside W's alignment gap, so free, unless W ends
+on a multiple of 256) and four small regions: 24 bytes per reader row plus 24 per reader contracted index (index
+vectors), 4 per reader contracted index (the same entries in 32 bits, one record per group of 4), one byte per reader
+row (marks), and 16 bytes. DESIGN §4a and §6j give the offsets.
 
 ## What is checked, and what is not
 
@@ -120,7 +127,8 @@ index (index vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4
 | Workspace and the partition of the pack | `cert_workspace`, `cert_pack_layout` |
 | Bytes equal the two calls | oracle test (15), and the model `spec/to_pack.py` against it in `spec/test_to_pack.py`, with planted bugs, each caught |
 | L8 and R7 for all inputs | hand proofs in PROOFS.md; not in Lean |
-| The kernels K6P, K6 and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_steps`, `_exact`, `_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle, rows of 4500 to 8192 elements on each of K6's load paths (byte, aligned, shifted) included, with K6 on and with the test hook that sends every row to K6X (`--mark-all`); compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
+| The kernels K6P, K6 and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_steps`, `_exact`, `_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle, rows of 4500 to 8192 elements on each of K6's load paths (byte, aligned, shifted) included, both index layouts of the aligned and shifted loads (the group records, and the vectors through a test hook) each where `spec/to_pack.py` `k6_group_records` says, shifted groups that read the guard after W, with K6 on and with the test hook that sends every row to K6X (`--mark-all`); compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
+| K6's index layout rule at the int32 limit (a W plane over 2 GB, too large for a GPU test) | ctest `host_to_pack_index`: the host rule against brute-force maxima and at 2^31 − 1 |
 | K6 decides as the model does | the same test: K6's marks equal `spec/to_pack.py`'s in every case; rows built on a scale step reach K6X (65 in the steps suite, 12 of them in rows of 4890 elements), random rows do not |
 | The call launches the query's `kernel_launches` | the same test, with the allocation shim (at the production limits: a test limit on the K chunks changes the plan, not the query) |
 | Every kernel launched is covered by the device-status check | `tests/check_kernel_sites.py` (ctest `device_kernel_sites`) |
