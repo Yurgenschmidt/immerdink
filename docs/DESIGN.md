@@ -6432,8 +6432,9 @@ is additive. Details: NOTES-HWGEMM §4.6.
 
 **State.** Designed (2026-12-17): this section, PROOFS L8 and R7, the certificates `cert_to_pack_fixed` and
 `cert_to_pack_interval` (`spec/params.py`), the model `spec/to_pack.py` with `spec/test_to_pack.py`, and oracle
-test (15). No library code yet: the host query, the device call and the kernels follow in that order. The agreement
-with the caller is docs/NOTES-contract-to-pack.md.
+test (15). Library code: the host query `imd_output_pack_layout` (host API 26; `tests/test_output_pack.py` checks it
+against the oracle and `to_pack_workspace`), and `imd_contract_to_pack` declared, returning NOT_SUPPORTED until its
+kernels exist. The agreement with the caller is docs/NOTES-contract-to-pack.md.
 
 **What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
 element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
