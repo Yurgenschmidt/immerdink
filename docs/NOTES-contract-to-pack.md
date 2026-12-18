@@ -12,10 +12,23 @@ ladder intermediate V(abcd) = X(acQ) Y(bdQ), read by t2(ijcd) V(abcd). A prototy
 5.87 ps per element of V (one H200 at 560 W, N = 8, one ladder tile; DESIGN §6j "Predicted time", with that
 prototype's limits).
 
-**Status.** Designed (2026-12-17): DESIGN §6j, PROOFS L8 and R7, the certificates, a bit-exact model, and the
-oracle; in the library, the host query (host API 26) and `imd_contract_to_pack` (`IMD_FEATURE_CONTRACT_TO_PACK`)
-with every row on the exact path (K6X). The fast row kernel K6 comes next; it changes no byte. This note is what
-the caller (ehrenfest2) may rely on; DESIGN §6j is the full specification.
+**Status.** Implemented (2026-12-18): DESIGN §6j, PROOFS L8 and R7, the certificates, a bit-exact model, and the
+oracle; in the library, the host query (host API 26) and `imd_contract_to_pack` (`IMD_FEATURE_CONTRACT_TO_PACK`).
+The fast row kernel K6 writes every row it can decide; the few it cannot (a row whose scale sits on a step) go to
+the exact path K6X. Which rows take which path never changes a byte. The call launches exactly the query's
+`kernel_launches`. Not yet: the Python front end. This note is what the caller (ehrenfest2) may rely on; DESIGN §6j
+is the full specification.
+
+**Speed, measured** (`bench/to_pack_tile.cu`, one RTX 4090, N = 8, the ladder tile a 256, b 8, c 64, Q 2976):
+
+| d | K5 + `imd_pack` | K6P + K6 + K6X | Saved per element of V, whole tile |
+|---|---|---|---|
+| 1472 | 45.5 to 45.9 ps | 33.2 ps | 13.2 ps |
+| 1470 | 45.5 to 45.9 ps | 59.4 ps | -11.7 ps (slower) |
+
+The call is fast only where K6 can load 4 bytes of a plane at once: the reader's fastest contracted index is the
+writer's fastest output index, and its extent is a multiple of 4 (d above). Elsewhere K6 loads one byte per element and
+the call is slower than the two calls it replaces; the bytes are the same.
 
 ## Terms
 
@@ -75,7 +88,8 @@ order).
 
 The design draft also had a refusal when a reader row does not run along a writer row (NO_RUN). It is dropped:
 every order is correct, and only the speed differs (the 4-byte loads apply where the reader's fastest contracted
-index is the writer's fastest output index). This needs ehrenfest2's confirmation.
+index is the writer's fastest output index, with an extent that is a multiple of 4; see "Speed, measured"). The
+maintainer kept this choice (2026-12-17).
 
 ## The bytes guarantee
 
@@ -104,5 +118,8 @@ index (index vectors), one byte per reader row (marks), and 16 bytes. DESIGN §4
 | Workspace and the partition of the pack | `cert_workspace`, `cert_pack_layout` |
 | Bytes equal the two calls | oracle test (15), and the model `spec/to_pack.py` against it in `spec/test_to_pack.py`, with planted bugs, each caught |
 | L8 and R7 for all inputs | hand proofs in PROOFS.md; not in Lean |
-| The kernels K6P and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_exact`, `contract_to_pack_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle; compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
-| K6 | not written yet |
+| The kernels K6P, K6 and K6X | `tests/test_contract_to_pack.py` (ctest `contract_to_pack_steps`, `_exact`, `_api`): every byte against `imd_contract_packed` + `imd_pack` and the oracle, with K6 on and with the test hook that sends every row to K6X (`--mark-all`); compute-sanitizer memcheck and racecheck clean, and initcheck clean in the kernels (`--check-api-memory-access no`: the test itself copies back guard and workspace bytes that nothing writes) |
+| K6 decides as the model does | the same test: K6's marks equal `spec/to_pack.py`'s in every case; rows built on a scale step reach K6X (53 in the steps suite), random rows do not |
+| The call launches the query's `kernel_launches` | the same test, with the allocation shim (at the production limits: a test limit on the K chunks changes the plan, not the query) |
+| Every kernel launched is covered by the device-status check | `tests/check_kernel_sites.py` (ctest `device_kernel_sites`) |
+| Bytes on a full ladder tile | `bench/to_pack_tile.cu` (1.5 GB pack, RTX 4090): every byte equal at d = 1470 and 1472 |

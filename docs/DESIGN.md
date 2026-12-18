@@ -110,7 +110,7 @@ Not implemented yet: no library, API or layout change until §6i's gates pass. C
 
 v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is implemented too (host API 25), marked **[v1.25]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
 
-v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the host query (host API 26) and the call with K6P and K6X are implemented, every row on the exact path; K6, the fast row kernel, is not yet. Marked **[v1.26]**.
+v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the host query (host API 26) and the call are implemented: K6P, then K6 for the rows it can decide, then K6X for the rest. The Python front end is not yet. Marked **[v1.26]**.
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -6430,14 +6430,16 @@ is additive. Details: NOTES-HWGEMM §4.6.
 
 ## 6j. A product written as a reader's pack: `imd_contract_to_pack` [v1.26]
 
-**State.** Designed (2026-12-17): this section, PROOFS L8 and R7, the certificates `cert_to_pack_fixed` and
+**State.** Implemented (2026-12-18): this section, PROOFS L8 and R7, the certificates `cert_to_pack_fixed` and
 `cert_to_pack_interval` (`spec/params.py`), the model `spec/to_pack.py` with `spec/test_to_pack.py`, and oracle
 test (15). Library code: the host query `imd_output_pack_layout` (host API 26; `tests/test_output_pack.py` checks it
 against the oracle and `to_pack_workspace`), and `imd_contract_to_pack` with `IMD_FEATURE_CONTRACT_TO_PACK`: its
-checks, the front half of `imd_contract`, K6P, and K6X for every row (K6P marks every row; issue 135 step 4).
-`tests/test_contract_to_pack.py` checks every byte of the pack against `imd_contract_packed` + `imd_pack` and the
-oracle. Not yet: K6 (step 5); until then the call launches one kernel fewer than the query's `kernel_launches`, which
-counts K6. The Python front end follows with K6. The agreement with the caller is docs/NOTES-contract-to-pack.md.
+checks, the front half of `imd_contract`, K6P, K6 for the rows it decides, and K6X for the rest (issue 135 steps 4
+and 5). The call launches exactly the query's `kernel_launches`. `tests/test_contract_to_pack.py` checks every byte
+of the pack against `imd_contract_packed` + `imd_pack` and the oracle, and K6's marks against `spec/to_pack.py`.
+Not yet: the Python front end, and 4-byte loads where the reader's fastest K index has an extent that is not a
+multiple of 4 (K6 then loads one byte per element, see "Predicted time"). The agreement with the caller is
+docs/NOTES-contract-to-pack.md.
 
 **What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
 element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
@@ -6560,10 +6562,15 @@ tile a 1024, b 16, c 64, d 1470, alternating with K5 + `imd_pack` after the same
 per element of C on the conversion alone, 6.03 ps over the whole tile. The prototype covered b = 1, k a multiple of 64
 and r a multiple of 16, and wrote no K padding, tail or flags; the library's K6P, index vectors and K6X are not in that
 figure. Random rows of 64 elements: 0 of 20,000 undecided (model).
+Measured with the library (`bench/to_pack_tile.cu`, one RTX 4090 at 450 W, N = 8, a 256, b 8, c 64, Q 2976, mixed
+row scales, median of 20 after 10 warm-up pairs): with d = 1472, K6P + K6 + K6X take 33.2 ps per element of C
+against 45.5 to 45.9 for K5 + `imd_pack`, and the call saves 12.5 to 13.2 ps over the writer or the whole tile; with
+d = 1470 the 4-byte loads do not apply (d is not a multiple of 4), K6 takes 59.2 ps and the call is 12.7 ps
+slower than the two calls. No row was undecided in either.
 
 **Python.** `spec/to_pack.py` is the bit-exact model of K6P, K6 and K6X; `spec/test_to_pack.py` checks it against the
 oracle with planted bugs (each caught); `oracle.contract_to_pack` and `oracle.output_pack_layout` are the reference.
-The front end (§6d) gets `Plan.contract_to_pack` and `host.output_pack_layout` with the device code.
+The front end (§6d) gets `Plan.contract_to_pack` and `host.output_pack_layout` in a later step (not yet).
 
 ## 7. What was considered and rejected
 
@@ -7615,8 +7622,9 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 
 - Implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26); `imd_contract_to_pack` with the macro
   `IMD_FEATURE_CONTRACT_TO_PACK`, the kernels K6P and K6X in K5's place (every row on the exact path), and the
-  workspace rows tv, tm and ts after W (§4a); K6P and K6X are extra kernel indexes 26 and 27. Designed, not
-  implemented: K6. The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
+  workspace rows tv, tm and ts after W (§4a); then K6, the fast row kernel, between them (K6X writes only the rows
+  K6 leaves). K6P, K6X and K6 are extra kernel indexes 26, 27 and 28. The call launches the query's
+  `kernel_launches`. Not yet: the Python front end. The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
   format, the key, §3 or any existing call.
 - Proofs: PROOFS L8 (the fixed point z, z = 0 iff X = 0, the interval test, the element step) and R7 (X from z and two
   residues), by hand. Certificates: `cert_to_pack_fixed`, `cert_to_pack_interval`; `cert_workspace` and
