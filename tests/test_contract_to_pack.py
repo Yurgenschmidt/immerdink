@@ -209,9 +209,10 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
             raise Fail(f"{name}: imd_contract_to_pack allocated")
         if l0 is not None and lib.has_test_hooks:
             # imd_contract_packed's launches with K5 (and k5_nan) replaced by K6P, K6 and K6X: the
-            # query's kernel_launches
+            # query's kernel_launches. The query counts at the production limits, so it is compared
+            # only when no test limit (k_chunk) changed the plan's K chunks.
             want_l = lib.plan_kernels(plan)[1] - (2 if which else 1) + 3
-            if lib.launch_count() - l0 != want_l or q.kernel_launches != want_l:
+            if lib.launch_count() - l0 != want_l or (not k_chunk and q.kernel_launches != want_l):
                 raise Fail(f"{name}: {lib.launch_count() - l0} launches, query {q.kernel_launches}, "
                            f"expected {want_l}")
         cuda.sync()
