@@ -429,6 +429,65 @@ bool to_pack_group_records_fit(const VecDesc& tv) {
   return true;
 }
 
+bool to_pack_vectors(const Lowered& lw, const ExecPlan& e, const imd_tensor_t& C,
+                     const imd_tensor_t& X, const PackLowered& pl, VecDesc* out) {
+  const auto mode_of = [&](int32_t label, VecMode* vm) {
+    int32_t p = 0;
+    while (p < X.rank && X.label[p] != label) ++p;
+    if (p == X.rank) return false;
+    vm->extent = X.extent[p];
+    const int32_t c_label = C.label[p];
+    for (const LabelClass g : {LabelClass::I, LabelClass::J, LabelClass::L}) {
+      int64_t radix = 1;
+      for (const int32_t l : lw.order[static_cast<int>(g)]) {
+        if (l == c_label) {
+          const int64_t u[3][3] = {{radix * e.n_hat, radix, 0},
+                                   {radix, 0, radix},
+                                   {radix * e.m * e.n_hat, radix * e.m, radix * e.n}};
+          const int row = g == LabelClass::I ? 0 : g == LabelClass::J ? 1 : 2;
+          for (int t = 0; t < 3; ++t) vm->stride[t] = u[row][t];
+          return true;
+        }
+        radix *= find_label(lw, l)->extent;
+      }
+    }
+    return false;
+  };
+  const std::vector<int32_t>* cls[2][2] = {{&pl.order[kPackR], &pl.order[kPackL]},
+                                           {&pl.order[kPackK], nullptr}};
+  const int at[2] = {static_cast<int>(LabelClass::I), static_cast<int>(LabelClass::K)};
+  for (int c = 0; c < 4; ++c) out->first[c] = out->count[c] = 0;
+  out->modes.clear();
+  for (int v = 0; v < 2; ++v) {
+    out->first[at[v]] = static_cast<int32_t>(out->modes.size());
+    for (const std::vector<int32_t>* list : cls[v]) {
+      if (list == nullptr) continue;
+      for (const int32_t label : *list) {
+        VecMode vm;
+        if (!mode_of(label, &vm)) return false;
+        out->modes.push_back(vm);
+      }
+    }
+    out->count[at[v]] = static_cast<int32_t>(out->modes.size()) - out->first[at[v]];
+  }
+  return true;
+}
+
+ToPackLoad to_pack_load(const VecDesc& tv) {
+  ToPackLoad r;
+  const int kc = static_cast<int>(LabelClass::K);
+  if (tv.count[kc] <= 0) return r;
+  const size_t f = static_cast<size_t>(tv.first[kc]);
+  const VecMode& fm = tv.modes[f];
+  if (fm.stride[0] != 1 || fm.stride[1] != 0 || fm.stride[2] != 1) return r;
+  bool aligned = fm.extent % 4 == 0;
+  for (size_t t = 0; t < tv.modes.size(); ++t)
+    if (t != f && tv.modes[t].stride[0] % 4 != 0) aligned = false;
+  r.load = aligned ? IMD_OUTPUT_PACK_LOAD_WORD : IMD_OUTPUT_PACK_LOAD_SHIFT;
+  r.run = fm.extent;  // <= k <= 2^24
+  return r;
+}
+
 bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat) {
   if (N < c::kNMin || N > c::kToPackNMax || k < 1 || k > c::kToPackKMax) return false;
   const uint64_t P = uint64_t{c::kTables.P[N][0]} | (uint64_t{c::kTables.P[N][1]} << 32);

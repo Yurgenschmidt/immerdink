@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 26 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 27 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -100,7 +100,13 @@ extern "C" {
                                       imd_output_pack_t, imd_output_pack_layout,
                                       IMD_OUTPUT_PACK_*, and in immerdink.h imd_contract_to_pack
                                       with IMD_FEATURE_CONTRACT_TO_PACK. A version of 26 does
-                                      not mean that 20-23's features exist */
+                                      not mean that 20-23's features exist;
+                                  27: 26 plus load and records in imd_output_pack_t
+                                      (IMD_OUTPUT_PACK_LOAD_*), and imd_perf_predict_to_pack:
+                                      the phases K6P, K6 and K6X (IMD_PERF_CLASS_TO_PACK),
+                                      imd_perf_calib_t to_pack with the optional calibration
+                                      keys to_pack.* (§6c.13). A version of 27 does not mean
+                                      that 20-23's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -528,6 +534,15 @@ enum { IMD_OUTPUT_PACK_OK = 0,
        IMD_OUTPUT_PACK_MODES = 4,      /* the reader's tensor is not C: another rank, another extent
                                           or stride at some position, or a label used twice         */
        IMD_OUTPUT_PACK_ROW_LENGTH = 5  /* the reader's k > 2^24                                      */ };
+/* Host API 27: how K6 loads a group of 4 consecutive k-bar of a reader row from the W planes
+ * (imd_output_pack_t.load). When the reader's fastest K mode is the writer's fastest output mode
+ * (W unit 1, tau unit 1, sigma unit 0), a group inside one run of that mode is 4 consecutive
+ * bytes of each plane: SHIFT. WORD when moreover that mode's extent and every other W unit of the
+ * reader's modes are multiples of 4, so every group is in a run and 4-byte aligned. BYTE
+ * otherwise. The bytes written are the same on every load; only the speed differs (§6j). */
+enum { IMD_OUTPUT_PACK_LOAD_BYTE = 0,   /* one byte load per element and plane                */
+       IMD_OUTPUT_PACK_LOAD_WORD = 1,   /* one aligned 4-byte load per group and plane         */
+       IMD_OUTPUT_PACK_LOAD_SHIFT = 2   /* two aligned words and a funnel shift per group      */ };
 typedef struct {
   uint32_t struct_size;      /* in: sizeof(imd_output_pack_t) as the caller compiled it          */
   int32_t  status, reason;   /* as returned; reason IMD_OUTPUT_PACK_* (OK unless NOT_SUPPORTED
@@ -540,13 +555,21 @@ typedef struct {
                                 tg 16 ceil(row_length / 4), tm rows and ts 16 bytes at 256-aligned
                                 offsets; 0 for an empty output                                   */
   int64_t  rows, row_length; /* the reader's b r and k                                           */
+  /* ---- host API 27 (56 bytes); written only when struct_size >= 56 ---- */
+  int32_t  load;             /* IMD_OUTPUT_PACK_LOAD_*: K6's load, the rule imd_contract_to_pack
+                                launches with                                                     */
+  int32_t  records;          /* 1: K6 reads one 16-byte group record (tg) per group, which it does
+                                on the WORD and SHIFT loads when every k-bar's W offset, sigma
+                                index and tau index fits int32; 0: it reads the int64 vectors tv */
 } imd_output_pack_t;
 /* Needs no GPU. Statuses, in this order: reader or out NULL, or out->struct_size below 48 ->
  * INVALID_VALUE (out not written); the plan's own checks (imd_lowering_packed's statuses, the
  * §3.2 RN acceptance included; packing NULL: both operands in-line); imd_pack_layout(reader)'s
  * status; then NOT_SUPPORTED with the first reason of MODULI, ROUNDING, NO_W, MODES, ROW_LENGTH;
- * else SUCCESS (reason OK). An empty output is SUCCESS with pack_bytes = ws_bytes = 0. Fields
- * after reason are valid on SUCCESS only (0 otherwise). */
+ * else SUCCESS (reason OK). An empty output is SUCCESS with pack_bytes = ws_bytes = 0 (and load =
+ * records = 0). Fields after reason are valid on SUCCESS only (0 otherwise). The library writes
+ * a version's fields whole or not at all: 56 bytes when struct_size >= 56, else 48, so an API-26
+ * caller (or any struct_size from 48 to 55) never gets load or records. */
 IMD_API imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B,
                                             const imd_tensor_t* C, const imd_options_t* options,
                                             const imd_packing_t* packing,
@@ -611,7 +634,13 @@ enum {
      class kl's l2byte (0 in the H200 table). A phase uses the GEMM features or the encode features;
      the others are 0. A calibration with these keys is predicted with the H100 / H200 kernel rules,
      one without them as before.                                                                 */
-  IMD_PERF_CLASS_SM90 = 15
+  IMD_PERF_CLASS_SM90 = 15,
+  /* Host API 27 (§6c.13), past IMD_PERF_CLASS_CAPACITY: (to_pack) imd_contract_to_pack's K6P, K6
+     and K6X. It has no param[] slots and no band row: its rates are imd_perf_calib_t.to_pack[], and
+     its phases' interval is [t, t]. Features x of its phases: K6P {1, rows, elements}; K6 {rows, k,
+     h (the share of K6's second read of W that hits L2), the waves ceil(rows / R), the load
+     IMD_OUTPUT_PACK_LOAD_*, a (ns per element)}; K6X {1, rows}. */
+  IMD_PERF_CLASS_TO_PACK = 16
 };
 /* Phases (imd_perf_phase_name: the tags of imd_bench's per-phase profile). */
 enum {
@@ -632,7 +661,10 @@ enum {
   IMD_PERF_PHASE_HW_PACK_B = 14, /* "HWGEMM pack B" (v16)                                  */
   IMD_PERF_PHASE_HW_GEMM = 15,   /* "HWGEMM gemm"   (v16; launches = S x chunks; the call
                                     term is its slot 5, no separate call phase)            */
-  IMD_PERF_PHASE_COUNT = 16
+  IMD_PERF_PHASE_K6P = 16,       /* "K6 prep"       (v27, §6c.13: imd_perf_predict_to_pack)  */
+  IMD_PERF_PHASE_K6 = 17,        /* "K6"            (v27)                                   */
+  IMD_PERF_PHASE_K6X = 18,       /* "K6X"           (v27)                                   */
+  IMD_PERF_PHASE_COUNT = 19
 };
 /* imd_perf_request_t.flags, imd_perf_rank_request_t.flags */
 enum { IMD_PERF_BETA_NONZERO = 1, IMD_PERF_ALPHA_ZERO = 2 };
@@ -692,6 +724,34 @@ enum { IMD_PERF_ORDER_TIME = 0,       /* rank: by predicted time (the default; v
        IMD_PERF_ORDER_TIES_BY_FOOTPRINT = 1 /* rank: the ties with the best first, by footprint */ };
 enum { IMD_PERF_BAND_SMALL = 0, IMD_PERF_BAND_MID = 1, IMD_PERF_BAND_LARGE = 2 }; /* predicted
                                          call < 100 us, < 1 ms, >= 1 ms                       */
+
+/* v27 (DESIGN §6c.13): the rates of imd_contract_to_pack's phases, imd_perf_calib_t.to_pack[i],
+ * key to_pack.<name>, in ns (per launch, per reader row, or per element of C). E = rows k,
+ * R = 4 sm_count (K6's resident rows), N the moduli, h = min(1, l2_bytes / (min(rows, R) k N)).
+ *   K6P = k6p_launch + k6p_row rows + k6p_elem E
+ *   K6  = max(rows (k6_row^p + (a k)^p)^(1/p), ceil(rows / R) k k6_block),  p = k6_p,
+ *         a = k6_byte on the BYTE load; else k6_hit + (1 - h) (k6_word or k6_shift - k6_hit)
+ *   K6X = k6x_launch + k6x_row rows   (no marked rows: which rows K6 marks depends on the data)
+ * k6x_marked (per element of a marked row) is documented only, never predicted. */
+enum { IMD_PERF_TO_PACK_K6P_LAUNCH = 0, /* "k6p_launch"  K6P per call                        */
+       IMD_PERF_TO_PACK_K6P_ROW = 1,    /* "k6p_row"     K6P per reader row                  */
+       IMD_PERF_TO_PACK_K6P_ELEM = 2,   /* "k6p_elem"    K6P per element                     */
+       IMD_PERF_TO_PACK_K6_ROW = 3,     /* "k6_row"      K6's per-row floor c6               */
+       IMD_PERF_TO_PACK_K6_P = 4,       /* "k6_p"        the exponent p of the row's p-norm (>= 1,
+                                           dimensionless)                                    */
+       IMD_PERF_TO_PACK_K6_BYTE = 5,    /* "k6_byte"     K6 per element, BYTE load           */
+       IMD_PERF_TO_PACK_K6_WORD = 6,    /* "k6_word"     K6 per element, WORD, second read of W
+                                           from DRAM                                         */
+       IMD_PERF_TO_PACK_K6_SHIFT = 7,   /* "k6_shift"    the same, SHIFT load                */
+       IMD_PERF_TO_PACK_K6_HIT = 8,     /* "k6_hit"      K6 per element, WORD or SHIFT, second
+                                           read of W from L2                                 */
+       IMD_PERF_TO_PACK_K6_BLOCK = 9,   /* "k6_block"    one block's time per element of its row */
+       IMD_PERF_TO_PACK_K6X_LAUNCH = 10,/* "k6x_launch"  K6X per call                        */
+       IMD_PERF_TO_PACK_K6X_ROW = 11,   /* "k6x_row"     K6X per reader row (none marked)    */
+       IMD_PERF_TO_PACK_K6X_MARKED = 12,/* "k6x_marked"  K6X per element of a marked row (not
+                                           predicted)                                        */
+       IMD_PERF_TO_PACK_COUNT = 13 };
+#define IMD_PERF_TO_PACK_CAPACITY 16    /* imd_perf_calib_t.to_pack slots                   */
 
 /* A calibration (§6c.2): the GPU it describes, the datasheet peaks of the bounds and the
  * parameters (ns per feature unit). Strings are NUL-terminated. */
@@ -779,6 +839,11 @@ typedef struct {
                                unknown, the HW GEMM phase is predicted with the Sm80 rule and
                                marked uncalibrated                                           */
   int32_t reserved16;       /* 0                                                             */
+  /* ---- v27 (DESIGN §6c.13, imd_perf_predict_to_pack). Optional keys to_pack.<name>, format 2,
+   *      0 when absent (a key present must be > 0). A phase with a key it needs at 0 is an
+   *      uncalibrated roofline (imd_perf_t.uncalibrated_phases, IMD_PERF_MARK_NOT_MEASURED); a
+   *      caller with a v16..v26 struct_size gets every K6 phase uncalibrated. ---- */
+  double to_pack[IMD_PERF_TO_PACK_CAPACITY]; /* [IMD_PERF_TO_PACK_*], ns; 0 unused         */
 } imd_perf_calib_t;
 
 /* The shipped calibration (RTX 4090, sm_89). out->struct_size must be set; SUCCESS. A
@@ -862,7 +927,8 @@ IMD_API imd_status_t imd_perf_calib_format(const imd_perf_calib_t* calib, char* 
 /* Static names: a class's key prefix ("k0", ..., "call"), a parameter's name ("launch",
  * "byte", "op", "row", "l2byte", "chain", "round", "mac1".. "mac3", "flop", "call"; v12:
  * "elem", "dram"; NULL for a slot the class does not use) and a phase's name; NULL out of
- * range. */
+ * range. v27: IMD_PERF_CLASS_TO_PACK is "to_pack" and its j are the IMD_PERF_TO_PACK_* key
+ * names ("k6p_launch", ...). */
 IMD_API const char* imd_perf_class_name(int32_t cls);
 IMD_API const char* imd_perf_param_name(int32_t cls, int32_t j);
 IMD_API const char* imd_perf_phase_name(int32_t phase);
@@ -983,6 +1049,24 @@ IMD_API imd_status_t imd_perf_predict_pack(const imd_pack_desc_t* desc,
 IMD_API imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t* desc, const imd_piece_t* piece,
                                                  const imd_perf_request_t* request,
                                                  const imd_perf_calib_t* calib, imd_perf_t* out);
+
+/* Host API 27 (DESIGN §6c.13): predicted imd_contract_to_pack (alpha 1, beta 0) of the plan (A, B,
+ * C, options, packing as for imd_perf_predict) writing C as the pack of `reader`. Statuses: those
+ * of imd_output_pack_layout, in its order; also INVALID_VALUE for out NULL or a struct_size below
+ * version 1's, a request with a flag other than 0 or another invalid field, or an invalid
+ * calibration. The phases: imd_perf_predict's up to its last K4, unchanged, then K6P, K6 and K6X in
+ * K5's place, then the call term (3 launches in K5's place, and no k5_nan). An empty output (no
+ * element of C) has no K6 phases. workspace_bytes and pack_bytes are the query's ws_bytes and pack_bytes. A K6 phase whose
+ * rates are absent (to_pack[] 0) is an uncalibrated roofline (uncalibrated_phases); the load decides
+ * which per-element rate K6 needs, so a calibration without k6_byte prices no BYTE write. Rows
+ * that K6 leaves to K6X (a writer flag, a shift out of range, a row K6 cannot decide) are not
+ * predicted: each costs about to_pack.k6x_marked per element more. */
+IMD_API imd_status_t imd_perf_predict_to_pack(const imd_tensor_t* A, const imd_tensor_t* B,
+                                              const imd_tensor_t* C, const imd_options_t* options,
+                                              const imd_packing_t* packing,
+                                              const imd_pack_desc_t* reader,
+                                              const imd_perf_request_t* request,
+                                              const imd_perf_calib_t* calib, imd_perf_t* out);
 
 /* Host API 17 (DESIGN §6c.11): the marks of a prediction made with `calib` (NULL: the default one):
  * APPROXIMATE, OTHER_KERNELS and NOT_MEASURED. prediction NULL: those of the calibration alone.

@@ -16,8 +16,9 @@ prototype's limits).
 oracle; in the library, the host query (host API 26) and `imd_contract_to_pack` (`IMD_FEATURE_CONTRACT_TO_PACK`).
 The fast row kernel K6 writes every row it can decide; the few it cannot (a row whose scale sits on a step) go to
 the exact path K6X. Which rows take which path never changes a byte. The call launches exactly the query's
-`kernel_launches`. Not yet: the Python front end. This note is what the caller (ehrenfest2) may rely on; DESIGN §6j
-is the full specification.
+`kernel_launches`. Host API 27 adds the load K6 will use to the query, and `imd_perf_predict_to_pack`, which prices
+the call (DESIGN §6c.13; see "Speed, predicted"). Not yet: the Python front end. This note is what the caller
+(ehrenfest2) may rely on; DESIGN §6j is the full specification.
 
 **Speed, measured** (`bench/to_pack_tile.cu`, N = 8, the ladder tile with c 64, Q 2976; per element of V; K6P and
 K6X add 0.1 to 0.2 ps to K6):
@@ -36,6 +37,74 @@ fastest output index (d above). With d a multiple of 4 that is one aligned load;
 shift, about 2.5 ps slower. Where the reader's fastest contracted index is another one, K6 loads one byte per element
 and the call is slower than the two calls it replaces (59.4 ps for K6P + K6 + K6X at d = 1470 when it did so); the
 bytes are the same.
+
+## Speed, predicted (host API 27)
+
+`imd_perf_predict_to_pack` prices the call. `imd_perf_predict` plus `imd_perf_predict_pack` price the two calls it
+replaces. A caller compares the two. The form and the keys are in DESIGN §6c.13. In brief, per element of C:
+- K6 costs the load's rate. The rate is lower when K6's second read of W hits L2, which happens when the rows in flight
+  hold less W than the L2.
+- Each row pays a fixed floor of about 8 ns.
+- Fewer rows than a wave pay one block's time over a row.
+- K6P and K6X add a launch and a small cost per row.
+
+**The 4090 sweep** (450 W, N 8, mixed scales, two runs per case; `bench/sweep_to_pack_calib.txt` holds the cases and
+their phase times; every pack byte equal in every run). The table gives ps per element of C. "new" is K6P + K6 + K6X,
+and "today" is K5 + `imd_pack`:
+
+| Case | rows | k | load | new | today | saved |
+|---|---|---|---|---|---|---|
+| Ladder tile, d 1472 | 2048 | 94208 | Word | 33.5 | 45.5 | +12.0 |
+| Ladder tile, d 1470 | 2048 | 94080 | Shift | 34.6 | 45.7 | +11.0 |
+| Ladder tile, reader T(ijdc) | 2048 | 94208 | Byte | 84.0 | 54.1 | −30.0 |
+| Short rows | 2,000,000 | 60 | Shift | 165.6 | 36.0 | −129.6 |
+| | 476,160 | 252 | Shift | 45.4 | 35.3 | −10.1 |
+| | 117,600 | 1020 | Shift | 20.7 | 35.2 | +14.5 |
+| | 29,320 | 4092 | Shift | 19.0 | 35.1 | +16.1 |
+| | 7,328 | 16380 | Shift | 30.1 | 37.9 | +7.8 |
+| Few rows | 32 | 94080 | Shift | 60 to 65 | 64 to 70 | +4.1 to +5.5 |
+| | 64 | 94080 | Shift | 36.7 | 44.4 | +7.7 |
+| | 256 | 94080 | Shift | 33.4 | 46.5 | +13.1 |
+| | 4096 | 94080 | Shift | 34.9 | 45.8 | +10.9 |
+| Every row on K6X (test hook) | 2048 | 94080 | Shift | 118 | 45.6 | −72 |
+
+Break-even: k ≈ 310; none in rows from 32 to 4096; about 13 % of the elements in marked rows. The Byte load always loses.
+
+**What limits each kernel** (ncu, one call each):
+
+| Kernel, case | DRAM bytes per element | DRAM % of peak | Limiter |
+|---|---|---|---|
+| K5, ladder | 15.8 | 92 | DRAM |
+| `imd_pack` KL, ladder | 24.3 | 89 | DRAM |
+| K6 Shift, ladder | 23.9 | 71 | DRAM, at its access pattern's efficiency |
+| K6 Shift, k 4092 | 15.8 | 90 | DRAM; the second read of W hits L2 |
+| K6 Shift, k 60 | 16.7 | 11 | per-row latency (15 of 256 threads busy) |
+| K6 Byte, ladder | 25.1 | 31 | L2 sector traffic: 288 bytes per element from L2, 17.6 sectors per request |
+| K6X, every row marked | 32.1 | 27 | latency at 34 % occupancy; W read three times |
+
+**The gaps, explained.**
+- *Short rows saved more than predicted* (k 1020 to 4092): K6 reads a row's W twice. When the 512 rows in flight
+  fit in L2, the second read hits, and K6 moves 16 bytes per element instead of 24 (18 ps against 34). The model has
+  this as its L2 term. `imd_pack` gains less from the same effect, because K5's 16 bytes stay.
+- *Few rows lost nothing*: K6 is DRAM-bound at its pattern's efficiency, not latency-bound per block. Only below
+  about 64 rows does one block per row set the time (the single-block term).
+- *64 rows is predicted 14 % fast*: the model's L2 term credits half the second read there, but the kernel runs as if
+  none hits. This is one point, so no term was added.
+- *The Byte load* is bound by L2 sectors, not DRAM. `imd_pack` is slow there too (54 ps against 46), because it reads V
+  strided.
+
+**The baseline's own error.** On the same cases the existing model predicts K5 + `imd_pack` at 39.0 ps per element
+on long rows against 45.6 measured. K5 is predicted 20 % fast, and KL is predicted 11 % fast. The model also misses
+the strided KL of the Byte case: 39.0 predicted against 54.1 measured. Rows up to about 4k (35.2 measured, 31.9
+predicted) and 32 rows (67 measured, 70 predicted) are within 5 ps. So the predicted saving on long rows is about 4 ps
+per element against 11 measured: the choice is right but understated. The fix belongs to that model (DESIGN §6c.13,
+"The baseline").
+
+**Other cards need their own fit.** Only the RTX 4090 table has the to_pack keys. Without them, every K6 phase is an
+uncalibrated roofline and is marked NOT_MEASURED, so a caller that requires calibrated phases never chooses the call
+there. The H200 has a 50 MB L2 and 132 SMs, which move the k where the second read stops hitting L2. Its fit is the same
+sweep, run with `bench/to_pack_tile.cu` and fitted with `bench/to_pack_fit.py`; the sweep took a few minutes of GPU
+time on the 4090. The rates were measured at N 8 only.
 
 ## Terms
 
@@ -63,7 +132,11 @@ bytes are the same.
     imd_contract_to_pack(plan, A, B, reader, packed, packed_bytes, ws, ws_bytes, stream)
 
 The query reports `pack_bytes` (as `imd_pack_layout(reader)`), the workspace `ws_bytes`, the kernel count, and
-the reader's rows and row length.
+the reader's rows and row length. Host API 27 adds:
+- `load`, K6's load: Byte, Word or Shift. It is Shift when the reader's fastest contracted index is the writer's
+  fastest output index, Word when that run is also 4-aligned, and Byte otherwise.
+- `records`, 1 when K6 reads its index from the group records.
+- `imd_perf_predict_to_pack(A, B, C, options, packing, reader, request, calib, &perf)`, the predicted time.
 
 ## The caller's rules
 
@@ -133,3 +206,5 @@ row (marks), and 16 bytes. DESIGN §4a and §6j give the offsets.
 | The call launches the query's `kernel_launches` | the same test, with the allocation shim (at the production limits: a test limit on the K chunks changes the plan, not the query) |
 | Every kernel launched is covered by the device-status check | `tests/check_kernel_sites.py` (ctest `device_kernel_sites`) |
 | Bytes on a full ladder tile | `bench/to_pack_tile.cu` (1.5 GB pack, RTX 4090): every byte equal at d = 1470 and 1472 |
+| The query's `load` and `records` | `tests/test_output_pack.py` against `spec/to_pack.py` `to_pack_load`; `tests/test_contract_to_pack.py`: equal to the kernel K6 launched, on each load |
+| The predicted time | `tests/test_to_pack_perf.py` (ctest `host_to_pack_perf`): parity with the query, the phases, the keys, and the 4090 table within 10 % of the sweep (64 rows: 15 %); RTX 4090 only |

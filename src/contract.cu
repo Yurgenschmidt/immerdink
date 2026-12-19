@@ -3286,7 +3286,8 @@ struct K6Args {
   int run, run_step; // Shift: the fastest k-bar mode's extent d, and kK6Step mod d
 };
 
-enum K6Load { kK6Byte, kK6Word, kK6Shift };
+enum K6Load { kK6Byte = IMD_OUTPUT_PACK_LOAD_BYTE, kK6Word = IMD_OUTPUT_PACK_LOAD_WORD,
+              kK6Shift = IMD_OUTPUT_PACK_LOAD_SHIFT };  // host API 27: the query's values
 enum K6Index { kK6Vec, kK6Group };
 
 constexpr int kK6Step = 4 * kThreads;  // k-bar per block and step
@@ -3536,22 +3537,11 @@ imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const 
   a.na = w.b * w.m, a.nb = w.b * w.n;
   a.wg = reinterpret_cast<uint32_t*>(base + tp.wg);
   a.groups = (k_r + 3) / 4;
-  // K6's loads (§6j). When the reader's fastest k-bar mode is the writer's j-bar (W unit 1, tau
-  // unit 1, sigma unit 0), a group inside one of its runs is four consecutive bytes of each plane:
-  // Shift. Word when moreover its extent and every other W unit are multiples of 4, so every group
-  // is in a run and 4-byte aligned. Byte otherwise.
-  int load = kK6Byte, run = 0, run_step = 0;
-  if (tv.count[2] > 0) {
-    const VecMode& f = tv.modes[static_cast<size_t>(tv.first[2])];
-    if (f.stride[0] == 1 && f.stride[1] == 0 && f.stride[2] == 1) {
-      bool aligned = f.extent % 4 == 0;
-      for (size_t t = 0; t < tv.modes.size(); ++t)
-        if (t != static_cast<size_t>(tv.first[2]) && tv.modes[t].stride[0] % 4 != 0) aligned = false;
-      load = aligned ? kK6Word : kK6Shift;
-      run = static_cast<int>(f.extent);  // <= k <= 2^24
-      run_step = static_cast<int>(kK6Step % f.extent);
-    }
-  }
+  // K6's load (§6j; host/pack.cpp to_pack_load, the rule imd_output_pack_layout reports).
+  const ToPackLoad tl = to_pack_load(tv);
+  const int load = tl.load;
+  const int run = static_cast<int>(tl.run);  // <= k <= 2^24
+  const int run_step = run > 0 ? static_cast<int>(kK6Step % tl.run) : 0;
   // K6's index of a Word or Shift group: the records tg (K6P writes them) when every entry fits
   // int32, else tv (the test hook can force tv).
   const bool group = load != kK6Byte && to_pack_force_tv() == 0 && to_pack_group_records_fit(tv);

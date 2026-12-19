@@ -430,6 +430,23 @@ IMD_HOST_INTERNAL uint64_t plan_host_bytes(const imd_tensor_t& A, const imd_tens
                                            const imd_tensor_t& C, const Analysis& an,
                                            const ExecPlan& e);
 
+// DESIGN §6j (host API 26 / 27): imd_output_pack_layout's work. The writer's checks (analysis and
+// plan data, the §3.2 RN acceptance), the reader's (pack_lower), the reasons in their order, then
+// on SUCCESS the fields of *r (status and reason are left to the caller: the return value and
+// r->reason). keep receives the writer's analysis and plan data and the reader's lowering (valid on
+// SUCCESS), for imd_perf_predict_to_pack. One K-alignment snapshot `sel` for all. May throw
+// std::bad_alloc.
+struct OutputPackPlan {
+  Analysis an;
+  ExecPlan e;
+  PackLowered pl;
+};
+IMD_HOST_INTERNAL imd_status_t output_pack_query(const imd_tensor_t* A, const imd_tensor_t* B,
+                                                 const imd_tensor_t* C, const imd_options_t* options,
+                                                 const imd_packing_t* packing,
+                                                 const imd_pack_desc_t& reader, const KAlignSel& sel,
+                                                 imd_output_pack_t* r, OutputPackPlan* keep);
+
 // sizeof(K4Plan) and of one std::map entry of its store-mod / add-mod kernel parameter
 // maps, for this build (gemm_k4.cu static_asserts these against the real types).
 constexpr uint64_t kK4PlanBytes = 184;

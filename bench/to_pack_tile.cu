@@ -11,6 +11,11 @@
 // marks (IMD_PROF), as medians in ms and ps per element of V. SAVED is today minus new.
 //
 // Usage: to_pack_tile a b c d Q o N reps mixed     (mixed 1: every row of X, Y, t has its own scale)
+//        to_pack_tile Xlab Ylab Vlab Tlab Alab extents N reps mixed markall
+//   The second form is any writer V(Vlab) = X(Xlab) Y(Ylab) and reader A(Alab) = T(Tlab) V(Vlab),
+//   extents "a=256,b=8,..." (one per label): the to_pack calibration sweep (bench/sweep_to_pack_calib.txt,
+//   fitted by bench/to_pack_fit.py, DESIGN §6c.13). markall 1 sends every row to K6X (test hook).
+//   With the test hooks (IMMERDINK_BUILD_TESTS=ON), K6LOAD prints K6's launches by load and index.
 // Build (from the build folder of the library, sm_89 shown):
 //   nvcc -std=c++17 -O3 -arch=sm_89 -I../include ../bench/to_pack_tile.cu -o to_pack_tile \
 //        -L. -limmerdink -limmerdink_host -Xlinker -rpath=$PWD
@@ -32,6 +37,9 @@
 // without them only the events below are timed.
 extern "C" int imd_prof_enable(int) __attribute__((weak));
 extern "C" void imd_prof_reset(void) __attribute__((weak));
+// Test hooks (IMMERDINK_BUILD_TESTS=ON): every row to K6X, and K6's launches by load and index.
+extern "C" int imd_test_set_to_pack_mark_all(int) __attribute__((weak));
+extern "C" int imd_test_k6_launch_counts(int, int64_t*) __attribute__((weak));
 extern "C" int imd_prof_read(int, const char**, float*) __attribute__((weak));
 
 #define CU(x) do { cudaError_t e_ = (x); if (e_) { printf("CUDA %s line %d\n", cudaGetErrorString(e_), __LINE__); exit(1); } } while (0)
@@ -76,15 +84,32 @@ struct Ten {
   }
 };
 
+// The extents of a tensor with labels lab, from "a=256,b=8,...".
+static std::vector<int64_t> ext_of(const char* lab, std::map<char, int64_t>& m) {
+  std::vector<int64_t> e; for (const char* p = lab; *p; ++p) { if (!m.count(*p)) { printf("no extent for %c\n", *p); exit(2); } e.push_back(m[*p]); } return e;
+}
 int main(int argc, char** argv) {
-  if (argc < 10) { puts("to_pack_tile a b c d Q o N reps mixed"); return 2; }
-  const int64_t a = atol(argv[1]), b = atol(argv[2]), c = atol(argv[3]), d = atol(argv[4]), Q = atol(argv[5]), o = atol(argv[6]);
-  const int N = atoi(argv[7]), reps = atoi(argv[8]), mixed = atoi(argv[9]);
-  Ten X({a, c, Q}, "acQ"), Y({b, d, Q}, "bdQ"), V({a, b, c, d}, "abcd"), t({o, o, c, d}, "ijcd"), A({o, o, a, b}, "ijab");
+  // The ladder form (a b c d Q o N reps mixed) is the labelled one with acQ bdQ abcd ijcd ijab.
+  std::string ladder; const char* lad[11];
+  if (argc == 10 && argv[1][0] >= '0' && argv[1][0] <= '9') {
+    ladder = std::string("a=") + argv[1] + ",b=" + argv[2] + ",c=" + argv[3] + ",d=" + argv[4] + ",Q=" + argv[5] + ",i=" +
+             argv[6] + ",j=" + argv[6];
+    const char* l[11] = {argv[0], "acQ", "bdQ", "abcd", "ijcd", "ijab", ladder.c_str(), argv[7], argv[8], argv[9], "0"};
+    std::copy(l, l + 11, lad); argv = const_cast<char**>(lad); argc = 11;
+  }
+  if (argc < 11) { puts("to_pack_tile a b c d Q o N reps mixed | Xlab Ylab Vlab Tlab Alab extents N reps mixed markall"); return 2; }
+  std::map<char, int64_t> ex;
+  { std::string z = argv[6]; size_t p = 0; while (p < z.size()) { size_t q = z.find(',', p); if (q == std::string::npos) q = z.size();
+      ex[z[p]] = atol(z.c_str() + p + 2); p = q + 1; } }
+  const int N = atoi(argv[7]), reps = atoi(argv[8]), mixed = atoi(argv[9]), markall = atoi(argv[10]);
+  Ten X(ext_of(argv[1], ex), argv[1]), Y(ext_of(argv[2], ex), argv[2]), V(ext_of(argv[3], ex), argv[3]), t(ext_of(argv[4], ex), argv[4]),
+      A(ext_of(argv[5], ex), argv[5]);
+  const int64_t Q = X.e.back();
+  printf("CASE X %s Y %s V %s T %s A %s extents %s N %d mixed %d markall %d\n", argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], N, mixed, markall);
   imd_options_t opt{sizeof(imd_options_t), N, 0, IMD_RN, IMD_EMULATE, IMD_VEC_GENERATE, IMD_K4_TUNE_OFF, IMD_F64, IMD_COMPUTE_DEFAULT, 0, 0};
   imd_handle_t h; CI(imd_create(&h));
-  imd_pack_desc_t pd; memset(&pd, 0, sizeof pd); pd.struct_size = sizeof pd; int32_t lab[4];
-  CI(imd_pack_desc_for(&t.t, &V.t, &A.t, &opt, 1, &pd, lab, 4));
+  imd_pack_desc_t pd; memset(&pd, 0, sizeof pd); pd.struct_size = sizeof pd; int32_t lab[8];  // V's labels (rank up to 8)
+  CI(imd_pack_desc_for(&t.t, &V.t, &A.t, &opt, 1, &pd, lab, 8));
   imd_pack_layout_t pl; memset(&pl, 0, sizeof pl); pl.struct_size = sizeof pl; CI(imd_pack_layout(&pd, &pl));
   imd_output_pack_t q; memset(&q, 0, sizeof q); q.struct_size = sizeof q;
   CI(imd_output_pack_layout(&X.t, &Y.t, &V.t, &opt, nullptr, &pd, &q));
@@ -101,7 +126,7 @@ int main(int argc, char** argv) {
   double *A1 = dev<double>(A.n * 8), *A2 = dev<double>(A.n * 8);
   char *w = dev<char>(ws), *K1 = dev<char>(pl.pack_bytes), *K2 = dev<char>(pl.pack_bytes);
   u64* cnt = dev<u64>(64);
-  fill<<<1024, 256>>>(x, X.n, Q, 1, mixed); fill<<<1024, 256>>>(y, Y.n, Q, 2, mixed); fill<<<1024, 256>>>(tt, t.n, c * d, 3, mixed);
+  fill<<<1024, 256>>>(x, X.n, Q, 1, mixed); fill<<<1024, 256>>>(y, Y.n, Q, 2, mixed); fill<<<1024, 256>>>(tt, t.n, t.e.back(), 3, mixed);
   cudaStream_t s; CU(cudaStreamCreate(&s));
   const imd_operand_t opX{x, nullptr, 0, nullptr}, opY{y, nullptr, 0, nullptr}, opT{tt, nullptr, 0, nullptr};
   auto today = [&] { CI(imd_contract(pw, 1.0, x, y, 0.0, vv, w, ws, s)); CI(imd_pack(pack, vv, K1, pl.pack_bytes, w, ws, s)); };
@@ -113,7 +138,11 @@ int main(int argc, char** argv) {
   // Bytes. K6 marks the rows it leaves to K6X in the workspace (tm, DESIGN §6j): counted right after the call.
   CU(cudaMemsetAsync(K1, 0xA5, pl.pack_bytes, s)); CU(cudaMemsetAsync(K2, 0x5A, pl.pack_bytes, s)); CU(cudaMemsetAsync(cnt, 0, 64, s));
   today(); read(K1, A1);
+  if (markall) { if (!imd_test_set_to_pack_mark_all || imd_test_set_to_pack_mark_all(1)) { puts("no mark-all hook"); return 1; } }
+  int64_t lc[6] = {0}; if (imd_test_k6_launch_counts) imd_test_k6_launch_counts(1, lc);
   fresh();
+  if (imd_test_k6_launch_counts) { imd_test_k6_launch_counts(1, lc);
+    printf("K6LOAD byte %lld/%lld word %lld/%lld shift %lld/%lld (tv/tg)\n", (long long)lc[0], (long long)lc[1], (long long)lc[2], (long long)lc[3], (long long)lc[4], (long long)lc[5]); }
   const size_t tm_off = (size_t)q.ws_bytes - 256 - (((size_t)q.rows + 255) / 256 * 256);  // ts is last, tm before it, each in a 256-aligned region (§4a)
   count<<<256, 256, 0, s>>>((unsigned char*)w + tm_off, q.rows, cnt + 2);
   read(K2, A2);

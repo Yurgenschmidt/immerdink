@@ -1554,7 +1554,8 @@ def suite_perf_v115(cal):
         raise Fail("v10 view of the shipped calibration differs from its folded view")
     # its predictions = the unscaled form with e_byte = byte + byte_f (a file without the key);
     # read with byte_f = 0 although the poisoned tail is beyond its size
-    ex_fold = dict(ex)
+    # (a v10-sized struct has no v27 tail: none of the to_pack.* keys, DESIGN §6c.13)
+    ex_fold = {k: v for k, v in ex.items() if not k.startswith("to_pack.")}
     ex_fold.update({"power.byte_pj": 100.0 + 235.5, "power.byte_f_pj": 0.0})
     # v1.17 review (§6c.3): a v7..v11-sized struct reads L_hit = warm.l2_bytes when pack.dram > 0
     if cal.params["pack.dram"] > 0:
@@ -1639,6 +1640,7 @@ def suite_perf_v117(cal):
     params = dict(cal.params, **{"kf.elem": 0.0, "pack.dram": 0.0})
     extra = dict(cal.extra, **{"warm.pack_l2_bytes": 0.0})
     extra.update({kk: 0.0 for kk in V118_KEYS})  # v1.18: the v11 view has none of them
+    extra = {k: v for k, v in extra.items() if not k.startswith("to_pack.")}  # nor the v27 keys
     base = host.Calibration.from_values(cal.meta, params, extra=extra)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in keys):
@@ -1769,7 +1771,8 @@ def suite_perf_v118(cal):
                 for cc in caches]
 
     # (1) the base: the shipped calibration without the seven keys (an API-12 calibration)
-    extra0 = dict(cal.extra, **{kk: 0.0 for kk in V118_KEYS})
+    extra0 = dict({k: v for k, v in cal.extra.items() if not k.startswith("to_pack.")},  # nor v27's
+                  **{kk: 0.0 for kk in V118_KEYS})
     base = host.Calibration.from_values(cal.meta, cal.params, extra=extra0)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in V118_KEYS):
@@ -2486,7 +2489,7 @@ def suite_perf_sm90(cal):
     keys = [f"sm90.{n}" for n in host.PERF_SM90_PARAMS] + ["sm90.kernels", "band.sm90"]
     if [L.imd_perf_param_name(15, j) for j in range(6)] != \
             [n.encode() for n in host.PERF_SM90_PARAMS] + [None] or \
-            [L.imd_perf_class_name(i) for i in range(12, 17)] != [b"hw_pack", b"hw_gemm", None, b"sm90", None]:
+            [L.imd_perf_class_name(i) for i in range(12, 18)] != [b"hw_pack", b"hw_gemm", None, b"sm90", b"to_pack", None]:
         raise Fail("names of the sm90 class")
     lines = text.splitlines(keepends=True)
     for key in keys:

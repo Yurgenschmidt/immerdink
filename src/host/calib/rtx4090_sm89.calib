@@ -194,3 +194,27 @@ band.k5 = 0.9079281482298016 1.228060058249138
 band.direct = 0.8815791438706518 1.2469966298582176
 band.beta = 0.8815791438706518 1.2469966298582176
 band.call = 1 1
+# imd_contract_to_pack (§6c.13, host API 27): K6P, K6 and K6X in ns per call, reader row or element of C.
+# Measured on this card at 450 W, N 8, immerdink d654b4d (bench/to_pack_tile.cu, the 17 cases of
+# bench/sweep_to_pack_calib.txt; bench/to_pack_fit.py derives each from one or two cases and prints
+# the fidelity). k6_hit and the k6_word / k6_shift DRAM rates use l2_bytes above as the hit set.
+#   k6p_*     the 32-row case (launch), k 60 (row), the 1024- to 4096-row slope (elem)
+#   k6_row/p  the per-row floor (k 60) and the exponent fitted over k 60 to 4092 (within 6 %)
+#   k6_hit    k 4092 (every second read of W hits L2); k6_word, k6_shift: the ladder tile (h 0.06),
+#             the DRAM asymptote of a = hit + (1 - h) (dram - hit); k6_byte: the ladder tile
+#   k6_block  the 32-row case: one block's time per element of its row (a heuristic below 64 rows)
+#   k6x_*     launch and the per-row cost of an empty pass (1.2 to 1.7 ns measured, 2.1 at k 16380)
+#   k6x_marked per element of a marked row (the mark-all case); documented, not predicted
+to_pack.k6p_launch = 18000
+to_pack.k6p_row = 0.55
+to_pack.k6p_elem = 0.000085
+to_pack.k6_row = 8.2
+to_pack.k6_p = 2.8
+to_pack.k6_byte = 0.0838
+to_pack.k6_word = 0.0343
+to_pack.k6_shift = 0.0354
+to_pack.k6_hit = 0.0182
+to_pack.k6_block = 1.8
+to_pack.k6x_launch = 3000
+to_pack.k6x_row = 1.5
+to_pack.k6x_marked = 0.118

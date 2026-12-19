@@ -90,6 +90,12 @@ if(Python3_FOUND)
   add_test(NAME host_output_pack
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_output_pack.py"
                    --host-lib "$<TARGET_FILE:immerdink_host>")
+  # DESIGN §6c.13 (host API 27): imd_perf_predict_to_pack against imd_output_pack_layout and
+  # imd_perf_predict, its calibration keys, and the shipped table against bench/sweep_to_pack_calib.txt.
+  # CPU only.
+  add_test(NAME host_to_pack_perf
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_to_pack_perf.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
   # DESIGN v1.21 §6i.2 (issue #75 stage 2): the exact IMD_HWGEMM workspace (vec, PA, PB). CPU only.
   add_test(NAME hwgemm_workspace
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hw_workspace.py"

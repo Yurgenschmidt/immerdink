@@ -17,7 +17,8 @@ followed by imd_pack. The sections:
      writer's rows and columns, with zero rows and columns and Inf / NaN; the reader's own product equals the in-line one;
   3. tensors: contract_to_pack (index vectors, K6P, K6, K6X) on V(a c b d) = X(a c Q) Y(b d Q) shapes and with packed
      writer operands (flags 1 and 2, data present or not), every byte against oracle.contract_to_pack, into a buffer
-     poisoned with 0xA5, with and without the hook that marks every row;
+     poisoned with 0xA5, with and without the hook that marks every row; K6's load and index layout (to_pack_load,
+     host API 27) against the index vectors, every load seen;
   4. long rows: 1,500-element rows of true products (norm spreads 2^20 and 2^60, zero rows and columns, 20 and 25 bits
      cancelled), and how many random rows K6 cannot decide;
   5. mutants: each planted bug in a copy of to_pack.py (loaded in memory) must make sections 1 to 3 fail.
@@ -309,11 +310,31 @@ def tensor_case(R, rng, N, ext, packed=None, nodata=False, flags=0.0, hook=False
     pv = o.pack_lower(pd)
     junk = iter(lambda: rng.randrange(256), None)
     ws = R.m.ws_from_trace(tr, N, junk)
+    check_load(R, tr["view"], Cd.label, pv, xl)
     got = R.m.contract_to_pack(tr["view"], Cd.label, pv, xl, ws, lanes=rng.choice((4, 32, 256)), mark_all=hook,
                                stat=R.stat, group=rng.choice((1, R.m.K6_GROUP)))
     R.expect(bytes(got) == bytes(want), "tensor: every byte" + (" [hook]" if hook else ""),
              (N, ext, packed, nodata, flag2, [i for i, (x, y) in enumerate(zip(got, want)) if x != y][:5]))
     return True
+
+
+def check_load(R, view, c_labels, pv, x_labels):
+    """to_pack_load (the library's rule on the reader's modes) against what the index vectors show element by element:
+    a load other than BYTE iff k-bar 1 is k-bar 0 plus (1, 0, 1); on WORD every group of 4 is 4 consecutive, aligned W
+    bytes of one sigma and 4 consecutive tau, and every row's W offset is a multiple of 4 (the rule may take SHIFT where
+    the elements would also allow WORD: it looks at one mode); records iff k6_group_records on those loads."""
+    load, records = to_pack.to_pack_load(view, c_labels, pv, x_labels)
+    rv, kv = to_pack.index_vectors(view, c_labels, pv, x_labels)
+    k = pv.k
+    step = k >= 2 and tuple(b - a for a, b in zip(kv[0], kv[1])) == (1, 0, 1)
+    word = k % 4 == 0 and all(r[0] % 4 == 0 for r in rv) and all(
+        kv[h][0] == kv[h - h % 4][0] + h % 4 and kv[h][0] % 4 == h % 4 and kv[h][1] == kv[h - h % 4][1]
+        and kv[h][2] == kv[h - h % 4][2] + h % 4 for h in range(k))
+    R.expect((load != to_pack.LOAD_BYTE) == step and (load != to_pack.LOAD_WORD or word),
+             "tensor: load rule", (to_pack.LOADS[load], step, word))
+    R.expect(records == (load != to_pack.LOAD_BYTE and to_pack.k6_group_records(kv)), "tensor: records rule",
+             (to_pack.LOADS[load], records))
+    R.stat["load " + to_pack.LOADS[load]] = R.stat.get("load " + to_pack.LOADS[load], 0) + 1
 
 
 def _tensor(desc, rng, bad):
@@ -463,6 +484,7 @@ def main():
     print("  tests", dict(sorted(R.tests.items())))
     print("  paths", dict(sorted(R.stat.items())))
     ok = not R.fail and R.stat.get("rows K6", 0) > 500 and R.stat.get("rows undecided", 0) > 0 and R.tests["tensor cases"] >= 15
+    ok &= all(R.stat.get("load " + x, 0) > 0 for x in to_pack.LOADS)   # every load of to_pack_load seen
     t1 = time.time()
     bad, lines = long_rows(random.Random(7))
     print(f"section 4: {time.time() - t1:.0f} s")
