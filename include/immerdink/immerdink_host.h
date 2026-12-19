@@ -568,8 +568,8 @@ typedef struct {
  * status; then NOT_SUPPORTED with the first reason of MODULI, ROUNDING, NO_W, MODES, ROW_LENGTH;
  * else SUCCESS (reason OK). An empty output is SUCCESS with pack_bytes = ws_bytes = 0 (and load =
  * records = 0). Fields after reason are valid on SUCCESS only (0 otherwise). The library writes
- * min(struct_size, sizeof(imd_output_pack_t)) bytes: an API-26 caller (48) never gets load or
- * records. */
+ * a version's fields whole or not at all: 56 bytes when struct_size >= 56, else 48, so an API-26
+ * caller (or any struct_size from 48 to 55) never gets load or records. */
 IMD_API imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B,
                                             const imd_tensor_t* C, const imd_options_t* options,
                                             const imd_packing_t* packing,
