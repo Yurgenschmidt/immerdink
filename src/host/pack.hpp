@@ -115,6 +115,59 @@ IMD_HOST_INTERNAL uint64_t key_digest(const std::vector<int64_t>& key);
 IMD_HOST_INTERNAL int32_t key_mismatch(const std::vector<int64_t>& slot,
                                        const std::vector<int64_t>& pack);
 
+// v1.26 §6j: the IMD_OUTPUT_PACK_* reason of writing a plan's output C as the pack of `reader`
+// (pl, the reader's SUCCESS lowering of the tensor X), in this order: MODULI (N > 8, or the
+// reader's N), ROUNDING (the plan or the reader not RN), NO_W (mode not EMULATE, or k <= 1),
+// MODES (X is not C by position, or repeats a label), ROW_LENGTH (the reader's k > 2^24); else
+// OK. `options` are the plan's resolved options and k its post-lowering k. imd_output_pack_layout
+// and imd_contract_to_pack use this one rule.
+constexpr int kToPackMaxModuli = 8;                        // P < 2^64: X fits one int64 (PROOFS L8a)
+constexpr int64_t kToPackMaxRowLength = int64_t{1} << 24;  // L8c is certified up to there
+IMD_HOST_INTERNAL int32_t output_pack_reason(const imd_options_t& options, int64_t k,
+                                             const imd_tensor_t& C, const imd_tensor_t& X,
+                                             const PackLowered& pl);
+
+// v1.26 §6j: K6's two per-call doubles for N moduli (2..8) and the reader's row length k (1..2^24),
+// as spec/to_pack.py plan_doubles computes them in exact integers: rho = RN((2T - kappa)^2 / (4 P^2)),
+// kappa = ceil(sqrt(k)), and Ahat, the smallest double >= B (isqrt(k 2^120) + 1) 2^-124 >= B sqrt(k) 2^-64
+// (B = b_num / b_den, constants.hpp kToPack). False outside those ranges, or if kappa >= T (no such plan).
+IMD_HOST_INTERNAL bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat);
+
+// v1.26 §6j: whether K6 reads its group records tg (spec/to_pack.py k6_group_records): every
+// k-bar's W offset, sigma index and tau index fits int32. tv is the reader's K0 description (its K
+// class, tv.first[2] .. + tv.count[2], with the writer's three units as strides). Each entry is a
+// sum over those modes of digit x unit, so with every unit >= 0 the largest is the sum of
+// (extent - 1) unit. A negative unit (none today) on a mode of extent >= 2 keeps the vectors.
+struct VecDesc;
+IMD_HOST_INTERNAL bool to_pack_group_records_fit(const VecDesc& tv);
+
+// DESIGN §6j "How it runs": the descriptor of the index vectors tv for K6P's generator. Class 0
+// (I) holds the reader's row modes, its R labels then its L labels (row q = lambda r + rho, each
+// class first fastest), class 2 (K) its k-bar modes. A reader label at position p is C's mode p;
+// one step of it adds, by the writer's post-swap class of that mode and its radix there (the
+// product of the extents before it in the class's order):
+//   I: (radix n_hat, radix, 0)   J: (radix, 0, radix)   L: (radix m n_hat, radix m, radix n)
+// to (W offset, sigma index, tau index). lw and e: the writer's lowering and plan data; C its
+// output, X the reader's tensor (MODES: mode p of X is mode p of C), pl the reader's lowering.
+// False if a label is in no writer class (not reached: every C mode of extent >= 2 is in I, J or
+// L, and MODES makes the reader's tensor C). imd_output_pack_layout and imd_contract_to_pack
+// build it with this one function.
+struct ExecPlan;
+struct Lowered;
+IMD_HOST_INTERNAL bool to_pack_vectors(const Lowered& lw, const ExecPlan& e, const imd_tensor_t& C,
+                                       const imd_tensor_t& X, const PackLowered& pl, VecDesc* out);
+
+// Host API 27 (§6j): K6's load (IMD_OUTPUT_PACK_LOAD_*) for the index vectors' descriptor tv, and
+// run = the extent of the reader's fastest K mode on the WORD and SHIFT loads (0 on BYTE). SHIFT
+// when that mode has units (1, 0, 1), i.e. it is the writer's fastest output mode; WORD when
+// moreover its extent and the W unit of every other mode of tv are multiples of 4; BYTE
+// otherwise. The query reports it and the launch uses it.
+struct ToPackLoad {
+  int32_t load = IMD_OUTPUT_PACK_LOAD_BYTE;
+  int64_t run = 0;
+};
+IMD_HOST_INTERNAL ToPackLoad to_pack_load(const VecDesc& tv);
+
 // A pack as a plan sees it (imd_pack_t's copy, or a host query's descriptor): the labels of
 // the pack's X by mode position (they map onto the plan's X by position) and its lowering.
 struct PackSource {

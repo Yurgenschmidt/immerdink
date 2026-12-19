@@ -39,7 +39,7 @@ __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "work
            "predict_pack", "predict_pack_begin", "predict_pack_piece", "rank", "param_names", "PERF_CLASSES", "PERF_PHASES", "Accuracy",
            "ErrEstimate", "err_estimate", "min_moduli", "ERR_METRICS", "ERR_BASES",
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
-           "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
+           "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "predict_to_pack", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
 
 API_VERSION = 25  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
                   # 16 changed imd_options_t's layout, DESIGN §6i.5)
@@ -65,12 +65,20 @@ PERF_CLASSES = ["k0", "kf", "kl", "pack", "k4_128x256", "k4_128x128", "k4_64x128
 # Host API 17 (DESIGN §6c.11): the optional class of the H100 / H200 kernels, past the classes every
 # calibration has (14 is kept for FP32), its index and its keys; IMD_PERF_MARK_* bits
 PERF_CLASS_SM90, _SM90 = 15, "sm90"
-_PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90}
+# Host API 27 (DESIGN §6c.13): the class of imd_contract_to_pack's phases (no param slots, no band;
+# its rates are imd_perf_calib_t.to_pack, keys to_pack.<name>, by IMD_PERF_TO_PACK_* index)
+PERF_CLASS_TO_PACK, _TO_PACK = 16, "to_pack"
+PERF_TO_PACK_KEYS = ("k6p_launch", "k6p_row", "k6p_elem", "k6_row", "k6_p", "k6_byte", "k6_word",
+                     "k6_shift", "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked")
+_PERF_TO_PACK_CAPACITY = 16
+_PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90,
+                     PERF_CLASS_TO_PACK: _TO_PACK}
 PERF_SM90_PARAMS = ("wave", "wave_k", "slot", "slot_mod", "reread")  # its sixth slot is warm.kl_drop's
 PERF_MARKS = {"APPROXIMATE": 1, "OTHER_CARD": 2, "OTHER_KERNELS": 4, "NOT_MEASURED": 8}
 PERF_PHASES = ["K0 vec", "KF fused", "KL A", "KL B", "K2 pack A", "K3 pack B", "K4 gemm",
                "K5 crt", "DIRECT", "K5 beta-only", "call", "pack prep", "pack KL",
-               "HWGEMM pack A", "HWGEMM pack B", "HWGEMM gemm"]  # v16
+               "HWGEMM pack A", "HWGEMM pack B", "HWGEMM gemm",  # v16
+               "K6 prep", "K6", "K6X"]  # v27 (§6c.13): imd_perf_predict_to_pack
 _PERF_MAX_PARAMS, _PERF_PARAM_CAPACITY, _PERF_MAX_PHASES = 6, 96, 16
 _PERF_PARAM_KL_DROP_SLOT = _PERF_PARAM_CAPACITY - 1  # IMD_PERF_PARAM_KL_DROP_SLOT (v1.19, 95)
 _PERF_BETA_NONZERO, _PERF_ALPHA_ZERO = 1, 2
@@ -239,7 +247,11 @@ class _PerfCalib(C.Structure):
                 ("pack_l2_planes", C.c_double),
                 # v16 (DESIGN §6i.5)
                 ("peak_fp64_tc_flops_per_s", C.c_double), ("hw_family", C.c_int32),
-                ("reserved16", C.c_int32)]
+                ("reserved16", C.c_int32),
+                # v27 (DESIGN §6c.13)
+                ("to_pack", C.c_double * _PERF_TO_PACK_CAPACITY),
+                # v28 (DESIGN §6c.1 "DRAM floor")
+                ("dram_stream_bytes_per_s", C.c_double), ("dram_gather_ratio", C.c_double)]
 
 
 # The string fields of a calibration and their capacities in bytes, NUL included (the
@@ -343,7 +355,7 @@ assert _Lowering.k_align.offset == 184 and _Lowering.table_id.offset == 192
 assert C.sizeof(_Options) == 48  # host API 16
 assert C.sizeof(_PackDesc) == 72 and C.sizeof(_PackLayout) == 136
 assert C.sizeof(_Piece) == 32 and C.sizeof(_PieceLayout) == 40
-assert C.sizeof(_PerfCalib) == 3760 and _PerfCalib.hw_family.offset == 3752 and _PerfCalib.energy_byte_f_pj.offset == 3672 and \
+assert C.sizeof(_PerfCalib) == 3904 and _PerfCalib.dram_stream_bytes_per_s.offset == 3888 and _PerfCalib.to_pack.offset == 3760 and _PerfCalib.hw_family.offset == 3752 and _PerfCalib.energy_byte_f_pj.offset == 3672 and \
     _PerfCalib.pack_l2_hit_bytes.offset == 3680 and _PerfCalib.clock_boost_mhz.offset == 3688 and \
     _PerfCalib.pack_l2_planes.offset == 3736 and C.sizeof(_PerfPhase) == 96 and C.sizeof(_Perf) == 2000
 assert C.sizeof(_RankRequest) == 120 and C.sizeof(_Candidate) == 232
@@ -457,6 +469,12 @@ class HostLibrary:
         for name, (res, args) in sig.items():
             f = getattr(lib, name)
             f.restype, f.argtypes = res, args
+        # Host API 27 (DESIGN §6c.13), bound when the library has it (this wrapper needs 25)
+        if hasattr(lib, "imd_perf_predict_to_pack"):
+            f = lib.imd_perf_predict_to_pack
+            f.restype = C.c_int
+            f.argtypes = [T, T, T, O, C.POINTER(_Packing), C.POINTER(_PackDesc), C.POINTER(_PerfRequest),
+                          C.POINTER(_PerfCalib), C.POINTER(_Perf)]
         self.version = lib.imd_host_api_version()
         if self.version < API_VERSION:
             raise OSError(f"{path}: host API version {self.version} < {API_VERSION}")
@@ -1018,7 +1036,22 @@ class Calibration:
             out["peak_fp64_tc_flops_per_s"] = r.peak_fp64_tc_flops_per_s
         if self.has_sm90:
             out[f"{_SM90}.kernels"] = r.sm90_kernels
+        out.update(self.to_pack)  # v27 (§6c.13), optional: kept when a tool rewrites a file
+        out.update(self.dram)  # v28 (§6c.1 "DRAM floor"), optional
         return out
+
+    @property
+    def dram(self):
+        """Host API 28 (DESIGN §6c.1 "DRAM floor"): {"dram.<name>": value} of the keys present."""
+        r = self._raw
+        return {k: v for k, v in (("dram.stream_bytes_per_s", r.dram_stream_bytes_per_s),
+                                  ("dram.gather_ratio", r.dram_gather_ratio)) if v != 0}
+
+    @property
+    def to_pack(self):
+        """Host API 27 (DESIGN §6c.13): {"to_pack.<name>": value} of the keys present (ns)."""
+        r = self._raw
+        return {f"{_TO_PACK}.{n}": r.to_pack[i] for i, n in enumerate(PERF_TO_PACK_KEYS) if r.to_pack[i] != 0}
 
     @property
     def has_sm90(self):
@@ -1346,6 +1379,29 @@ def predict(spec, extents=None, *, strides=None, N, g=0, rounding="RN", mode="EM
     if calib is None:
         h.check_shipped_calib()
     st = h.lib.imd_perf_predict(*call.args(), pk, C.byref(req), _calib_arg(calib), C.byref(r))
+    return _prediction(r, st)
+
+
+def predict_to_pack(spec, extents=None, *, reader, strides=None, N, g=0, rounding="RN",
+                    mode="EMULATE", vec_mode="GENERATE", packing=None, regime="DEFAULT",
+                    cache="COLD", clock_mhz=0.0, calib=None, lib=None):
+    """Host API 27 (imd_perf_predict_to_pack, DESIGN §6c.13): the predicted imd_contract_to_pack
+    writing C as reader (a PackSpec of the reader's operand, e.g. from pack_desc_for). The
+    phases are imd_perf_predict's up to K4, then "K6 prep", "K6" and "K6X"; workspace_bytes is
+    imd_output_pack_layout's ws_bytes. A plan-time status is returned in .status (with zeros)."""
+    h, call = _prep(spec, extents, strides, N, g, rounding, mode, vec_mode, lib, packing)
+    if not hasattr(h.lib, "imd_perf_predict_to_pack"):
+        raise ImmerdinkError(STATUS.index("NOT_SUPPORTED"), "imd_perf_predict_to_pack (host API 27)")
+    rd = _PackArg(reader)
+    req = _PerfRequest(C.sizeof(_PerfRequest), 0, -1, 0, -1.0, PERF_REGIMES[regime],
+                       PERF_CACHES[cache], float(clock_mhz), None)
+    r = _Perf()
+    r.struct_size = C.sizeof(_Perf)
+    pk = C.byref(call.packing) if packing is not None else None
+    if calib is None:
+        h.check_shipped_calib()
+    st = h.lib.imd_perf_predict_to_pack(*call.args(), pk, C.byref(rd.d), C.byref(req),
+                                        _calib_arg(calib), C.byref(r))
     return _prediction(r, st)
 
 

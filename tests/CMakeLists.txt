@@ -61,6 +61,12 @@ if(Python3_FOUND)
   target_link_libraries(test_k_align PRIVATE imd_host_internal imd_warnings)
   add_test(NAME host_k_align COMMAND test_k_align)
 
+  # DESIGN v1.26 §6j: K6's index layout rule (to_pack_group_records_fit) at the int32 limit and
+  # against brute-force maxima. CPU only.
+  add_executable(test_to_pack_index test_to_pack_index.cpp)
+  target_link_libraries(test_to_pack_index PRIVATE imd_host_internal imd_warnings)
+  add_test(NAME host_to_pack_index COMMAND test_to_pack_index)
+
   # Issue 21: K1's L2 budgets as fractions of the card's L2 (the 4090's values exactly). CPU only.
   add_executable(test_l2_knobs test_l2_knobs.cpp)
   target_link_libraries(test_l2_knobs PRIVATE imd_host_internal imd_warnings)
@@ -79,6 +85,17 @@ if(Python3_FOUND)
   add_test(NAME host_python
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_host.py"
                    --host-lib "$<TARGET_FILE:immerdink_host>" --suite host -v)
+  # DESIGN v1.26 §6j (issue #135): imd_output_pack_layout == spec/oracle.py output_pack_layout (statuses and
+  # reasons in their order), imd_pack_layout and spec/params.py to_pack_workspace. CPU only, under a second.
+  add_test(NAME host_output_pack
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_output_pack.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
+  # DESIGN §6c.13 (host API 27): imd_perf_predict_to_pack against imd_output_pack_layout and
+  # imd_perf_predict, its calibration keys, and the shipped table against bench/sweep_to_pack_calib.txt.
+  # CPU only.
+  add_test(NAME host_to_pack_perf
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_to_pack_perf.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
   # DESIGN v1.21 §6i.2 (issue #75 stage 2): the exact IMD_HWGEMM workspace (vec, PA, PB). CPU only.
   add_test(NAME hwgemm_workspace
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hw_workspace.py"
@@ -571,6 +588,16 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
     set_tests_properties(packed_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                         ENVIRONMENT "LD_PRELOAD=${shim}")
+  endforeach()
+  # DESIGN v1.26 §6j (issue #135): imd_contract_to_pack, every byte of the reader's pack against
+  # imd_contract_packed + imd_pack and spec/oracle.py, with the allocation shim; rows on a scale step
+  # (K6 leaves them to K6X); refusals and statuses.
+  foreach(suite steps exact api)
+    add_test(NAME contract_to_pack_${suite}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract_to_pack.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
+    set_tests_properties(contract_to_pack_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
                          ENVIRONMENT "LD_PRELOAD=${shim}")
   endforeach()
   # Packed operands through the Hopper (wgmma) K4, forced, with its launch counters. Registered on every device, as

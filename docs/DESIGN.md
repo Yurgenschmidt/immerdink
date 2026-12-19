@@ -110,6 +110,8 @@ Not implemented yet: no library, API or layout change until §6i's gates pass. C
 
 v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is implemented too (host API 25), marked **[v1.25]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
 
+v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the host query (host API 26) and the call are implemented: K6P, then K6 for the rows it can decide, then K6X for the rest. The Python front end is not yet. Marked **[v1.26]**.
+
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
 - Uchino et al., arXiv:2508.03984 [SC25].
@@ -999,6 +1001,13 @@ workspace_size = Σ_regions align(bytes), regions in this order at 256-aligned o
 plan device bytes (imd_plan_device_bytes) [v1.2]
                = 8·(2m + 2n + 2k + 3b)   if vec_mode = IMD_VEC_RESIDENT and b·m·n > 0
                = 0                       otherwise
+[v1.26] imd_contract_to_pack only (§6j), after W (b'r' rows of k' in the reader's pack):
+wg          4                           the 4 bytes right after W's last byte (K6's Shift load reads them; K6P zeroes them);
+                                        in W's alignment gap unless W ends on a multiple of 256
+tv          24·(b'r' + k')              int64 W offset, σ index, τ index per reader row and per reader k̄
+tg          16·⌈k'/4⌉                   int32 W offset, σ index, τ index, 0 per group of 4 k̄ (K6's index when they fit)
+tm          1·b'r'                      u8 marks: rows left to K6X
+ts          16                          int32 E_r, E_max, any writer flag, 0
 ```
 **[spec: Pipeline LayoutExact, RegionsUsed, PlanBytesExact, pos_resident_*,
 neg_resident_ws_vec, neg_resident_reads_ws]**
@@ -3321,6 +3330,61 @@ predicted 24 % low; refit on the v1.8 data: K5 phase median on ≥ 1 ms calls 8.
     1 point over `elem` + `dram` (NOTES-B2 §11). [v1.18] Re-examined and again not adopted
     (§6c.8: `kf.row` is non-zero in format-1 files, so it cannot be retired without a format
     bump; gain ≤ 0.8 points).
+- **[host API 28] DRAM floor** (issue 135; found by §6c.13's baseline check). A K5 or KL phase
+  takes at least its DRAM bytes at the card's measured read + write stream rate:
+  `t = max(t_linear, D / dram.stream_bytes_per_s)`, as K4 is a max of its round model and its
+  DRAM term. Not clock-bound. The floor is not a feature (no param slot); `imd_perf_phase_t.x`
+  is unchanged, and the phase's `bytes` (the roofline's) are not D.
+  - *Why.* The byte rates of K5 and KL are fitted on calls whose planes and operand rows are
+    mostly in L2, so they are L2-blended rates (`k5.byte` 0.55 ps per byte, 1.8 TB/s). A large
+    call streams from DRAM, and no term said so. The calibration's own records show it: K5 at
+    N 8 with 3.8e7 outputs or more measures 16.7 to 17.4 ps per output against 13.8 to 13.9
+    predicted (−17 to −20 %), while N 14 fits (the op term carries the time). Time per DRAM byte
+    on those records and on §6c.13's sweep: 1.085 to 1.114 ps (0.90 to 0.92 TB/s), the copy
+    stream's rate. KL's re-reads (the `l2` feature) were priced as L2 hits at any row length;
+    on rows of 94208 values ncu measures 24.3 bytes per element from DRAM, not 16.
+  - *K5's D* = K5's bytes less the planes K4 leaves in L2: `x₁ − min(N·b·m·n̂, l2_bytes)`
+    (the planes beyond `l2_bytes` are `k5.dram`'s x₄). At N 8: 16 bytes per output from DRAM,
+    15.8 measured (ncu).
+  - *KL's D* = KL's bytes (x₁: the operand once, group 1's residues, σ and the flag) plus the
+    re-reads that miss: `x₁ + (1 − h)·x₃`, `h = min(1, L / F)`. F is the bytes of the rows in
+    flight, `min(tiles, SMs·r)·th·k̂·(8 + g)` (their operand row and the residues they write,
+    which pass through L2 between a row's reads; r = the KL kernel's CTAs per SM), and L the L2
+    that holds data between two reads, `warm.l2_bytes` (else `l2_bytes`). On rows of 94208:
+    F = 193 MB, h = 0.33, D = 25.8 bytes per element (24.3 measured). Rows of up to two tiles
+    (k̂ ≤ 8192 along k̄) have no re-reads.
+  - *A gathered operand* (read along k̄, its K indices starting with a run of fewer than 4
+    contiguous values, one 32-byte sector: a warp's consecutive k̄ loads fall in different
+    sectors) has D × `dram.gather_ratio`. On the 4090 the KL of such an operand moves the same
+    DRAM bytes (23.7 per element, ncu) at 66 % of peak instead of 88.6 % (20 sectors per
+    request instead of 8): ratio 1.34. **A heuristic from one measured case** (the reader
+    T(ijdc) of §6c.13, a stride of 1472 values); other strides are not measured.
+  - *Keys* (§6c.2): `dram.stream_bytes_per_s` (≥ 0) and `dram.gather_ratio` (0, or ≥ 1; 0 = 1),
+    optional format-2 keys, 0 = absent = no floor and the predictions of API 27 bit for bit.
+    Fields `imd_perf_calib_t.dram_stream_bytes_per_s`, `dram_gather_ratio` (3888 → 3904 bytes);
+    a caller with a v27 or smaller struct has no floor. The shipped RTX 4090 table:
+    | Key | Value | Source |
+    |---|---|---|
+    | `dram.stream_bytes_per_s` | 9.0e11 | the copy pattern of the memory-bandwidth sweep (`bench/membw`, read + write, 68 launch shapes): 899 GB/s median, 907 best; K5's large records 0.90 to 0.92 TB/s |
+    | `dram.gather_ratio` | 1.34 | ncu on §6c.13's Byte case: KL at 88.6 % of peak on the unit-stride reader, 66 % on the gathered one, same bytes |
+    The H100 / H200 class (§6c.11) prices its KL with its own model and has no floor; the
+    other tables have no keys.
+  - *Effect on the 4090* (REPEAT, default plans; untracked calibration records of the shipped
+    fit and its hold-out, scored with and without the keys; |error| median / p90 / max):
+    | Set | Phase | Without | With |
+    |---|---|---|---|
+    | fit (48 / 70 / 60 phases) | K5 | 3.2 / 7.8 / 20.0 % | 2.8 / 6.6 / 8.3 % |
+    | | KL A | 5.3 / 16.8 / 23.1 % | 2.6 / 12.1 / 15.2 % |
+    | | KL B | 7.5 / 20.0 / 23.6 % | 3.2 / 10.7 / 14.5 % |
+    | | calls ≥ 1 ms | 6.1 / 12.8 % (p90) | 4.0 / 8.7 % |
+    | hold-out (36 / 57 / 43) | K5 | 2.4 / 17.6 / 22.0 % | 2.2 / 3.3 / 4.5 % |
+    | | KL A | 3.3 / 11.9 / 16.0 % | 3.1 / 10.8 / 14.4 % |
+    | | KL B | 3.4 / 9.6 / 17.1 % | 2.9 / 7.3 / 12.7 % |
+    | | calls ≥ 1 ms | 6.0 / 8.9 / 17.9 % | 6.9 / 8.2 / 10.3 % |
+    The narrow multi-pass KL B sets of §6c.10 do not move (the floor does not bind there). The
+    hold-out median of calls ≥ 1 ms rises 0.9 points: errors of other phases that the fast K5
+    and KL had cancelled. The linear parameters were not refitted; `perf_fit.py` does not know
+    the floor yet (a refit would fit the byte rates on phases where the floor binds).
 - **K4's DRAM term.** The operands of a group were just written by the packs and stay in L2
   while the group's operands and W planes fit; beyond that K4 streams them from DRAM
   (measured memory-bound: r_mm-like n̂ = 64–128 with long k, skinny m ≫ n). The calibration
@@ -3638,6 +3702,10 @@ candidate by appended fields (`struct_size`, `candidate_size`), not by changing 
     is misread. A bump would be needed if an existing key's meaning changed (e.g. the KF
     read / write split of §6c.1, not adopted). A library older than API 12 rejects a file
     containing any of the three keys.
+  - **[host API 28] optional** (§6c.1 "DRAM floor"): `dram.stream_bytes_per_s` (≥ 0) and
+    `dram.gather_ratio` (0, or ≥ 1), written after `warm.l2_bytes` when non-zero; format-2 keys.
+    Absent, a calibration predicts bit-identically to API 27 (tested); no existing key changes
+    meaning; a library older than API 28 rejects a file with either key.
   - **[v1.18, host API 13] optional** (§6c.8): `power.clock_boost_mhz`, `power.act_w`,
     `power.act_gap_us`, `power.dram_pj`, `warm.call_ns`, `warm.clean_byte`,
     `warm.pack_l2_planes` (0 or 1), each absent = 0 and written only when non-zero; format-2
@@ -4713,6 +4781,9 @@ its REPEAT prediction.
   `(byte rate, chain)`, fits `launch, l2byte, wave` by NNLS on the remainder, takes the global
   minimum of the relative squared error, and writes the key only if the shape-blocked held-out
   error beats the fit without it. Opt-in, like `--kl-drop`.
+- **[host API 28]** A KL phase also takes at least its DRAM bytes at the stream rate, with the
+  re-reads that miss L2 on long rows and a gathered operand's ratio (§6c.1 "DRAM floor"). The
+  max is taken over this phase time, the chain arm included.
 - **Not modeled / known weak spots.** Within a CTA load, sync and emit are serial, so near the
   crossover the truth lies between the max and the sum (the hard max is low by up to half the
   smaller arm at equal arms); no shipped fit row sits there, the fit sweep's `cross` group does. If
@@ -4857,6 +4928,105 @@ locked (the card settled near 2360 MHz); the bands' cross-validated coverage at 
 layouts, batches, residue groups, K chunks, a packed operand), the grammar, the choice by card and the marks.
 `host_perf_sm90` walks through every launch of random plans as `gemm_k4.cu` does and compares all features, bytes and
 counts.
+
+### 6c.13 The phases of `imd_contract_to_pack`: K6P, K6 and K6X **[host API 27; RTX 4090 table only]**
+
+**What it is for.** A caller chooses between `imd_contract` followed by `imd_pack` and `imd_contract_to_pack` (§6j)
+by predicted time. `imd_perf_predict_to_pack` gives the second; `imd_perf_predict` and `imd_perf_predict_pack` give the
+first. (§6c.12 is the user-table line's number; it is not on this line.)
+
+**Phases.** `imd_perf_predict_to_pack(A, B, C, options, packing, reader, request, calib, out)` returns the statuses of
+`imd_output_pack_layout` in its order, and INVALID_VALUE for `out` or `reader` NULL, a short `struct_size`, request
+flags other than 0 (the call is α = 1, β = 0), or an invalid calibration. Its phases are `imd_perf_predict`'s up to K4,
+unchanged; then K6P, K6 and K6X (`IMD_PERF_PHASE_K6P` 16, `_K6` 17, `_K6X` 18) in K5's place; then the call term with 3
+launches in place of K5 (and of `k5_nan` with a packed operand). An empty output has no K6 phases. `workspace_bytes` and
+`pack_bytes` are the query's `ws_bytes` and `pack_bytes`. At a fixed clock (BURST, or `clock_mhz`) the phases before
+K5 are bit-identical to `imd_perf_predict`'s; in SUSTAINED the clock is the call's own, from its power, so they move a little.
+
+**Form.** The three phases have their own class, `IMD_PERF_CLASS_TO_PACK` (16), past `IMD_PERF_CLASS_CAPACITY`: no
+`param[]` slots and no band, so each phase's interval is [t, t]; the call band applies as for any call. Its rates are
+`imd_perf_calib_t.to_pack[]` (ns), keys `to_pack.<name>`. With rows = the reader's pack rows b·r, k its row length,
+E = rows·k, N the moduli, and R = 4·sm_count (K6's resident rows: 4 blocks of one row each per SM, the launch bound of
+the Shift load; a heuristic for the other loads):
+
+    K6P = k6p_launch + k6p_row·rows + k6p_elem·E
+    K6  = max( rows·(k6_row^p + (a·k)^p)^(1/p),  ceil(rows / R)·k·k6_block ),   p = k6_p
+    K6X = k6x_launch + k6x_row·rows
+
+- *The per-element rate a* depends on K6's load, which `imd_output_pack_layout` reports (`load`, host API 27). Byte:
+  a = k6_byte. Word and Shift: a = k6_hit + (1 − h)(k6_word or k6_shift − k6_hit). Here h = min(1, l2_bytes / F) is the
+  share of K6's second read of W that hits L2, and F = min(rows, R)·k·N is the W bytes of the rows in flight.
+- *The row floor.* A row of 256 threads spends a fixed latency in its two passes, its reductions and its shift: about
+  8 ns per row with 512 rows in flight. The p-norm joins that floor and the element term smoothly. At k = 60 the floor
+  dominates (K6 136 ps per element), and above about 1000 elements it is negligible.
+- *The single-block term.* With fewer rows than R, a row's block runs alone over its row: about k·1.8 ns. It is the
+  larger term below about 64 rows of 94080 elements.
+- *Bytes.* K6P counts the pack's bytes of no row, the index vectors and the group records. K6 counts N·E·(3 − h) + 3·rows
+  (W twice, the planes once, σ and the flag). K6X counts the marks. These bytes feed the roofline and the power model.
+
+**Not predicted: marked rows.** K6X re-does each row K6 cannot decide, element by element: about k6x_marked = 118 ps
+per element on the 4090. Which rows are marked depends on the data (PROOFS L8e). A writer operand with a NaN or Inf
+marks every row it meets. The rate is in the calibration and documented, never added. On random data no row was marked.
+
+**Calibration.** The 13 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
+that is absent makes that phase an uncalibrated roofline: its bit in `uncalibrated_phases`, and `IMD_PERF_MARK_NOT_MEASURED`.
+K6 needs k6_row, k6_p and k6_block, plus k6_byte on the Byte load or k6_hit and the load's DRAM rate otherwise. So a
+card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_calib_t` is smaller than the v27 size
+(3888 bytes) gets every K6 phase uncalibrated. The shipped RTX 4090 table (450 W, N 8):
+
+| Key | Value | Source (bench/sweep_to_pack_calib.txt) |
+|---|---|---|
+| k6p_launch, k6p_row, k6p_elem | 18 µs, 0.55 ns, 0.085 ps | the 32-row case; k 60; the slope over 1024 to 4096 rows |
+| k6_row, k6_p | 8.2 ns, 2.8 | k 60 to 4092 (h = 1), within 6 % |
+| k6_hit | 18.2 ps | k 4092 |
+| k6_shift, k6_word | 35.4 ps, 34.3 ps | the ladder tile (h ≈ 0.06): 34.4 and 33.3 ps measured |
+| k6_byte | 83.8 ps | the ladder tile with the reader T(ijdc); L2-sector bound (ncu) |
+| k6_block | 1.8 ns | the 32-row case |
+| k6x_launch, k6x_row | 3 µs, 1.5 ns | every case (1.2 to 1.7 ns per row measured, 2.1 at k 16380) |
+| k6x_marked | 118 ps | the mark-all case (documented only) |
+
+`bench/to_pack_tile.cu` measures a case, and `bench/to_pack_fit.py` derives the keys from a sweep file. It prints the
+fitted and the shipped values and the fidelity of each case. The H200 (50 MB L2, 132 SMs) moves the k at which h
+falls below 1. It needs its own sweep and fit: until then it has no to_pack keys, and every K6 phase is uncalibrated there.
+
+**Fidelity** (the shipped table against the 16 timed cases, K6P + K6 + K6X): within 3.4 % on the ladder tile, k 60, k
+1020 to 16380, and 32 rows or 256 rows and more. The misses are k 252 (−5.1 %), 128 rows (+8.6 %), and 64 rows (−13.7 %).
+At 64 rows, 64 blocks run at 33 ps per element, as with no L2 hit. With h = 0.47 the model gives a = 27 ps, and K6 is the
+single-block term, 169 µs against 201 measured. A row's second read evidently does not find its first in L2 here. This is one
+point, so no term is added, and the test allows it 15 %.
+
+**Gaps.**
+- The rates are measured at N 8 only and are not scaled with N: the per-element rates of another N are an assumption.
+- The Byte load's bytes are 3N per element (24 at N 8; 25 measured with ncu).
+- Word and Byte share Shift's occupancy (R).
+- K6P's per-row cost grows with k (0.55 ns at k ≤ 252, up to 1.8 ns at k 4k): under 1.5 ps per element for k ≥ 1000.
+
+**The baseline it is compared with**: on the same cases, `imd_perf_predict`'s K5 plus `imd_perf_predict_pack`'s prep
+and KL against the measured K5 + `imd_pack`, in ps per element of C (COLD). Host API 27 predicted K5 20 % fast on long
+rows (2.68 ms against 3.37 at 2048 rows) and KL 11 % fast, and had no term for a gathered KL operand; host API 28's
+DRAM floor (§6c.1) fixes all three:
+
+| Regime | Measured | API 27 | API 28 | Saving measured / API 27 / API 28 |
+|---|---|---|---|---|
+| Long rows (k 94080, 256 to 4096 rows; the ladder tile) | 45.5 to 46.5 | 39.0 to 39.3 | 45.5 to 46.3 | 10.8 to 13.1 / about 4 / 11.0 to 12.7 |
+| Rows up to about 4k (k 60 to 4092: KL's re-reads hit L2) | 35.2 to 36.1 | 31.9 to 32.7 | 35.8 to 36.6 | |
+| Byte-strided (the reader's K order strided in V) | 54.1 | 39.0 | 56.0 | −29.9 / −45 / −28.0 |
+| k 16380 | 37.9 | 37.5 | 41.4 | |
+| 32, 64, 128 rows | 67.2, 44.4, 40.5 | 69.8, 47.9, 39.7 | 69.8, 47.9, 44.6 | |
+
+`host_to_pack_perf` holds the first three regimes within 5 % and the long-row saving within 2.5 ps. The misses that
+remain are KL's own fit, not the floor: at k 16380 (nc 4) KL is predicted 2851 µs against 2414 (its wave and chain terms;
+the floor does not bind), which K5's old deficit used to cancel; at 128 rows KL measures 24.6 ps per element against
+28.3 to 29.3 at 256 rows and more, unexplained (one point, no ncu run); 64 and 32 rows are unchanged.
+
+**Tests.** `host_to_pack_perf` (tests/test_to_pack_perf.py) checks:
+- parity with `imd_output_pack_layout` on random plans, packings and readers, and the phase structure (prefix bit for
+  bit at BURST, no K5);
+- that an empty output has no K6 phases;
+- monotonicity in rows and in k for each load;
+- each missing key against the phases that need it, and the v26-sized calibration;
+- the grammar;
+- the fidelity on bench/sweep_to_pack_calib.txt (10 %, 64 rows 15 %), and that the library equals bench/to_pack_fit.py's model.
 
 ## 6e. Hot-path planner queries from Python [v1.11]
 
@@ -6422,6 +6592,172 @@ FFMA or 3×TF32; TF32 only as an explicit opt-in) and its own typed `imd_contrac
 §6i.5 ABI break also adds `struct_size`, `dtype` and `compute` to `imd_options_t` so that FP32
 is additive. Details: NOTES-HWGEMM §4.6.
 
+## 6j. A product written as a reader's pack: `imd_contract_to_pack` [v1.26]
+
+**State.** Implemented (2026-12-18): this section, PROOFS L8 and R7, the certificates `cert_to_pack_fixed` and
+`cert_to_pack_interval` (`spec/params.py`), the model `spec/to_pack.py` with `spec/test_to_pack.py`, and oracle
+test (15). Library code: the host query `imd_output_pack_layout` (host API 26; `tests/test_output_pack.py` checks it
+against the oracle and `to_pack_workspace`), and `imd_contract_to_pack` with `IMD_FEATURE_CONTRACT_TO_PACK`: its
+checks, the front half of `imd_contract`, K6P, K6 for the rows it decides, and K6X for the rest (issue 135 steps 4
+and 5). The call launches exactly the query's `kernel_launches`. `tests/test_contract_to_pack.py` checks every byte
+of the pack against `imd_contract_packed` + `imd_pack` and the oracle, and K6's marks against `spec/to_pack.py`.
+Host API 27: the query also reports K6's load and index layout (`load`, `records`), and `imd_perf_predict_to_pack`
+predicts the call (§6c.13). Not yet: the Python front end. The agreement with the caller is docs/NOTES-contract-to-pack.md.
+
+**What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
+element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
+into FP64 outputs (§3.6, §3.7). A **reader** is a later emulated contraction that reads C as a packed operand (§6b):
+its **pack** holds per row a shift σ, a flag byte and N planes of int8 residues (§6b.4). Today a caller pays for K5's
+decode, then `imd_pack`'s pass over the FP64 C, and keeps C's FP64 buffer between the two.
+`imd_contract_to_pack` writes the reader's pack straight from W. Its bytes are, by definition, those of
+
+    imd_contract(plan, α = 1, A, B, β = 0, C);  imd_pack(reader, C, packed)
+
+so the packed format, the key, the reader and its results do not change, and no FP64 C exists. For the DF-CCSD ladder
+intermediate V(abcd) = X(acQ) Y(bdQ), read by t2(ijcd) V(abcd), this is most of one FP64 round trip per element of V.
+
+**Scope.** Mode EMULATE, N from 2 to 8, round to nearest (RN), α = 1 and β = 0. At N ≤ 8 the product of the moduli
+is P < 2^64, so X fits one signed 64-bit word and is recovered exactly from a fixed-point sum (L8a, R7): no element is
+ever approximated. Everything else is refused with a reason (below).
+
+**Functions.**
+```c
+/* immerdink_host.h (host API 26) */
+enum { IMD_OUTPUT_PACK_OK = 0, IMD_OUTPUT_PACK_NO_W = 1, IMD_OUTPUT_PACK_MODULI = 2,
+       IMD_OUTPUT_PACK_ROUNDING = 3, IMD_OUTPUT_PACK_MODES = 4, IMD_OUTPUT_PACK_ROW_LENGTH = 5 };
+typedef struct {
+  uint32_t struct_size;      /* in: sizeof(imd_output_pack_t) as the caller compiled it          */
+  int32_t  status, reason;   /* as returned; reason IMD_OUTPUT_PACK_*                            */
+  int32_t  kernel_launches;  /* the plan's, with K5 (and k5_nan) replaced by K6P, K6, K6X        */
+  uint64_t pack_bytes;       /* imd_pack_layout(reader).pack_bytes                               */
+  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack (§4a, rows wg, tv, tg, tm, ts) */
+  int64_t  rows, row_length; /* the reader's b·r (one block of K6 each) and k                    */
+} imd_output_pack_t;
+imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B, const imd_tensor_t* C,
+                                    const imd_options_t*, const imd_packing_t*,   /* NULL: both in-line */
+                                    const imd_pack_desc_t* reader, imd_output_pack_t* out);
+/* immerdink.h (IMD_FEATURE_CONTRACT_TO_PACK) */
+imd_status_t imd_contract_to_pack(imd_plan_t, const imd_operand_t* A, const imd_operand_t* B,
+                                  imd_pack_t reader, void* packed, size_t packed_bytes,
+                                  void* ws, size_t ws_bytes, cudaStream_t);
+```
+- `reader->tensor` describes C under the reader's labels: mode p of the reader's tensor is mode p of C, with the same
+  extent and stride (labels are matched by position, as in §6b.12). The reader's classes and orders are its own.
+- The plan is an ordinary one (`imd_plan_create` or `imd_plan_create_packed`); A and B are passed as to
+  `imd_contract_packed`. The `data` of a packed operand may be NULL and is never read: a flagged output is non-finite
+  on every path (§3.7, §6b.12), and `imd_pack` counts a non-finite value as 0 and sets the row's flag to 1 (§3.1).
+- `imd_output_pack_layout` needs no GPU. Statuses and reasons, in this order: NULL pointers or `struct_size` →
+  INVALID_VALUE; the plan's own checks (§6, §6b.5, §3.2 RN acceptance) → their status; `imd_pack_layout(reader)` → its
+  status; then NOT_SUPPORTED with a reason, else SUCCESS with reason OK:
+  1. MODULI: N > 8, or the reader's N is not the plan's;
+  2. ROUNDING: the plan or the reader is not RN;
+  3. NO_W: the plan has no residues: mode DIRECT or HWGEMM, or k ≤ 1 (k = 0, or K empty after §5);
+  4. MODES: the reader's tensor is not C (another rank; at some position another extent or stride; a label used twice);
+  5. ROW_LENGTH: the reader's k > 2^24 (L8c is certified up to there).
+  An empty output is reason OK with `pack_bytes` = 0.
+- `imd_contract_to_pack` checks, in order: A, B or `reader` NULL, and each operand's packed rule and key as
+  `imd_contract_packed` step 1 → INVALID_VALUE / PACK_MISMATCH; the reasons above → NOT_SUPPORTED; the null rule (`data`
+  of an in-line operand, `packed` of a packed one, `packed` when `pack_bytes` > 0, `ws` when the workspace is > 0) →
+  INVALID_VALUE; an empty pack → SUCCESS, nothing touched; ALIASING: `[packed, packed + pack_bytes)` against A and B's
+  data and packs and the workspace, and the workspace against the inputs; MISALIGNED (`packed`, `ws` and input packs
+  256 bytes, data 8); `packed_bytes` below `pack_bytes`, an input's `packed_bytes` below its `pack_bytes`, or `ws_bytes`
+  below the query's `ws_bytes` → INSUFFICIENT_WORKSPACE. Then it only launches kernels: no allocation, no synchronization, capturable.
+- **The bytes.** After the call, `[packed, packed + pack_bytes)` holds exactly the bytes of the two calls above, for
+  every plan, operand form and GPU **[oracle: `contract_to_pack`, test (15)]**. No byte outside that range is written,
+  and no input is written. It equals `imd_pack_begin` followed by one piece covering X (§6b.12): every row is written,
+  so no flag is 2. A writer row or column with flag 1 or 2 gives the reader rows it meets flag 1.
+
+**The method** (proofs: PROOFS L8, R7; constants: `params.to_pack_constants`). For one reader row of k elements h,
+each with its residues `W_l(h)` (bytes in [0, p_l)) and the shift `E(h) = σ_i + τ_j` of its writer row and column:
+
+    w_l  = round(2^64 q_l / p_l),  q_l = (P/p_l)^-1 mod p_l                            per N, exact (cert)
+    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 283)
+    X    = X0 + u + 256 j,  X0 = ⌊z P / 2^64⌋,  u = (W_0 − X0) mod 256,
+           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 211)
+    D    = RN53(X 2^-E)      the FP64 value K5 would write; σ' = §3.2's RN rule over the row's D
+    a'   = RN(D 2^σ'),  computed as  fma(binary64(X), 2^t, 1.5·2^52),  t = σ' − E clamped to [−100, 100]   (L8d)
+
+The scale σ' needs the whole row, before any a'. Pass 1 decides it in binary64 with an interval (L8c): with any
+integer E_r ≤ every E, d = min(E − E_r, 400), s the binary64 sum of `(z 2^(−64−d))²` along a tree of depth ≤ 2^16 + 64,
+d_m the least d with z ≠ 0, Â a double ≥ B √k 2^-64, ρ = (2T − κ)²/(4P²) and η = 2^-35:
+
+    lo = (√s (1 − η) − Â 2^-d_m)² (1 − η),    hi = (√s (1 + η) + Â 2^-d_m)² (1 + η)
+    if s > 2^-700, lo > 0 and ⌊log4(ρ/lo)⌋ = ⌊log4(ρ/hi)⌋:  σ' = that value + E_r,  else the row is undecided
+
+The power `2^(−64−d)` is built from its exponent field, which holds it only for d ≤ 958; the clamp at 400 also keeps
+x² ≥ 2^-928 normal (L8c step 4), and s > 2^-700 bounds the error of the clamped elements (L8c step 3).
+Every z = 0 means a zero row (σ' = 0), since z = 0 iff X = 0 (L8b). Each rounding of pass 1 is inside η; that is what
+L8c proves and `cert_to_pack_interval` checks at the real constants. An undecided row and any row of a call whose
+writer has a flag, or an E outside [−960, 1022], takes the exact path. Which rows take it cannot be seen in the bytes
+(L8e), so an implementation may send any row there.
+
+**How it runs.** The plan's kernels up to the last K4 run as in `imd_contract`; then, in K5's place:
+
+| Kernel | Grid | What it does |
+|---|---|---|
+| K6P | small | writes the pack's bytes that belong to no row (alignment gaps, the tail) and each row's K padding [k, k̂) in every plane; the guard after W (wg, zero); the index vectors (tv), and the group records (tg) when K6 reads them; E_r = min σ + min τ, E_max = max σ + max τ and "any writer flag" (ts); clears the marks (tm) |
+| K6 | one block per reader row, ≥ 256 threads (L8c's depth bound at k = 2^24); on the Shift load compiled for at least 4 resident blocks per SM (`kK6MinBlocks`, a launch bound: at most 64 registers; the Byte and Word loads have none, the Word load having measured no gain from it on the RTX 4090 and the Byte load not timed) | if ts says so, marks the row and returns. Pass 1: z, d, s, d_m, reduced over the block; the interval test; σ' and flag 0, or a mark. Pass 2: z, X, a', and the residues SMod(a', p_l) of every plane through the pack emitter (§3.4.1) |
+| K6X | one block per reader row | returns unless the row is marked. K5's decode of each element (CRT, RN53; a flagged writer side or an overflow is non-finite), K1's integer row rule (§3.2), the pack emitter: the row's σ', flag and residues |
+
+- An element's W offset, σ index and τ index are sums over C's modes of one term each, so tv holds, for every reader
+  row and every reader k̄, the three partial sums (int64): `λ m n̂ + ī n̂ + j̄`, `λ m + ī`, `λ n + j̄` split by the modes
+  in the reader's row classes and in its K class. K6 adds two entries per element. Where consecutive k̄ of the reader are
+  consecutive bytes of W (the reader's fastest K index is the writer's j̄), K6 loads the 4 bytes of a group of a plane
+  at once: in one aligned 4-byte load when that index's extent and every other W unit are multiples of 4, else from
+  the aligned word that holds the first byte and the next aligned word (an immediate offset: no address per plane),
+  with a funnel shift (a group across the end of a run of that index takes one byte per element). Elsewhere one byte
+  per element. Any order is correct; this one is faster.
+- A group of those 4-byte loads takes its W offset, σ index and τ index from one 16-byte record (int32, region tg,
+  written by K6P) when every k̄ entry fits int32: the k̄ units are ≥ 0, so the host checks Σ (extent − 1)·unit ≤ 2^31 − 1
+  for each of the three. Neighbouring threads then read adjacent records, against three 8-byte entries 32 bytes apart
+  in tv: on an H200 at the ladder tile, 1.9 L2 sectors per request against 4.5 (Nsight Compute). Otherwise (a W plane
+  of more than 2 GB) K6 reads tv. `spec/to_pack.py` `k6_group_records` is the rule; the bytes are the same either way.
+- K6 reads W, σ, τ, tv (or tg) and ts, and writes tm and the rows it decides. W's padding columns j̄ ≥ n, and the guard wg,
+  are read only as the unused second word of an aligned Shift group (shift 0): their values reach no byte. K6X reads W, σ, τ, fA, fB, tv and tm.
+- K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
+- A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
+
+**Workspace** (§4a): the writer plan's regions (§4a, or §6b.6 with packed operands), W last, then
+
+| Region | Bytes | Contents |
+|---|---|---|
+| wg | 4 | the guard: the 4 bytes right after W's last byte (K6P zeroes them) |
+| tv | 24·(b'r' + k') | int64 (W offset, σ index, τ index) per reader row and per reader k̄ |
+| tg | 16·⌈k'/4⌉ | int32 (W offset, σ index, τ index, 0) of the first k̄ of each group of 4: K6's index where every entry fits int32 (else unused) |
+| tm | b'r' | u8 marks: rows left to K6X |
+| ts | 16 | int32 E_r, E_max, any writer flag, 0 |
+
+wg right after W, then tv, tg, tm and ts at 256-aligned offsets (b'r' and k' are the reader's rows and k). W ends on a
+multiple of 16, so wg lies in W's alignment gap and costs nothing, unless W ends on a multiple of 256 (then 256 bytes).
+K6's Shift load reads the aligned word that holds a group's first byte and the next aligned word, so up to 4 bytes
+past W's last byte: wg keeps them inside the workspace and written. **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
+partition the pack)]**
+
+**Predicted time.** `imd_perf_predict_to_pack` (host API 27, §6c.13) predicts the call from K6's load and the reader's
+rows and row length, with the 4090 table's to_pack keys. The measurements behind it follow. Measured with the prototype of K6 (one H200 at 560 W, N = 8, the ladder
+tile a 1024, b 16, c 64, d 1470, alternating with K5 + `imd_pack` after the same product in one stream): 5.87 ps saved
+per element of C on the conversion alone, 6.03 ps over the whole tile. The prototype covered b = 1, k a multiple of 64
+and r a multiple of 16, and wrote no K padding, tail or flags; the library's K6P, index vectors and K6X are not in that
+figure. Random rows of 64 elements: 0 of 20,000 undecided (model).
+Measured with the library (`bench/to_pack_tile.cu`, one RTX 4090 at 450 W, N = 8, a 256, b 8, c 64, Q 2976, mixed
+row scales, median of 20 after 10 warm-up pairs), against 45.5 to 45.9 ps per element of C for K5 + `imd_pack`:
+with d = 1472 (aligned loads) K6 takes 33.1 ps and the call saves 12.0 to 13.3 ps over the writer or the whole tile;
+with d = 1470 (shifted loads) K6 takes 35.6 ps and the call saves 9.6 to 10.7 ps. Predicted for d = 1470: K6 33.5
+to 36.5 ps, from the prototype's 35.0 ps with the same loads. With one byte per element K6 took 59.2 ps at d = 1470.
+No row was undecided.
+Then K6's shifted load read its second word at +4 (sm_90: 195.6 instructions per element against 205.1), its index
+from the group records tg, and, on the Shift load only, a launch bound of 4 blocks per SM. Measured with the library on one H200 at 560 W
+(N = 8, the ladder tile a 1024, b 16, c 64, d 1470, Q 2976, two runs; K5 + `imd_pack` 18.7 to 18.9 ps per element of
+C): K6 13.45 to 13.51 ps (14.58 to 14.67 before the three changes), the conversion saves 5.15 to 5.30 ps and the whole
+call 5.10 to 5.55 ps (3.2 to 3.9 before). The record layout alone took K6 to 14.02 to 14.09 ps (4 blocks per SM by
+its registers): the bound is what turns its fewer L2 sectors (1.9 per request against 4.5) into time. On the RTX
+4090 (a 256, b 8) K6 takes 34.3 to 34.5 ps against 35.4 to 35.6, the change small because K6 there is bound by DRAM,
+not by issue.
+
+**Python.** `spec/to_pack.py` is the bit-exact model of K6P, K6 and K6X; `spec/test_to_pack.py` checks it against the
+oracle with planted bugs (each caught); `oracle.contract_to_pack` and `oracle.output_pack_layout` are the reference.
+The front end (§6d) gets `Plan.contract_to_pack` and `host.output_pack_layout` in a later step (not yet).
+
 ## 7. What was considered and rejected
 
 | Option | Why not |
@@ -7467,3 +7803,39 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   `host.predict_pack_piece`.
 - `imd_pack_begin` is extra kernel index 24 (`kp_begin`). No change to the packed format, the key or any existing call.
 - Planned as host API 18, a number no library in `dev` ever had.
+
+## v1.26 (§6j `imd_contract_to_pack`: a product written as a reader's pack; designed 2026-12-17)
+
+- Implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26); `imd_contract_to_pack` with the macro
+  `IMD_FEATURE_CONTRACT_TO_PACK`, the kernels K6P and K6X in K5's place (every row on the exact path), and the
+  workspace rows wg, tv, tg, tm and ts after W (§4a); then K6, the fast row kernel, between them (K6X writes only the rows
+  K6 leaves). K6P, K6X and K6 are extra kernel indexes 26, 27 and 28. K6 reads its index from the group records tg
+  where every entry fits int32 (else tv), and on the Shift load is compiled for at least 4 blocks per SM (`kK6MinBlocks`). The call launches the query's
+  `kernel_launches`. Not yet: the Python front end. The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
+  format, the key, §3 or any existing call.
+- Proofs: PROOFS L8 (the fixed point z, z = 0 iff X = 0, the interval test, the element step) and R7 (X from z and two
+  residues), by hand. Certificates: `cert_to_pack_fixed`, `cert_to_pack_interval`; `cert_workspace` and
+  `cert_pack_layout` cover the new regions. Model: `spec/to_pack.py`, tested by `spec/test_to_pack.py` (with mutants) and
+  oracle test (15) (`oracle.contract_to_pack`, `oracle.output_pack_layout`). No TLA+ model: the call adds no protocol
+  between streams beyond `imd_contract`'s, and its bytes are checked against the oracle.
+- The kernel names K6P, K6 and K6X are new; "KC" stays K_c, the K-chunk length.
+
+## Host API 27 (§6j's load kind and §6c.13's prediction; issue 135)
+
+- `imd_output_pack_t` gains `load` (`IMD_OUTPUT_PACK_LOAD_BYTE` 0, `_WORD` 1, `_SHIFT` 2: the load K6 uses) and `records`
+  (1 when K6 reads its index from the group records tg). It grows from 48 to 56 bytes. The library writes the two only
+  when `struct_size` ≥ 56, and an API-26 caller sees nothing past byte 48. `spec/to_pack.py` `to_pack_load` is the rule.
+- `imd_perf_predict_to_pack`, the class `IMD_PERF_CLASS_TO_PACK` (16), the phases K6P, K6 and K6X (16 to 18;
+  `IMD_PERF_PHASE_COUNT` 19), and `imd_perf_calib_t.to_pack[16]` (3760 → 3888 bytes) with the optional keys
+  `to_pack.*`. The shipped RTX 4090 table gains them. Python: `host.predict_to_pack`, `Calibration.to_pack`.
+- No change to any existing prediction, plan, kernel or byte.
+
+## Host API 28 (§6c.1's DRAM floor; issue 135)
+
+- `imd_perf_calib_t` gains `dram_stream_bytes_per_s` and `dram_gather_ratio` (3888 → 3904 bytes) with the optional
+  format-2 keys `dram.stream_bytes_per_s` and `dram.gather_ratio`. A K5 or KL phase takes at least its DRAM bytes at the
+  stream rate; a gathered KL operand's floor is times the ratio. Without the keys, or with a v27 or smaller struct, every
+  prediction is API 27's bit for bit.
+- The shipped RTX 4090 table gains both keys (9.0e11 bytes per second, 1.34). Its K5 and KL predictions of large
+  calls change (§6c.1 "DRAM floor": fit and hold-out errors); no other table, plan, kernel or byte changes.
+- Python: `Calibration.dram`; `_PerfCalib` mirrors the new fields.

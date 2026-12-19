@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <optional>
 
 #include "analysis.hpp"
 #include "immerdink/immerdink_host.h"
@@ -71,6 +72,13 @@ static_assert(sizeof(imd_pack_layout_t) == 136, "imd_pack_layout_t v1 layout cha
 constexpr uint32_t kPackLayoutV1Size = 136;
 static_assert(sizeof(imd_piece_layout_t) == 40 && sizeof(imd_piece_t) == 32, "piece structs v1 layout changed");
 constexpr uint32_t kPieceLayoutV1Size = 40;
+
+// v1.26 (§6j): imd_output_pack_t, and the scope of imd_contract_to_pack.
+static_assert(offsetof(imd_output_pack_t, load) == 48, "imd_output_pack_t v1 layout changed");
+constexpr uint32_t kOutputPackV1Size = 48;
+// host API 27: load and records appended (56 bytes)
+static_assert(sizeof(imd_output_pack_t) == 56, "imd_output_pack_t v27 layout changed");
+constexpr int64_t kToPackKernels = 3;                   // K6P, K6, K6X in K5's place
 
 using imd::detail::analyze_with;
 using imd::detail::PackLowered;
@@ -333,6 +341,34 @@ imd_status_t imd_pack_layout(const imd_pack_desc_t* desc, imd_pack_layout_t* out
   return static_cast<imd_status_t>(r.status);
 }
 
+// DESIGN §6j (spec/oracle.py output_pack_layout): the plan's checks (as imd_lowering_packed),
+// the reader's (imd_pack_layout), then the reasons in their order. One hook snapshot for all.
+imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B,
+                                    const imd_tensor_t* C, const imd_options_t* options,
+                                    const imd_packing_t* packing, const imd_pack_desc_t* reader,
+                                    imd_output_pack_t* out) {
+  if (reader == nullptr || out == nullptr || out->struct_size < kOutputPackV1Size)
+    return IMD_STATUS_INVALID_VALUE;
+  imd_output_pack_t r;
+  std::memset(&r, 0, sizeof r);
+  r.struct_size = out->struct_size;
+  r.status = guarded([&] {
+    imd::detail::OutputPackPlan keep;
+    return imd::detail::output_pack_query(A, B, C, options, packing, *reader,
+                                          imd::detail::k_align_sel(), &r, &keep);
+  });
+  if (r.status != IMD_STATUS_SUCCESS) {  // fields after reason: SUCCESS only
+    const int32_t reason = r.reason;
+    const imd_status_t st = static_cast<imd_status_t>(r.status);
+    std::memset(&r, 0, sizeof r);
+    r.struct_size = out->struct_size, r.status = st, r.reason = reason;
+  }
+  // The fields of a version are written whole or not at all: an API-26 caller (48 bytes, or any
+  // size below 56) gets 48.
+  std::memcpy(out, &r, out->struct_size >= sizeof r ? sizeof r : kOutputPackV1Size);
+  return static_cast<imd_status_t>(r.status);
+}
+
 imd_status_t imd_pack_desc_for(const imd_tensor_t* A, const imd_tensor_t* B,
                                const imd_tensor_t* C, const imd_options_t* options,
                                int32_t operand, imd_pack_desc_t* out, int32_t* labels,
@@ -342,6 +378,60 @@ imd_status_t imd_pack_desc_for(const imd_tensor_t* A, const imd_tensor_t* B,
 }
 
 }  // extern "C"
+
+imd_status_t imd::detail::output_pack_query(const imd_tensor_t* A, const imd_tensor_t* B,
+                                            const imd_tensor_t* C, const imd_options_t* options,
+                                            const imd_packing_t* packing,
+                                            const imd_pack_desc_t& reader, const KAlignSel& sel,
+                                            imd_output_pack_t* out, OutputPackPlan* keep) {
+  imd_output_pack_t& r = *out;
+  Analysis& an = keep->an;
+  if (const imd_status_t st = analyze_with(A, B, C, options, sel, packing, &an);
+      st != IMD_STATUS_SUCCESS)
+    return st;
+  ExecPlan& e = keep->e;
+  if (const imd_status_t st = imd::detail::plan_data(an, &e); st != IMD_STATUS_SUCCESS)
+    return st;  // §3.2 RN acceptance
+  PackLowered& pl = keep->pl;
+  if (const imd_status_t st = imd::detail::pack_lower(reader, sel, &pl); st != IMD_STATUS_SUCCESS)
+    return st;
+  // The reasons (§6j, in this order): the plan's resolved options and k (pack.cpp).
+  r.reason = imd::detail::output_pack_reason(an.options, e.k, *C, *reader.tensor, pl);
+  if (r.reason != IMD_OUTPUT_PACK_OK) return IMD_STATUS_NOT_SUPPORTED;
+  // The workspace: the plan's layout (packed regions omitted), then wg, tv, tg, tm, ts. An empty
+  // output has none (the writer's total is 0 and so is b r k of the reader).
+  const int64_t rows = pl.b * pl.r;  // b r k = C's element count: no overflow
+  const std::optional<imd::detail::ToPackLayout> tp =
+      imd::detail::to_pack_layout(an.layout, rows, pl.k);
+  if (!tp) return IMD_STATUS_INVALID_VALUE;  // §4a: a size past uint64
+  // Launches: the plan's at the reference device, K5 (and k5_nan, §6b.12) replaced by K6P,
+  // K6 and K6X. An empty output launches nothing.
+  int64_t launches = 0;
+  if (e.path != imd::detail::Path::kNoop) {
+    const int64_t k4 = imd::detail::plan_k4_counts(e, imd::detail::production_launch_limits()).launches;
+    const int64_t plan = imd::detail::plan_launches(
+        e, imd::detail::fused_path(e),
+        imd::detail::fused_large(e, IMD_TABLE_SM89, imd::detail::kK4ReferenceSms),
+        an.options.vec_mode == IMD_VEC_RESIDENT, k4);
+    const int64_t k5 = e.packed != 0 ? 2 : 1;
+    launches = plan - k5 + kToPackKernels > INT32_MAX ? INT32_MAX : plan - k5 + kToPackKernels;
+  }
+  r.kernel_launches = static_cast<int32_t>(launches);
+  r.pack_bytes = pl.layout.total;
+  r.ws_bytes = tp->total;
+  r.rows = rows;
+  r.row_length = pl.k;
+  // Host API 27: K6's load and index layout, by the launch's own rule (pack.cpp), from the index
+  // vectors' descriptor. An empty output launches no K6: both 0.
+  if (rows > 0 && pl.k > 0) {
+    imd::detail::VecDesc tv;
+    if (!imd::detail::to_pack_vectors(an.lowered, e, *C, *reader.tensor, pl, &tv))
+      return IMD_STATUS_INVALID_VALUE;  // unreachable (MODES)
+    r.load = imd::detail::to_pack_load(tv).load;
+    r.records = r.load != IMD_OUTPUT_PACK_LOAD_BYTE && imd::detail::to_pack_group_records_fit(tv) ? 1 : 0;
+  }
+  return IMD_STATUS_SUCCESS;
+}
 
 imd_status_t imd::detail::pack_desc_for(const imd_tensor_t* A, const imd_tensor_t* B,
                                         const imd_tensor_t* C, const imd_options_t* options,

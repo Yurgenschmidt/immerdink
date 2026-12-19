@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include <cuda_runtime_api.h>
@@ -84,6 +85,21 @@ ByteInterval bytes_at(const void* p, uint64_t n) {
   r.lo = static_cast<i128>(reinterpret_cast<uintptr_t>(p));
   r.hi = r.lo + static_cast<i128>(n);
   return r;
+}
+
+// §6b.5 step 1 of imd_contract_packed (and imd_contract_to_pack): the operands against the plan's
+// slots. role[x]: the post-swap role of the caller's operand x. An in-line slot takes no packed
+// operand; a packed slot needs a handle with the slot's key (a host-only compare of O(rank) words).
+imd_status_t slot_check(const imd_plan_st* plan, const imd_operand_t* const op[2], int role[2]) {
+  for (int x = 0; x < 2; ++x) {
+    role[x] = (x == 0) != plan->exec.swapped ? 0 : 1;
+    if (plan->slot_key[x].empty()) {
+      if (op[x]->packed != nullptr || op[x]->pack != nullptr) return IMD_STATUS_PACK_MISMATCH;
+    } else if (op[x]->pack == nullptr || op[x]->pack->pl.key != plan->slot_key[x]) {
+      return IMD_STATUS_PACK_MISMATCH;
+    }
+  }
+  return IMD_STATUS_SUCCESS;
 }
 
 }  // namespace
@@ -476,14 +492,7 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
   const imd::detail::ExecPlan& e = plan->exec;
   const imd_operand_t* op[2] = {A, B};
   int role[2];  // post-swap role of the caller's operand x
-  for (int x = 0; x < 2; ++x) {
-    role[x] = (x == 0) != e.swapped ? 0 : 1;
-    if (plan->slot_key[x].empty()) {  // in-line slot: no packed operand may be passed
-      if (op[x]->packed != nullptr || op[x]->pack != nullptr) return IMD_STATUS_PACK_MISMATCH;
-    } else if (op[x]->pack == nullptr || op[x]->pack->pl.key != plan->slot_key[x]) {
-      return IMD_STATUS_PACK_MISMATCH;  // host-only compare of O(rank) words
-    }
-  }
+  if (const imd_status_t st = slot_check(plan, op, role); st != IMD_STATUS_SUCCESS) return st;
   // §6 null rule with `data`; a packed slot's buffer whenever it is read. §6b.12: a packed
   // operand of an EMULATE plan may come without its FP64 data (flagged outputs are then NaN).
   // Only the mode and the slot decide that. No such plan takes the native kernel: a pack has k != 1.
@@ -526,6 +535,76 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
     if (!plan->slot_key[x].empty()) packed[role[x]] = op[x]->packed;
   try {
     return imd::detail::enqueue_contract(e, alpha, gA, gB, beta, C, ws, stream, packed);
+  } catch (...) {
+    return IMD_STATUS_CUDA_ERROR;
+  }
+}
+
+// DESIGN §6j: the plan's product written as the pack of `reader`, the bytes of imd_contract
+// (alpha = 1, beta = 0) followed by imd_pack(reader). Checks in §6j's order, then the front half
+// of imd_contract and K6P / K6X (contract.cu enqueue_contract_to_pack).
+imd_status_t imd_contract_to_pack(imd_plan_t plan, const imd_operand_t* A, const imd_operand_t* B,
+                                  imd_pack_t reader, void* packed, size_t packed_bytes, void* ws,
+                                  size_t ws_bytes, cudaStream_t stream) {
+  if (plan == nullptr || A == nullptr || B == nullptr || reader == nullptr)
+    return IMD_STATUS_INVALID_VALUE;
+  try {
+    const imd::detail::ExecPlan& e = plan->exec;
+    const imd_operand_t* op[2] = {A, B};
+    int role[2];
+    if (const imd_status_t st = slot_check(plan, op, role); st != IMD_STATUS_SUCCESS) return st;
+    // The reasons (libimmerdink_host, the query's rule).
+    const TensorCopy& rt = reader->tensor;
+    const imd_tensor_t Xd{static_cast<int32_t>(rt.label.size()), rt.extent.data(), rt.stride.data(), rt.label.data()};
+    const imd_tensor_t Cd{static_cast<int32_t>(plan->C.label.size()), plan->C.extent.data(),
+                          plan->C.stride.data(), plan->C.label.data()};
+    const imd::detail::PackLowered& pl = reader->pl;
+    if (imd::detail::output_pack_reason(plan->options, e.k, Cd, Xd, pl) != IMD_OUTPUT_PACK_OK)
+      return IMD_STATUS_NOT_SUPPORTED;
+    const int64_t rows = pl.b * pl.r;
+    const std::optional<imd::detail::ToPackLayout> tp =
+        imd::detail::to_pack_layout(e.layout, rows, pl.k);
+    if (!tp) return IMD_STATUS_INVALID_VALUE;
+    const uint64_t need = pl.layout.total, need_ws = tp->total;
+    // The null rule: an in-line operand's data (k >= 2: it is read), a packed one's buffer.
+    for (int x = 0; x < 2; ++x) {
+      if (plan->slot_key[x].empty() ? op[x]->data == nullptr
+                                    : e.pack_bytes[role[x]] > 0 && op[x]->packed == nullptr)
+        return IMD_STATUS_INVALID_VALUE;
+    }
+    if ((need > 0 && packed == nullptr) || (need_ws > 0 && ws == nullptr)) return IMD_STATUS_INVALID_VALUE;
+    if (need == 0) return IMD_STATUS_SUCCESS;  // an empty output: nothing touched
+    // ALIASING: the pack against every input byte range and the workspace; the workspace
+    // against the inputs. The inputs may overlap each other (all are only read).
+    const ByteInterval iP = bytes_at(packed, need), iW = bytes_at(ws, need_ws);
+    ByteInterval in[4] = {byte_interval(plan->A, A->data), byte_interval(plan->B, B->data), {}, {}};
+    for (int x = 0; x < 2; ++x)
+      if (!plan->slot_key[x].empty()) in[2 + x] = bytes_at(op[x]->packed, e.pack_bytes[role[x]]);
+    if (overlap(iP, iW)) return IMD_STATUS_ALIASING;
+    for (const ByteInterval& b : in)
+      if (overlap(iP, b) || overlap(iW, b)) return IMD_STATUS_ALIASING;
+    if (!aligned(A->data, 8) || !aligned(B->data, 8) || !aligned(A->packed, c::kRegionAlign) ||
+        !aligned(B->packed, c::kRegionAlign) || !aligned(packed, c::kRegionAlign) ||
+        !aligned(ws, c::kRegionAlign))
+      return IMD_STATUS_MISALIGNED;
+    if (packed_bytes < need || ws_bytes < need_ws) return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+    for (int x = 0; x < 2; ++x)
+      if (op[x]->packed != nullptr && op[x]->packed_bytes < e.pack_bytes[role[x]])
+        return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+    // The index vectors' descriptor: the reader's rows (its R labels, then its L labels) and its
+    // k-bar (K labels), each label with the writer's units of the C mode at its position.
+    imd::detail::VecDesc tv;
+    if (!imd::detail::to_pack_vectors(plan->lowered, e, Cd, Xd, pl, &tv))
+      return IMD_STATUS_INVALID_VALUE;  // unreachable (MODES)
+    const double* gA = e.swapped ? B->data : A->data;
+    const double* gB = e.swapped ? A->data : B->data;
+    const void* pin[2] = {nullptr, nullptr};  // by post-swap role
+    for (int x = 0; x < 2; ++x)
+      if (!plan->slot_key[x].empty()) pin[role[x]] = op[x]->packed;
+    return imd::detail::enqueue_contract_to_pack(e, gA, gB, pin, reader->exec, pl.layout, tv, *tp,
+                                                 packed, ws, stream);
+  } catch (const std::bad_alloc&) {
+    return IMD_STATUS_ALLOC_FAILED;
   } catch (...) {
     return IMD_STATUS_CUDA_ERROR;
   }

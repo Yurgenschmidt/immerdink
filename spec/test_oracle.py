@@ -51,6 +51,10 @@ What is checked (numbers refer to the oracle task list, sections to DESIGN.md):
       repeats, piece-buffer layouts, a buffer of junk) == pack() byte for byte, each piece
       writing only its own rows; contraction without the FP64 data == the in-line bits except
       NaN where a side is flagged; missing pieces NaN with and without the data; refusals.
+  (15) imd_contract_to_pack (§6j, v1.26): the oracle is pack(contract_tensor(A, B, C, 1, 0, N), pd); spec/to_pack.py's
+      kernels (index vectors, K6P, K6, K6X) give its every byte over random contractions, readers, packed writer
+      operands (flags 1 and 2, with and without the FP64 data) and the hook that marks every row; the refusals of
+      imd_output_pack_layout in their order, and the plan's and the reader's statuses passing through.
   NB residue-group size g cannot influence the oracle's result by construction (each plane
   is computed independently from the same quantized operands); g-independence of the real
   buffer schedule is the Pipeline spec's job. The g loop in (3) only checks plumbing.
@@ -2706,6 +2710,174 @@ def test_pieces():
     RESULTS["pieces"] = st
 
 
+# ---------------------------------------------------------------------------------------
+# (15) imd_contract_to_pack (DESIGN §6j, v1.26)
+# ---------------------------------------------------------------------------------------
+
+def reader_desc(rng, C, N, labels=None):
+    """A reader's pack descriptor of C: C's extents and strides, its own labels (matched by position), a random split of
+    the modes into contracted, batch and row classes (at least one contracted mode of extent > 1), AUTO or GIVEN."""
+    xl = labels or [100 + p for p in range(len(C.label))]
+    big = [x for x, e in zip(xl, C.extent) if e > 1]
+    if not big:
+        return None
+    K = [x for x in xl if rng.random() < .5 and x in big] or [rng.choice(big)]
+    rest = [x for x in xl if x not in K]
+    L = [x for x in rest if rng.random() < .25]
+    R = [x for x in rest if x not in L]
+    rng.shuffle(K), rng.shuffle(L), rng.shuffle(R)
+    auto = rng.random() < .5
+    return o.PackDesc(o.Desc(C.extent, C.stride, xl), N, "RN", o.ORDER_AUTO if auto else o.ORDER_GIVEN, K, L,
+                      None if auto else R)
+
+
+def test_to_pack():
+    """(15) §6j imd_contract_to_pack: the oracle is pack(contract_tensor(A, B, C, 1, 0, N), pd). spec/to_pack.py's
+    kernels (index vectors, K6P, K6, K6X) give its bytes for random contractions (swapped roles, batches, diagonals,
+    extent-1 modes), readers (any class split and order, AUTO and GIVEN, formats 1 and 2), packed writer operands (flags
+    1 and 2, with and without the FP64 data, which is never needed), Inf and NaN, and the hook that marks every row; the
+    output buffer starts poisoned. Then the refusals of imd_output_pack_layout, in their order, and the statuses that
+    pass through."""
+    import to_pack as tp
+    rng = random.Random(15)
+    st = {"cases": 0, "swapped": 0, "batch": 0, "packed": 0, "nodata_same": 0, "flag2": 0, "fmt2": 0, "hook": 0,
+          "flagged": 0}
+    paths = {}
+
+    def check(TA, TB, Cd, pd, N, packs=None, hook=False):
+        tr = {}
+        want = o.contract_to_pack(TA, TB, Cd, pd, N, packs=packs, trace=tr)
+        pv = o.pack_lower(pd)
+        if pv.pack_bytes:
+            ws = tp.ws_from_trace(tr, N, iter(lambda: rng.randrange(256), None))
+            got = tp.contract_to_pack(tr["view"], Cd.label, pv, pd.tensor.label, ws, rng.choice((1, 8, 64, 256)),
+                                      hook, paths)
+            assert bytes(got) == bytes(want), ("to_pack bytes", N, [i for i, (x, y) in enumerate(zip(got, want)) if x != y][:5])
+            st["swapped"] += tr["view"].swapped
+            st["batch"] += tr["view"].b > 1
+            st["fmt2"] += pv.format == o.PACK_FORMAT_A64
+            st["flagged"] += any(any(bt["fA"]) or any(bt["fB"]) for bt in tr["batches"])
+        return want
+
+    for it in range(400):
+        A, B, C = rand_desc_triple(rng)
+        try:
+            v = o.lower(A, B, C)
+        except (o.InvalidValue, o.NotSupported):
+            continue
+        if v.k < 2:
+            continue
+        N = rng.choice((2, 3, 4, 5, 6, 7, 8))
+        pd = reader_desc(rng, C, N)
+        if pd is None:
+            continue
+        bad = 0.1 if rng.random() < .3 else 0.0
+        TA, TB = tensor_for(A, rng, bad), tensor_for(B, rng, bad)
+        hook = rng.random() < .15
+        try:
+            want = check(TA, TB, C, pd, N, hook=hook)
+        except o.NotSupported:            # kappa >= T at N = 2, or the reader's K empty after lowering
+            continue
+        st["cases"] += 1
+        st["hook"] += hook
+        # packed writer operands: the same bytes, with the data and without; a flag 2 row gives flag 1 rows
+        packs, nodata, two = [None, None], [TA, TB], False
+        for x, (Xd, Tx) in enumerate(((A, TA), (B, TB))):
+            if rng.random() < .5:
+                continue
+            pdx = o.pack_desc_for(A, B, C, o.EMULATE, x, N)
+            try:
+                pvx = o.pack_lower(pdx)
+            except o.NotSupported:
+                continue
+            if any(lab not in Xd.label for lab in v.order["K"]):
+                continue                  # a partner-only K label: PACK_MISMATCH (test (10))
+            data = bytearray(o.pack(Tx, pdx))
+            if pvx.pack_bytes and rng.random() < .5:
+                data[pvx.regs["flag"][0] + rng.randrange(pvx.b * pvx.r)] = o.FLAG_NEVER_PACKED
+                st["flag2"] += 1
+                two = True
+            packs[x] = o.PackedOperand(pdx, data)
+            nodata[x] = o.Tensor(None, 0, Xd)
+        if packs != [None, None]:
+            p1 = check(TA, TB, C, pd, N, tuple(packs))
+            p2 = check(nodata[0], nodata[1], C, pd, N, tuple(packs))
+            assert p1 == p2, "the FP64 data of a packed writer operand changes the bytes"
+            st["packed"] += 1
+            st["nodata_same"] += 1
+            if not two:
+                assert p1 == want, "packed writer operands change the bytes"
+
+    # a large reader row: K = (c, d) of 130 elements (format 2), rows (a, b)
+    Xd = o.Desc([2, 13, 9], [117, 9, 1], [0, 1, 4])
+    Yd = o.Desc([3, 10, 9], [90, 9, 1], [2, 3, 4])
+    Cd = o.Desc([2, 13, 3, 10], [390, 30, 10, 1], [0, 1, 2, 3])
+    for N in (2, 5, 8):
+        pd = o.PackDesc(o.Desc(Cd.extent, Cd.stride, [7, 8, 9, 6]), N, "RN", o.ORDER_GIVEN, [8, 6], [], [9, 7])
+        check(tensor_for(Xd, rng), tensor_for(Yd, rng), Cd, pd, N)
+    # refusals (imd_output_pack_layout), in their order, and statuses that pass through
+    pd8 = o.PackDesc(o.Desc(Cd.extent, Cd.stride, [7, 8, 9, 6]), 8, "RN", o.ORDER_GIVEN, [8, 6], [], [9, 7])
+
+    def reason(A=Xd, B=Yd, C=Cd, mode=o.EMULATE, pd=pd8, N=8, rnd="RN"):
+        return o.output_pack_layout(A, B, C, mode, pd, N, rnd)[0]
+
+    def with_desc(pd, **kw):
+        d = dict(tensor=pd.tensor, N=pd.N, rounding=pd.rounding, order=pd.order, contracted=pd.contracted,
+                 batch=pd.batch, rows=pd.rows)
+        d.update(kw)
+        return o.PackDesc(d["tensor"], d["N"], d["rounding"], d["order"], d["contracted"], d["batch"], d["rows"])
+    assert reason() == o.OUT_PACK_OK
+    assert reason(N=9, pd=with_desc(pd8, N=9)) == o.OUT_PACK_MODULI
+    assert reason(pd=with_desc(pd8, N=7)) == o.OUT_PACK_MODULI
+    assert reason(rnd="TRUNC", pd=with_desc(pd8, rounding="TRUNC")) == o.OUT_PACK_ROUNDING
+    assert reason(pd=with_desc(pd8, rounding="TRUNC")) == o.OUT_PACK_ROUNDING
+    assert reason(rnd="TRUNC", N=9, pd=with_desc(pd8, N=9)) == o.OUT_PACK_MODULI         # MODULI before ROUNDING
+    assert reason(mode=o.DIRECT) == o.OUT_PACK_NO_W
+    assert reason(mode=o.DIRECT, rnd="TRUNC", pd=with_desc(pd8, rounding="TRUNC")) == o.OUT_PACK_ROUNDING
+    k1 = (o.Desc([2, 13, 1], [13, 1, 1], [0, 1, 4]), o.Desc([3, 10, 1], [10, 1, 1], [2, 3, 4]))   # K empty
+    k0 = (o.Desc([2, 13, 0], [13, 1, 1], [0, 1, 4]), o.Desc([3, 10, 0], [10, 1, 1], [2, 3, 4]))   # k = 0
+    assert reason(*k1) == o.OUT_PACK_NO_W and reason(*k0) == o.OUT_PACK_NO_W
+    moved = o.Desc(Cd.extent, [390, 30, 1, 3], [7, 8, 9, 6])
+    assert reason(pd=with_desc(pd8, tensor=moved)) == o.OUT_PACK_MODES                    # another stride
+    swapped = o.Desc([13, 2, 3, 10], [30, 390, 10, 1], [8, 7, 9, 6])
+    assert reason(pd=with_desc(pd8, tensor=swapped)) == o.OUT_PACK_MODES                  # modes not in C's order
+    Y2, C2 = o.Desc([2, 10, 9], [90, 9, 1], [2, 3, 4]), o.Desc([2, 13, 2, 10], [260, 20, 10, 1], [0, 1, 2, 3])
+    diag = o.Desc(C2.extent, C2.stride, [7, 8, 7, 6])                                     # a label used twice
+    assert reason(Xd, Y2, C2, pd=o.PackDesc(diag, 8, "RN", o.ORDER_GIVEN, [8, 6], [], [7])) == o.OUT_PACK_MODES
+    big = o.Desc([1, 4097, 1, 4097], [4097 * 4097, 4097, 4097, 1], [0, 1, 2, 3])
+    pdb = o.PackDesc(o.Desc(big.extent, big.stride, [7, 8, 9, 6]), 8, "RN", o.ORDER_GIVEN, [8, 6], [], [9, 7])
+    Xb, Yb = o.Desc([1, 4097, 9], [9 * 4097, 9, 1], [0, 1, 4]), o.Desc([1, 4097, 9], [9 * 4097, 9, 1], [2, 3, 4])
+    assert reason(Xb, Yb, big, pd=pdb) == o.OUT_PACK_ROW_LENGTH
+    try:                                                                                   # the refusal is raised
+        o.contract_to_pack(tensor_for(Xb, rng), tensor_for(Yb, rng), big, pdb, 8)
+        raise AssertionError("ROW_LENGTH accepted")
+    except o.ToPackRefused as e:
+        assert e.reason == o.OUT_PACK_ROW_LENGTH
+    for f in (lambda: reason(o.Desc([2, 13, 40000], [520000, 40000, 1], [0, 1, 4]),        # kappa >= T (N = 2): the plan's
+                             o.Desc([3, 10, 40000], [400000, 40000, 1], [2, 3, 4]), N=2, pd=with_desc(pd8, N=2)),
+              lambda: reason(pd=o.PackDesc(pd8.tensor, 8, "RN", o.ORDER_GIVEN, [], [], [9, 7, 8, 6]))):  # K empty: the reader's
+        try:
+            f()
+            raise AssertionError("accepted")
+        except o.NotSupported as e:
+            assert not isinstance(e, o.ToPackRefused)
+    pk7 = o.PackedOperand(o.pack_desc_for(Xd, Yd, Cd, o.EMULATE, 0, 7), b"")             # the plan's PACK_MISMATCH
+    try:
+        o.output_pack_layout(Xd, Yd, Cd, o.EMULATE, pd8, 8, "RN", (pk7.desc, None))
+        raise AssertionError("mismatched pack accepted")
+    except o.PackMismatch:
+        pass
+    e0 = o.Desc([2, 0, 3, 10], [0, 30, 10, 1], [0, 1, 2, 3])                               # an empty output: nothing
+    pde = o.PackDesc(o.Desc(e0.extent, e0.stride, [7, 8, 9, 6]), 8, "RN", o.ORDER_GIVEN, [8, 6], [], [9, 7])
+    Xe = o.Desc([2, 0, 9], [0, 9, 1], [0, 1, 4])
+    assert reason(Xe, Yd, e0, pd=pde) == o.OUT_PACK_OK
+    assert o.contract_to_pack(tensor_for(Xe, rng), tensor_for(Yd, rng), e0, pde, 8) == bytearray()
+    assert st["cases"] > 100 and min(st["swapped"], st["batch"], st["packed"], st["flag2"], st["hook"], st["flagged"]) > 5 \
+        and st["fmt2"] >= 3 and paths.get("rows K6", 0) > 100 and paths.get("rows K6X", 0) > 100, (st, paths)
+    st.update(paths)
+    RESULTS["to_pack"] = st
+
+
 def main():
     t0 = time.time()
     for name, fn in (("primitives+negatives", test_primitives),
@@ -2719,14 +2891,15 @@ def main():
                      ("k alignment (11, v1.13 §4b)", test_k_align),
                      ("K-weights (12, NOTES-C1)", test_kweights),
                      ("K-segments (13, NOTES-C1)", test_segments),
-                     ("pieces (14, issue 82)", test_pieces)):
+                     ("pieces (14, issue 82)", test_pieces),
+                     ("to pack (15, §6j)", test_to_pack)):
         t1 = time.time()
         fn()
         print(f"PASS  {name:24s} {time.time() - t1:7.1f}s", flush=True)
     hi, hi_rn, lo = sigma_extremes()
     print()
     print("moduli source:", o.MODULI_SOURCE)
-    for key in ("tensor", "packed", "pieces", "k_align", "kweights", "segments", "params_crosscheck", "fma_checked", "crt_L128_N17_overflows", "neg_rn_without_kappa",
+    for key in ("tensor", "packed", "pieces", "to_pack", "k_align", "kweights", "segments", "params_crosscheck", "fma_checked", "crt_L128_N17_overflows", "neg_rn_without_kappa",
                 "rn_boundary_N2_k32041", "sweep_runs", "determinism_runs"):
         print(f"{key}: {RESULTS[key]}")
     print(f"bound tightness: max |emul-exact|/l1-bound = {BOUND_STATS['l1_max_ratio']:.3f}; "

@@ -1235,4 +1235,59 @@ inline constexpr F64Crt kF64Crt = {
     /* thr */ {0.0, 0.0, 0x1.fdfffffff0100p+14, 0x1.f805fffff03fdp+22, 0x1.ee2de1fff08e9p+30, 0x1.dcce450df1198p+38, 0x1.c0de2f021ff90p+46, 0x1.a30f6de2fbd98p+54, 0x1.7d690b039738fp+62, 0x1.552ef6da3645fp+70, 0x1.2e88a4e37e200p+78, 0x1.078907a22addep+86, 0x1.bec64ef0ecac3p+93, 0x1.703d73109311ep+101, 0x1.1e3fc471e252fp+109, 0x1.b88e24574653ap+116, 0x1.4c232965cc051p+124, 0x1.ef9c77c5e66f8p+131, 0.0, 0.0, 0.0},
 };
 
+// v1.26 §6j (to_pack_constants, cert_to_pack_fixed, cert_to_pack_interval): imd_contract_to_pack's K6. Per N
+// (rows below kNMin are 0): the fixed-point weights w_l = round(2^64 q_l / p_l) (z = sum_l w_l W_l mod 2^64,
+// PROOFS L8a) and B = b_num / b_den, the bound |e| <= B of z's error (Ahat >= B sqrt(k) 2^-64, computed on the host).
+inline constexpr int kToPackNMax = 8;
+inline constexpr int64_t kToPackKMax = 16777216;
+inline constexpr int kToPackEtaExp = -35;   // eta = 2^-35
+inline constexpr int kToPackDCap = 400;           // d = min(E - E_r, 400)
+inline constexpr int kToPackELo = -960;          // K6 only if every E lies in [ELo, EHi]
+inline constexpr int kToPackEHi = 1022;
+inline constexpr int kToPackSMinExp = -700;       // pass 1 decides only if s > 2^-700
+inline constexpr int kToPackTClamp = 100;        // t = sigma' - E clamped to [-100, 100]
+inline constexpr int kToPackDepthMax = 65600;   // depth of K6's sum of squares
+struct ToPack {
+  uint64_t w[kToPackNMax + 1][kToPackNMax];
+  uint64_t b_num[kToPackNMax + 1];
+  uint64_t b_den[kToPackNMax + 1];
+};
+inline constexpr ToPack kToPack = {
+    /* w */ {
+      {
+      0ull, 0ull, 0ull, 0ull,
+      0ull, 0ull, 0ull, 0ull},  // N = 0
+      {
+      0ull, 0ull, 0ull, 0ull,
+      0ull, 0ull, 0ull, 0ull},  // N = 1
+      {
+      18374686479671623680ull, 72340172838076673ull, 0ull, 0ull,
+      0ull, 0ull, 0ull, 0ull},  // N = 2
+      {
+      12321848580485677056ull, 9187201950435737471ull, 15384438733409942257ull, 0ull,
+      0ull, 0ull, 0ull, 0ull},  // N = 3
+      {
+      1224979098644774912ull, 2314885530818453536ull, 1531152670149804680ull, 13375726778546368104ull,
+      0ull, 0ull, 0ull, 0ull},  // N = 4
+      {
+      3963167672086036480ull, 18157383382357244924ull, 8968179925163141695ull, 5879440342218183782ull,
+      18372060899322063553ull, 0ull, 0ull, 0ull},  // N = 5
+      {
+      12033618204333965312ull, 10561665234359194259ull, 3864337691330459429ull, 17858800039487733238ull,
+      15384733923822541024ull, 14083821201504387956ull, 0ull, 0ull},  // N = 6
+      {
+      14483576401623515136ull, 15480796987348408023ull, 14217846222819614882ull, 12346824718658185942ull,
+      2688594277949570276ull, 11404833472957357638ull, 3164504213481554880ull, 0ull},  // N = 7
+      {
+      16212958658533785600ull, 6004234345560363859ull, 13124165744141182968ull, 11611894675880912969ull,
+      5078455858349188299ull, 10103610861948800055ull, 2547039976704666123ull, 9104616173719306592ull},  // N = 8
+    },
+    /* b_num */ {
+      0ull, 0ull, 254ull, 32258ull, 26208ull,
+      509921806546ull, 922132974082ull, 2011707458ull, 1077711592814ull},
+    /* b_den */ {
+      0ull, 0ull, 255ull, 255ull, 253ull,
+      3999736455ull, 3810025635ull, 15419085ull, 3810025635ull},
+};
+
 }  // namespace imd::constants

@@ -1554,7 +1554,9 @@ def suite_perf_v115(cal):
         raise Fail("v10 view of the shipped calibration differs from its folded view")
     # its predictions = the unscaled form with e_byte = byte + byte_f (a file without the key);
     # read with byte_f = 0 although the poisoned tail is beyond its size
-    ex_fold = dict(ex)
+    # (a v10-sized struct has no v27 tail: none of the to_pack.* keys, DESIGN §6c.13; nor the
+    # v28 one: none of the dram.* keys, §6c.1 "DRAM floor")
+    ex_fold = {k: v for k, v in ex.items() if not k.startswith(("to_pack.", "dram."))}
     ex_fold.update({"power.byte_pj": 100.0 + 235.5, "power.byte_f_pj": 0.0})
     # v1.17 review (§6c.3): a v7..v11-sized struct reads L_hit = warm.l2_bytes when pack.dram > 0
     if cal.params["pack.dram"] > 0:
@@ -1639,6 +1641,7 @@ def suite_perf_v117(cal):
     params = dict(cal.params, **{"kf.elem": 0.0, "pack.dram": 0.0})
     extra = dict(cal.extra, **{"warm.pack_l2_bytes": 0.0})
     extra.update({kk: 0.0 for kk in V118_KEYS})  # v1.18: the v11 view has none of them
+    extra = {k: v for k, v in extra.items() if not k.startswith(("to_pack.", "dram."))}  # nor v27 or v28 keys
     base = host.Calibration.from_values(cal.meta, params, extra=extra)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in keys):
@@ -1725,7 +1728,7 @@ def suite_perf_v117(cal):
     # v1.18 keys): its v11 view predicts as the full calibration
     if cal.params["pack.dram"] > 0:
         c117 = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-            {kk: 0.0 for kk in V118_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
+            {kk: 0.0 for kk in V118_KEYS + V28_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
         t117 = c117.format().encode()
         st, v11e, _ = _sized_calib("imd_perf_calib_parse_ex", V11_CALIB_SIZE, t117, len(t117))
         if st != 0 or preds(host.Calibration(v11e, host.load())) != preds(c117):
@@ -1737,7 +1740,7 @@ def suite_perf_v117(cal):
     if st != 0:
         raise Fail("v11 view (default)")
     deg = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-        {kk: 0.0 for kk in V118_KEYS},
+        {kk: 0.0 for kk in V118_KEYS + V28_KEYS},
         **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"] if cal.params["pack.dram"] > 0 else 0.0})))
     if preds(host.Calibration(v11d, host.load())) != preds(deg):
         raise Fail("the shipped calibration's v11 view is not the documented degraded view")
@@ -1748,6 +1751,7 @@ def suite_perf_v117(cal):
 V118_KEYS = ("power.clock_boost_mhz", "power.act_w", "power.act_gap_us", "power.dram_pj",
              "warm.call_ns", "warm.clean_byte", "warm.pack_l2_planes")
 V12_CALIB_SIZE = 3688  # sizeof(imd_perf_calib_t) of host API 12
+V28_KEYS = ("dram.stream_bytes_per_s", "dram.gather_ratio")  # host API 28 (§6c.1 "DRAM floor")
 
 
 def suite_perf_v118(cal):
@@ -1769,7 +1773,8 @@ def suite_perf_v118(cal):
                 for cc in caches]
 
     # (1) the base: the shipped calibration without the seven keys (an API-12 calibration)
-    extra0 = dict(cal.extra, **{kk: 0.0 for kk in V118_KEYS})
+    extra0 = dict({k: v for k, v in cal.extra.items() if not k.startswith(("to_pack.", "dram."))},  # nor v27 or v28
+                  **{kk: 0.0 for kk in V118_KEYS})
     base = host.Calibration.from_values(cal.meta, cal.params, extra=extra0)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in V118_KEYS):
@@ -2160,6 +2165,94 @@ def suite_perf_v120(cal):
     return count
 
 
+def suite_perf_v28(cal):
+    """Host API 28 (DESIGN §6c.1 "DRAM floor"): dram.stream_bytes_per_s and dram.gather_ratio.
+    Optional keys (absent: the v27 predictions bit for bit); a K5 or KL phase takes the max of its
+    linear time and its DRAM bytes at the stream rate (at a fixed clock, BURST: in SUSTAINED a
+    longer phase lowers the power and so moves the clock of the others); a gathered KL operand's floor x the ratio;
+    a v27-sized struct has no floor; grammar."""
+    n = 0
+    text = cal.format()
+    ship_dram = cal.extra
+    if ship_dram.get("dram.stream_bytes_per_s") != 9e11 or ship_dram.get("dram.gather_ratio") != 1.34:
+        raise Fail(f"shipped dram.* keys: {cal.dram}")
+    lines = text.splitlines(True)
+    nofloor = host.Calibration.parse("".join(l for l in lines if not l.startswith("dram.")))
+    noratio = host.Calibration.parse("".join(l for l in lines if not l.startswith("dram.gather_ratio")))
+    if nofloor.dram or host.Calibration.parse(nofloor.format()).format() != nofloor.format():
+        raise Fail("a calibration without dram.* keys")
+    stream = 9e11
+    l2 = cal.meta["l2_bytes"]
+    L = cal.extra["warm.l2_bytes"]
+    res4 = cal.extra["kernel.kl4"][0]
+    sms = cal.meta["sm_count"]
+    # the ladder tile's writer and its reader's pack (bench/sweep_to_pack_calib.txt): Shift and Byte
+    ext = dict(a=256, b=8, c=64, d=1470, Q=2976, i=48, j=48)
+    for reader, gathered in (("ijcd,abcd->ijab", False), ("ijdc,abcd->ijab", True)):
+        rd = host.pack_desc_for(reader, ext, operand=1, N=8)
+        p, p0, pr = (host.predict_pack(rd, calib=c, regime="BURST") for c in (None, nofloor, noratio))
+        kl, kl0, klr = (q.phase("pack KL") for q in (p, p0, pr))
+        if kl.x != kl0.x:
+            raise Fail("dram.* keys changed the pack KL features")
+        # spec: KL4 rows of one tile each (k_hat > 4096), resident res4 per SM
+        rows, k_hat = 256 * 8, 64 * 1470
+        F = min(rows, sms * res4) * k_hat * (8 + 8)
+        h = min(1.0, L / F)
+        floor = (kl.x[1] + (1 - h) * kl.x[3]) / stream
+        want = max(kl0.time_s, floor * (1.34 if gathered else 1.0))
+        if not close(kl.time_s, want) or not close(klr.time_s, max(kl0.time_s, floor)):
+            raise Fail(f"pack KL ({reader}): {kl.time_s} / {klr.time_s}, want {want} / {max(kl0.time_s, floor)}")
+        if not kl.time_s > kl0.time_s:
+            raise Fail(f"pack KL ({reader}): the floor does not bind on the ladder tile")
+        for q, q0 in zip(p.phases, p0.phases):
+            if q.name != "pack KL" and q.name != "call" and q != q0:
+                raise Fail(f"dram.* keys changed the pack phase {q.name}")
+        n += 3
+    # K5 of the writer: x1 minus the planes left in L2 (here x4 > 0: min(planes, l2) = l2)
+    w, w0 = (host.predict("acQ,bdQ->abcd", ext, N=8, calib=c, regime="BURST") for c in (None, nofloor))
+    k5, k50 = w.phase("K5 crt"), w0.phase("K5 crt")
+    if not (k5.x[4] > 0) or not close(k5.time_s, max(k50.time_s, (k5.x[1] - l2) / stream)) or \
+            not k5.time_s > k50.time_s:
+        raise Fail(f"K5 floor: {k5.time_s}, without {k50.time_s}, x {k5.x}")
+    for q, q0 in zip(w.phases, w0.phases):
+        if q.name not in ("K5 crt", "KL A", "KL B", "call") and q != q0:
+            raise Fail(f"dram.* keys changed the phase {q.name}")
+        if q.name in ("K5 crt", "KL A", "KL B") and not q.time_s >= q0.time_s:
+            raise Fail(f"the floor lowered {q.name}")
+    n += 2
+    # a small call is not DRAM-bound: no phase moves
+    for spec, e2 in (("ik,jk->ij", dict(i=256, j=256, k=256)), ("kjbc,kiac->abij", dict(a=24, b=20, c=16, i=12, j=10, k=8))):
+        if host.predict(spec, e2, N=8).phases != host.predict(spec, e2, N=8, calib=nofloor).phases:
+            raise Fail(f"the floor moved the small call {spec}")
+        n += 1
+    # a v27-sized struct (3888 bytes) has no floor: it predicts as the file without the keys
+    small = host._PerfCalib.from_buffer_copy(bytes(cal._raw))
+    small.struct_size = 3888
+    c27 = host.Calibration(small, host.load())
+    if host.predict("acQ,bdQ->abcd", ext, N=8, calib=c27, regime="BURST").phases != w0.phases:
+        raise Fail("a v27-sized calibration has a floor")
+    n += 1
+    # grammar: >= 0; the ratio 0 or >= 1; format 2 only; once
+    v6 = host.Calibration.load(os.path.join(ROOT, "tests/data/perf_calib_v6_format1.calib"))
+    base = nofloor.format()
+    for t, key in ((base + "dram.stream_bytes_per_s = -1\n", "dram.stream_bytes_per_s"),
+                   (base + "dram.stream_bytes_per_s = x\n", "dram.stream_bytes_per_s"),
+                   (base + "dram.gather_ratio = 0.5\n", "dram.gather_ratio"),
+                   (base + "dram.gather_ratio = -1\n", "dram.gather_ratio"),
+                   (text + "dram.gather_ratio = 2\n", "dram.gather_ratio"),
+                   (v6.format() + "dram.stream_bytes_per_s = 9e11\n", "dram.stream_bytes_per_s")):
+        try:
+            host.Calibration.parse(t)
+            raise Fail(f"accepted {key}: {t.splitlines()[-1]}")
+        except host.CalibrationError as e:
+            if e.key != key:
+                raise Fail(f"{key}: error on {e.key} ({e.reason})")
+        n += 1
+    if host.Calibration.parse(base + "dram.gather_ratio = 0\n").dram:
+        raise Fail("dram.gather_ratio = 0 is not absent")
+    return n + 1
+
+
 def suite_perf_v119(cal):
     """DESIGN v1.19 §6c.9 (host API 13, no struct growth): the optional key warm.kl_drop, the
     share of the REPEAT / WARM saving that KL reads do not get (stored in the last parameter
@@ -2486,7 +2579,7 @@ def suite_perf_sm90(cal):
     keys = [f"sm90.{n}" for n in host.PERF_SM90_PARAMS] + ["sm90.kernels", "band.sm90"]
     if [L.imd_perf_param_name(15, j) for j in range(6)] != \
             [n.encode() for n in host.PERF_SM90_PARAMS] + [None] or \
-            [L.imd_perf_class_name(i) for i in range(12, 17)] != [b"hw_pack", b"hw_gemm", None, b"sm90", None]:
+            [L.imd_perf_class_name(i) for i in range(12, 18)] != [b"hw_pack", b"hw_gemm", None, b"sm90", b"to_pack", None]:
         raise Fail("names of the sm90 class")
     lines = text.splitlines(keepends=True)
     for key in keys:
@@ -3054,6 +3147,10 @@ def suite_perf(args):
         print(f"  ok  sm90 class and H200 table: {n_sm90} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
     n_v120 = suite_perf_v120(cal)  # DESIGN v1.20 §6c.10 (kl.chain)
+    n_v28 = suite_perf_v28(cal)  # host API 28, DESIGN §6c.1 "DRAM floor"
+    if args.verbose:
+        print(f"  ok  host API 28: {n_v28} checks (dram.* optional, K5 / KL floor vs spec, gathered "
+              f"ratio, v27-sized struct, grammar)")
     if args.verbose:
         print(f"  ok  v1.20: {n_v120} checks (kl.chain optional, grammar, bit-identical at 0, "
               f"max form vs spec, only chain-bound KL phases change, monotone scans)")
