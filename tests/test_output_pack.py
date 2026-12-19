@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""imd_output_pack_layout (DESIGN §6j, host API 26) against the spec. CPU only.
+"""imd_output_pack_layout (DESIGN §6j, host API 26 and 27) against the spec. CPU only.
 
     python3 tests/test_output_pack.py --host-lib build/libimmerdink_host.so
 
@@ -8,7 +8,9 @@
   - On random contractions, packings and readers: status and reason == oracle.output_pack_layout;
     on SUCCESS pack_bytes == imd_pack_layout(reader).pack_bytes, ws_bytes ==
     params.to_pack_workspace, rows and row_length == the reader's b r and k, and kernel_launches
-    == imd_lowering_packed's with K5 (and k5_nan) replaced by three kernels.
+    == imd_lowering_packed's with K5 (and k5_nan) replaced by three kernels, and (host API 27)
+    load and records == spec/to_pack.py to_pack_load, each load seen in packed and in-line plans.
+  - An API-26 caller (struct_size 48 to 55): nothing written past byte 48.
   - The worked example of params.cert_workspace (§6j part) and the argument checks.
 """
 
@@ -24,15 +26,21 @@ sys.path.insert(0, os.path.join(ROOT, "spec"))
 sys.path.insert(0, os.path.join(ROOT, "python"))
 import oracle  # noqa: E402
 import params  # noqa: E402
+import to_pack  # noqa: E402  (spec/to_pack.py)
 from immerdink import host  # noqa: E402
 
 REASONS = ["OK", "NO_W", "MODULI", "ROUNDING", "MODES", "ROW_LENGTH"]
 
 
-class OutputPack(C.Structure):   # imd_output_pack_t (host API 26)
+class OutputPack(C.Structure):   # imd_output_pack_t (host API 27; 26: the first 48 bytes)
     _fields_ = [("struct_size", C.c_uint32), ("status", C.c_int32), ("reason", C.c_int32),
                 ("kernel_launches", C.c_int32), ("pack_bytes", C.c_uint64),
-                ("ws_bytes", C.c_uint64), ("rows", C.c_int64), ("row_length", C.c_int64)]
+                ("ws_bytes", C.c_uint64), ("rows", C.c_int64), ("row_length", C.c_int64),
+                ("load", C.c_int32), ("records", C.c_int32)]
+
+
+assert C.sizeof(OutputPack) == 56 and OutputPack.load.offset == 48
+LOADS = to_pack.LOADS
 
 
 class Fail(Exception):
@@ -40,7 +48,8 @@ class Fail(Exception):
 
 
 def query(lib, descs, N, g, rnd, mode, vec, packing, reader, size=None):
-    """The C call: (status, reason, kernel_launches, pack_bytes, ws_bytes, rows, row_length)."""
+    """The C call: (status, reason, kernel_launches, pack_bytes, ws_bytes, rows, row_length, load,
+    records)."""
     call = host._Call(host._operands(descs, None, None), N, g, rnd, mode, vec, packing)
     rd = host._PackArg(reader)
     out = OutputPack(C.sizeof(OutputPack) if size is None else size)
@@ -49,7 +58,7 @@ def query(lib, descs, N, g, rnd, mode, vec, packing, reader, size=None):
     if out.status != st and (size is None or size >= 48):
         raise Fail(f"status {st} but out.status {out.status}")
     return (host.STATUS[st], REASONS[out.reason], out.kernel_launches, out.pack_bytes,
-            out.ws_bytes, out.rows, out.row_length)
+            out.ws_bytes, out.rows, out.row_length, LOADS[out.load], out.records)
 
 
 def oracle_pack(p):
@@ -68,13 +77,13 @@ def expect(descs, N, g, rnd, mode, vec, packing, reader):
         reason, v, pv = oracle.output_pack_layout(A, B, Cd, omode, oracle_pack(reader), N, rnd,
                                                   packs=packs)
     except oracle.InvalidValue:
-        return ("INVALID_VALUE", "OK", 0, 0, 0, 0, 0)
+        return ("INVALID_VALUE", "OK", 0, 0, 0, 0, 0, "byte", 0)
     except oracle.PackMismatch:
-        return ("PACK_MISMATCH", "OK", 0, 0, 0, 0, 0)
+        return ("PACK_MISMATCH", "OK", 0, 0, 0, 0, 0, "byte", 0)
     except oracle.NotSupported:
-        return ("NOT_SUPPORTED", "OK", 0, 0, 0, 0, 0)
+        return ("NOT_SUPPORTED", "OK", 0, 0, 0, 0, 0, "byte", 0)
     if reason != oracle.OUT_PACK_OK:
-        return ("NOT_SUPPORTED", REASONS[reason], 0, 0, 0, 0, 0)
+        return ("NOT_SUPPORTED", REASONS[reason], 0, 0, 0, 0, 0, "byte", 0)
     roles = ()
     if any(p is not None for p in packs):
         roles = oracle.lower_packed(A, B, Cd, omode, packs, N, rnd, build_vec=False)[1]["packed_roles"]
@@ -89,7 +98,8 @@ def expect(descs, N, g, rnd, mode, vec, packing, reader):
     if v.b * v.m * v.n:
         lw = host.lowering(descs, N=N, g=g, rounding=rnd, mode=mode, vec_mode=vec, packing=packing)
         launches = lw.kernel_launches - (2 if roles else 1) + 3
-    return ("SUCCESS", "OK", launches, pack_bytes, ws, rows, k_r)
+    load, records = to_pack.to_pack_load(v, list(Cd.label), pv, list(reader.tensor.label))
+    return ("SUCCESS", "OK", launches, pack_bytes, ws, rows, k_r, LOADS[load], int(records))
 
 
 def dense(ext, perm, sign):
@@ -177,6 +187,9 @@ def check(lib, case, what, seen):
     key = got[1] if got[1] != "OK" else got[0] if got[0] != "SUCCESS" else \
         ("SUCCESS empty" if got[3] == 0 else "SUCCESS packed" if case[6] else "SUCCESS")
     seen[key] = seen.get(key, 0) + 1
+    if got[0] == "SUCCESS" and got[3] > 0:
+        key = f"load {got[7]}{' packed' if case[6] else ''}"
+        seen[key] = seen.get(key, 0) + 1
     return got
 
 
@@ -207,14 +220,14 @@ def fixed_cases(lib):
 
     # The worked example: 51 reader rows of 33 (K = j); writer W at 8448, wg 28032, tv 28160, tg 30208, total 30976.
     got = run(base + (rd(),), "SUCCESS", "OK", "worked example")
-    if got[3:] != (host.pack_layout(rd()).pack_bytes, 30976, 51, 33):
+    if got[3:] != (host.pack_layout(rd()).pack_bytes, 30976, 51, 33, "shift", 1):
         raise Fail(f"worked example: {got}")
     # ... with both operands packed (post-swap A and B): 24320 for 99 rows of 17 (K = i).
     pk = tuple(host.pack_desc_for(descs, operand=x, N=8, g=2, rounding="RN", mode="EMULATE",
                                   vec_mode="GENERATE") for x in (0, 1))
     got = run((descs, 8, 2, "RN", "EMULATE", "GENERATE", pk, rd(K=(1,))), "SUCCESS", "OK",
               "worked example, packed")
-    if got[4:] != (24320, 99, 17):
+    if got[4:7] != (24320, 99, 17):
         raise Fail(f"worked example, packed: {got}")
     lw = host.lowering(descs, N=8, g=2, rounding="RN", mode="EMULATE", vec_mode="GENERATE")
     if got[2] != host.lowering(descs, N=8, g=2, packing=pk).kernel_launches - 2 + 3 or \
@@ -285,8 +298,22 @@ def fixed_cases(lib):
     Be = ((5, 0, 3), (0, 3, 1), (3, 2, 4))
     got = run(((A, Be, Ce), 8, 2, "RN", "EMULATE", "GENERATE", None,
                host.PackSpec(host.Desc(*Ce), 8, "RN", "AUTO", (1,), ())), "SUCCESS", "OK", "empty output")
-    if got[2:] != (0, 0, 0, 0, 17):
+    if got[2:] != (0, 0, 0, 0, 17, "byte", 0):
         raise Fail(f"empty output: {got}")
+
+    # Host API 27: K6's load, one case each (C[i, j] = sum_k A[i, k] B[k, j], j C's fastest mode).
+    def gemm(mi, nj, k=5):
+        return (((mi, k), (k, 1), (1, 3)), ((k, nj), (nj, 1), (3, 2)), ((mi, nj), (nj, 1), (1, 2)))
+
+    for mn, K, want, what in (((7, 8), (2,), ("word", 1), "word: K = j of 8, rows 16 bytes apart"),
+                                  ((7, 6), (2,), ("shift", 1), "shift: K = j of 6 (d mod 4 = 2)"),
+                                  ((7, 8), (1,), ("byte", 0), "byte: K = i, not the writer's fastest mode"),
+                                  ((7, 6), (2, 1), ("shift", 1), "shift: K = (j, i), groups across runs of j")):
+        g3 = gemm(*mn)
+        got = run((g3, 8, 0, "RN", "EMULATE", "GENERATE", None,
+                   host.PackSpec(host.Desc(*g3[2]), 8, "RN", "AUTO", K, ())), "SUCCESS", "OK", what)
+        if got[7:] != want:
+            raise Fail(f"{what}: {got[7:]}")
 
     # HWGEMM: no residues (the oracle has no HWGEMM; the expected answer is §6j's).
     for N, want in ((8, "NO_W"), (9, "MODULI")):
@@ -307,6 +334,12 @@ def fixed_cases(lib):
     if lib.imd_output_pack_layout(*call.args(), None, C.byref(rarg.d), C.byref(small)) != 1 or \
             small.status != -5:
         raise Fail("struct_size 47")
+    for size in (48, 52, 55):           # an API-26 caller: the 48 bytes of 26, nothing past them
+        old = OutputPack(size)
+        old.load, old.records = -7, -9
+        if lib.imd_output_pack_layout(*call.args(), None, C.byref(rarg.d), C.byref(old)) != 0 or \
+                old.ws_bytes != 30976 or (old.load, old.records) != (-7, -9) or old.struct_size != size:
+            raise Fail(f"struct_size {size}: load {old.load}, records {old.records}, ws {old.ws_bytes}")
 
     class Bigger(C.Structure):
         _fields_ = [("o", OutputPack), ("later", C.c_uint64)]
@@ -314,8 +347,8 @@ def fixed_cases(lib):
     bg.o.struct_size, bg.later = C.sizeof(Bigger), 77
     if lib.imd_output_pack_layout(*call.args(), None, C.byref(rarg.d), C.byref(bg)) != 0 or \
             bg.later != 77 or bg.o.ws_bytes != 30976 or bg.o.struct_size != C.sizeof(Bigger):
-        raise Fail("a larger struct: the library writes its own 48 bytes only")
-    if lib.imd_host_api_version() != 26:
+        raise Fail("a larger struct: the library writes its own 56 bytes only")
+    if lib.imd_host_api_version() != 27:
         raise Fail(f"host API {lib.imd_host_api_version()}")
     return n + 5
 
@@ -339,7 +372,7 @@ def main():
         check(lib, case, f"random[{n}]", seen)
         n += 1
     need = {"SUCCESS", "SUCCESS packed", "SUCCESS empty", "MODULI", "ROUNDING", "NO_W", "MODES",
-            "NOT_SUPPORTED"}
+            "NOT_SUPPORTED"} | {f"load {x}{p}" for x in LOADS for p in ("", " packed")}
     if need - set(seen):
         raise Fail(f"random cases: none of {sorted(need - set(seen))}; seen {seen}")
     print(f"imd_output_pack_layout: {n_fixed} fixed cases and {n} random ones == spec "

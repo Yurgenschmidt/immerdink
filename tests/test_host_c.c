@@ -339,13 +339,21 @@ int main(void) {
     memset(&rl, 0, sizeof rl);
     rl.struct_size = sizeof rl;
     CHECK(imd_pack_layout(&rd, &rl) == IMD_STATUS_SUCCESS);
-    CHECK(sizeof(imd_output_pack_t) == 48 && IMD_HOST_API_VERSION >= 26);
+    CHECK(sizeof(imd_output_pack_t) == 56 && offsetof(imd_output_pack_t, load) == 48 &&
+          IMD_HOST_API_VERSION >= 27);
     memset(&op, 0xA5, sizeof op);
     op.o.struct_size = sizeof op; /* a later caller: the fields this library knows, no more */
     CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_SUCCESS);
     CHECK(op.o.status == 0 && op.o.reason == IMD_OUTPUT_PACK_OK && op.o.ws_bytes == 30976 &&
           op.o.pack_bytes == rl.pack_bytes && op.o.rows == 51 && op.o.row_length == 33 &&
           op.o.kernel_launches > 0 && op.later == 0xA5A5A5A5A5A5A5A5u);
+    /* host API 27: K = j, the writer's fastest output mode, of 33 (not a multiple of 4): the
+     * shifted load, with the group records */
+    CHECK(op.o.load == IMD_OUTPUT_PACK_LOAD_SHIFT && op.o.records == 1);
+    op.o.struct_size = 48, op.o.load = -7, op.o.records = -9; /* an API-26 caller: 48 bytes */
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_SUCCESS &&
+          op.o.ws_bytes == 30976 && op.o.load == -7 && op.o.records == -9);
+    op.o.struct_size = sizeof op;
     CHECK(imd_output_pack_layout(&A, &B, &C, &opt, NULL, &rd, &op.o) == IMD_STATUS_NOT_SUPPORTED &&
           op.o.reason == IMD_OUTPUT_PACK_MODULI && op.o.ws_bytes == 0); /* N = 9 */
     op.o.struct_size = 47, op.o.rows = 7;

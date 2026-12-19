@@ -74,8 +74,10 @@ static_assert(sizeof(imd_piece_layout_t) == 40 && sizeof(imd_piece_t) == 32, "pi
 constexpr uint32_t kPieceLayoutV1Size = 40;
 
 // v1.26 (§6j): imd_output_pack_t, and the scope of imd_contract_to_pack.
-static_assert(sizeof(imd_output_pack_t) == 48, "imd_output_pack_t v1 layout changed");
+static_assert(offsetof(imd_output_pack_t, load) == 48, "imd_output_pack_t v1 layout changed");
 constexpr uint32_t kOutputPackV1Size = 48;
+// host API 27: load and records appended (56 bytes)
+static_assert(sizeof(imd_output_pack_t) == 56, "imd_output_pack_t v27 layout changed");
 constexpr int64_t kToPackKernels = 3;                   // K6P, K6, K6X in K5's place
 
 using imd::detail::analyze_with;
@@ -388,9 +390,20 @@ imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B
     r.ws_bytes = tp->total;
     r.rows = rows;
     r.row_length = pl.k;
+    // Host API 27: K6's load and index layout, by the launch's own rule (pack.cpp), from the index
+    // vectors' descriptor. An empty output launches no K6: both 0.
+    if (rows > 0 && pl.k > 0) {
+      imd::detail::VecDesc tv;
+      if (!imd::detail::to_pack_vectors(an.lowered, e, *C, *reader->tensor, pl, &tv))
+        return IMD_STATUS_INVALID_VALUE;  // unreachable (MODES)
+      r.load = imd::detail::to_pack_load(tv).load;
+      r.records = r.load != IMD_OUTPUT_PACK_LOAD_BYTE && imd::detail::to_pack_group_records_fit(tv) ? 1 : 0;
+    }
     return IMD_STATUS_SUCCESS;
   });
-  std::memcpy(out, &r, std::min<size_t>(out->struct_size, sizeof r));
+  // The fields of a version are written whole or not at all: an API-26 caller (48 bytes, or any
+  // size below 56) gets 48.
+  std::memcpy(out, &r, out->struct_size >= sizeof r ? sizeof r : kOutputPackV1Size);
   return static_cast<imd_status_t>(r.status);
 }
 

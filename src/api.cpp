@@ -102,63 +102,6 @@ imd_status_t slot_check(const imd_plan_st* plan, const imd_operand_t* const op[2
   return IMD_STATUS_SUCCESS;
 }
 
-// DESIGN §6j "How it runs": the descriptor of the index vectors tv for K6P's generator. Class 0
-// (I) holds the reader's row modes, its R labels then its L labels (row q = lambda r + rho, each
-// class first fastest), class 2 (K) its k-bar modes. A reader label at position p is C's mode p;
-// one step of it adds, by the writer's post-swap class of that mode and its radix there (the
-// product of the extents before it in the class's order):
-//   I: (radix n_hat, radix, 0)   J: (radix, 0, radix)   L: (radix m n_hat, radix m, radix n)
-// to (W offset, sigma index, tau index). False if a label is in no writer class (not reached:
-// every C mode of extent >= 2 is in I, J or L, and MODES makes the reader's tensor C).
-bool to_pack_vectors(const imd_plan_st& plan, const TensorCopy& X, const imd::detail::PackLowered& pl,
-                     imd::detail::VecDesc* out) {
-  using imd::detail::LabelClass;
-  const imd::detail::ExecPlan& e = plan.exec;
-  const imd::detail::Lowered& lw = plan.lowered;
-  const auto mode_of = [&](int32_t label, imd::detail::VecMode* vm) {
-    size_t p = 0;
-    while (p < X.label.size() && X.label[p] != label) ++p;
-    if (p == X.label.size()) return false;
-    vm->extent = X.extent[p];
-    const int32_t c_label = plan.C.label[p];
-    for (const LabelClass g : {LabelClass::I, LabelClass::J, LabelClass::L}) {
-      int64_t radix = 1;
-      for (const int32_t l : lw.order[static_cast<int>(g)]) {
-        if (l == c_label) {
-          const int64_t u[3][3] = {{radix * e.n_hat, radix, 0},
-                                   {radix, 0, radix},
-                                   {radix * e.m * e.n_hat, radix * e.m, radix * e.n}};
-          const int row = g == LabelClass::I ? 0 : g == LabelClass::J ? 1 : 2;
-          for (int t = 0; t < 3; ++t) vm->stride[t] = u[row][t];
-          return true;
-        }
-        radix *= imd::detail::find_label(lw, l)->extent;
-      }
-    }
-    return false;
-  };
-  using imd::detail::kPackK;
-  using imd::detail::kPackL;
-  using imd::detail::kPackR;
-  const std::vector<int32_t>* cls[2][2] = {{&pl.order[kPackR], &pl.order[kPackL]},
-                                           {&pl.order[kPackK], nullptr}};
-  const int at[2] = {static_cast<int>(LabelClass::I), static_cast<int>(LabelClass::K)};
-  for (int c = 0; c < 4; ++c) out->first[c] = out->count[c] = 0;
-  for (int v = 0; v < 2; ++v) {
-    out->first[at[v]] = static_cast<int32_t>(out->modes.size());
-    for (const std::vector<int32_t>* list : cls[v]) {
-      if (list == nullptr) continue;
-      for (const int32_t label : *list) {
-        imd::detail::VecMode vm;
-        if (!mode_of(label, &vm)) return false;
-        out->modes.push_back(vm);
-      }
-    }
-    out->count[at[v]] = static_cast<int32_t>(out->modes.size()) - out->first[at[v]];
-  }
-  return true;
-}
-
 }  // namespace
 
 // For src/test_hooks.cpp (same library, not exported): the plan's execution data.
@@ -651,7 +594,8 @@ imd_status_t imd_contract_to_pack(imd_plan_t plan, const imd_operand_t* A, const
     // The index vectors' descriptor: the reader's rows (its R labels, then its L labels) and its
     // k-bar (K labels), each label with the writer's units of the C mode at its position.
     imd::detail::VecDesc tv;
-    if (!to_pack_vectors(*plan, rt, pl, &tv)) return IMD_STATUS_INVALID_VALUE;  // unreachable (MODES)
+    if (!imd::detail::to_pack_vectors(plan->lowered, e, Cd, Xd, pl, &tv))
+      return IMD_STATUS_INVALID_VALUE;  // unreachable (MODES)
     const double* gA = e.swapped ? B->data : A->data;
     const double* gB = e.swapped ? A->data : B->data;
     const void* pin[2] = {nullptr, nullptr};  // by post-swap role

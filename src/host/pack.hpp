@@ -141,6 +141,33 @@ IMD_HOST_INTERNAL bool to_pack_doubles(int N, int64_t k, double* rho, double* ah
 struct VecDesc;
 IMD_HOST_INTERNAL bool to_pack_group_records_fit(const VecDesc& tv);
 
+// DESIGN §6j "How it runs": the descriptor of the index vectors tv for K6P's generator. Class 0
+// (I) holds the reader's row modes, its R labels then its L labels (row q = lambda r + rho, each
+// class first fastest), class 2 (K) its k-bar modes. A reader label at position p is C's mode p;
+// one step of it adds, by the writer's post-swap class of that mode and its radix there (the
+// product of the extents before it in the class's order):
+//   I: (radix n_hat, radix, 0)   J: (radix, 0, radix)   L: (radix m n_hat, radix m, radix n)
+// to (W offset, sigma index, tau index). lw and e: the writer's lowering and plan data; C its
+// output, X the reader's tensor (MODES: mode p of X is mode p of C), pl the reader's lowering.
+// False if a label is in no writer class (not reached: every C mode of extent >= 2 is in I, J or
+// L, and MODES makes the reader's tensor C). imd_output_pack_layout and imd_contract_to_pack
+// build it with this one function.
+struct ExecPlan;
+struct Lowered;
+IMD_HOST_INTERNAL bool to_pack_vectors(const Lowered& lw, const ExecPlan& e, const imd_tensor_t& C,
+                                       const imd_tensor_t& X, const PackLowered& pl, VecDesc* out);
+
+// Host API 27 (§6j): K6's load (IMD_OUTPUT_PACK_LOAD_*) for the index vectors' descriptor tv, and
+// run = the extent of the reader's fastest K mode on the WORD and SHIFT loads (0 on BYTE). SHIFT
+// when that mode has units (1, 0, 1), i.e. it is the writer's fastest output mode; WORD when
+// moreover its extent and the W unit of every other mode of tv are multiples of 4; BYTE
+// otherwise. The query reports it and the launch uses it.
+struct ToPackLoad {
+  int32_t load = IMD_OUTPUT_PACK_LOAD_BYTE;
+  int64_t run = 0;
+};
+IMD_HOST_INTERNAL ToPackLoad to_pack_load(const VecDesc& tv);
+
 // A pack as a plan sees it (imd_pack_t's copy, or a host query's descriptor): the labels of
 // the pack's X by mode position (they map onto the plan's X by position) and its lowering.
 struct PackSource {

@@ -290,13 +290,12 @@ def _radix(order, ext):
     return out
 
 
-def index_vectors(view, c_labels, pv, x_labels):
-    """The tv region (§6j): for every reader row q = lambda' r + rho' and every reader k-bar, the (W offset, sigma
-    index, tau index) part of that index set. Mode p of the reader's tensor is mode p of C (same extent and stride);
-    each C mode is in one post-swap writer class (I, J or L; none if of extent 1) and one reader class (R, L or K), so
-    each of the three numbers is a sum over modes of digit x unit:
-        I: (radix n_hat, radix, 0)    J: (radix, 0, radix)    L: (radix m n_hat, radix m, radix n)
-    (W plane offset lambda m n_hat + i n_hat + j, sigma index lambda m + i, tau index lambda n + j)."""
+LOAD_BYTE, LOAD_WORD, LOAD_SHIFT = 0, 1, 2   # IMD_OUTPUT_PACK_LOAD_* (host API 27)
+LOADS = ("byte", "word", "shift")
+
+
+def _units(view):
+    """Per writer label: its (W offset, sigma index, tau index) unit (the table of index_vectors)."""
     m, n = view.m, view.n
     nh = -(-n // 16) * 16
     unit = {}
@@ -304,6 +303,43 @@ def index_vectors(view, c_labels, pv, x_labels):
         rad = _radix(view.order[g], view.ext)
         for lab, r in rad.items():
             unit[lab] = {"I": (r * nh, r, 0), "J": (r, 0, r), "L": (r * m * nh, r * m, r * n)}[g]
+    return unit
+
+
+def to_pack_load(view, c_labels, pv, x_labels):
+    """K6's load and index layout (§6j, host API 27: imd_output_pack_t load and records), by the library's rule on the
+    reader's modes (each with the units of index_vectors): SHIFT when the reader's fastest K mode has units (1, 0, 1)
+    (it is the writer's fastest output mode, so a group inside one of its runs is 4 consecutive bytes of each plane);
+    WORD when moreover its extent and the W unit of every other reader mode (rows and K) are multiples of 4 (every group
+    is in a run and 4-byte aligned); BYTE otherwise. records: K6 reads the group records tg, on the WORD and SHIFT
+    loads when k6_group_records holds. Returns (load, records); (LOAD_BYTE, False) for an empty output. The bytes
+    written are the same whatever the load."""
+    if pv.b * pv.r * pv.k == 0:
+        return LOAD_BYTE, False
+    unit = _units(view)
+    to_c = dict(zip(x_labels, c_labels))
+    u = {lab: unit.get(to_c[lab], (0, 0, 0)) for c in "RLK" for lab in pv.order[c]}
+    K = pv.order["K"]
+    load = LOAD_BYTE
+    if K and u[K[0]] == (1, 0, 1):
+        aligned = pv.ext[K[0]] % 4 == 0 and all(u[lab][0] % 4 == 0 for lab in u if lab != K[0])
+        load = LOAD_WORD if aligned else LOAD_SHIFT
+    if load == LOAD_BYTE:
+        return load, False
+    # k6_group_records on the K vectors, from the units: each entry is a sum of digit x unit with every unit >= 0, so
+    # the largest one is the sum of (extent - 1) x unit (tests compare it with k6_group_records itself)
+    top = [sum((pv.ext[lab] - 1) * u[lab][t] for lab in K) for t in range(3)]
+    return load, all(u[lab][t] >= 0 for lab in K for t in range(3)) and max(top) <= 2**31 - 1
+
+
+def index_vectors(view, c_labels, pv, x_labels):
+    """The tv region (§6j): for every reader row q = lambda' r + rho' and every reader k-bar, the (W offset, sigma
+    index, tau index) part of that index set. Mode p of the reader's tensor is mode p of C (same extent and stride);
+    each C mode is in one post-swap writer class (I, J or L; none if of extent 1) and one reader class (R, L or K), so
+    each of the three numbers is a sum over modes of digit x unit:
+        I: (radix n_hat, radix, 0)    J: (radix, 0, radix)    L: (radix m n_hat, radix m, radix n)
+    (W plane offset lambda m n_hat + i n_hat + j, sigma index lambda m + i, tau index lambda n + j)."""
+    unit = _units(view)
     to_c = dict(zip(x_labels, c_labels))
 
     def vectors(order):

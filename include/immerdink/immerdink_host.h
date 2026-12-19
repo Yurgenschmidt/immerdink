@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 26 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 27 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -100,7 +100,10 @@ extern "C" {
                                       imd_output_pack_t, imd_output_pack_layout,
                                       IMD_OUTPUT_PACK_*, and in immerdink.h imd_contract_to_pack
                                       with IMD_FEATURE_CONTRACT_TO_PACK. A version of 26 does
-                                      not mean that 20-23's features exist */
+                                      not mean that 20-23's features exist;
+                                  27: 26 plus load and records in imd_output_pack_t
+                                      (IMD_OUTPUT_PACK_LOAD_*). A version of 27 does not mean
+                                      that 20-23's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -528,6 +531,15 @@ enum { IMD_OUTPUT_PACK_OK = 0,
        IMD_OUTPUT_PACK_MODES = 4,      /* the reader's tensor is not C: another rank, another extent
                                           or stride at some position, or a label used twice         */
        IMD_OUTPUT_PACK_ROW_LENGTH = 5  /* the reader's k > 2^24                                      */ };
+/* Host API 27: how K6 loads a group of 4 consecutive k-bar of a reader row from the W planes
+ * (imd_output_pack_t.load). When the reader's fastest K mode is the writer's fastest output mode
+ * (W unit 1, tau unit 1, sigma unit 0), a group inside one run of that mode is 4 consecutive
+ * bytes of each plane: SHIFT. WORD when moreover that mode's extent and every other W unit of the
+ * reader's modes are multiples of 4, so every group is in a run and 4-byte aligned. BYTE
+ * otherwise. The bytes written are the same on every load; only the speed differs (§6j). */
+enum { IMD_OUTPUT_PACK_LOAD_BYTE = 0,   /* one byte load per element and plane                */
+       IMD_OUTPUT_PACK_LOAD_WORD = 1,   /* one aligned 4-byte load per group and plane         */
+       IMD_OUTPUT_PACK_LOAD_SHIFT = 2   /* two aligned words and a funnel shift per group      */ };
 typedef struct {
   uint32_t struct_size;      /* in: sizeof(imd_output_pack_t) as the caller compiled it          */
   int32_t  status, reason;   /* as returned; reason IMD_OUTPUT_PACK_* (OK unless NOT_SUPPORTED
@@ -540,13 +552,21 @@ typedef struct {
                                 tg 16 ceil(row_length / 4), tm rows and ts 16 bytes at 256-aligned
                                 offsets; 0 for an empty output                                   */
   int64_t  rows, row_length; /* the reader's b r and k                                           */
+  /* ---- host API 27 (56 bytes); written only when struct_size >= 56 ---- */
+  int32_t  load;             /* IMD_OUTPUT_PACK_LOAD_*: K6's load, the rule imd_contract_to_pack
+                                launches with                                                     */
+  int32_t  records;          /* 1: K6 reads one 16-byte group record (tg) per group, which it does
+                                on the WORD and SHIFT loads when every k-bar's W offset, sigma
+                                index and tau index fits int32; 0: it reads the int64 vectors tv */
 } imd_output_pack_t;
 /* Needs no GPU. Statuses, in this order: reader or out NULL, or out->struct_size below 48 ->
  * INVALID_VALUE (out not written); the plan's own checks (imd_lowering_packed's statuses, the
  * §3.2 RN acceptance included; packing NULL: both operands in-line); imd_pack_layout(reader)'s
  * status; then NOT_SUPPORTED with the first reason of MODULI, ROUNDING, NO_W, MODES, ROW_LENGTH;
- * else SUCCESS (reason OK). An empty output is SUCCESS with pack_bytes = ws_bytes = 0. Fields
- * after reason are valid on SUCCESS only (0 otherwise). */
+ * else SUCCESS (reason OK). An empty output is SUCCESS with pack_bytes = ws_bytes = 0 (and load =
+ * records = 0). Fields after reason are valid on SUCCESS only (0 otherwise). The library writes
+ * min(struct_size, sizeof(imd_output_pack_t)) bytes: an API-26 caller (48) never gets load or
+ * records. */
 IMD_API imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B,
                                             const imd_tensor_t* C, const imd_options_t* options,
                                             const imd_packing_t* packing,
