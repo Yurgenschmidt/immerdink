@@ -151,7 +151,24 @@ constexpr bool kClockBound[IMD_PERF_CLASS_COUNT][kP] = {
 const char* const kPhaseNames[IMD_PERF_PHASE_COUNT] = {
     "K0 vec", "KF fused", "KL A", "KL B", "K2 pack A", "K3 pack B", "K4 gemm", "K5 crt",
     "DIRECT", "K5 beta-only", "call", "pack prep", "pack KL", "HWGEMM pack A", "HWGEMM pack B",
-    "HWGEMM gemm"};
+    "HWGEMM gemm", "K6 prep", "K6", "K6X"};  // v27 (§6c.13): imd_perf_predict_to_pack
+
+// ---- host API 27 (DESIGN §6c.13): imd_contract_to_pack's rates -----------------------------
+// The keys to_pack.<name>, by IMD_PERF_TO_PACK_* (imd_perf_calib_t.to_pack[], ns). Every key is
+// optional, format 2 only, and > 0 when present (k6_p >= 1); 0 = absent.
+const char* const kToPackNames[IMD_PERF_TO_PACK_COUNT] = {
+    "k6p_launch", "k6p_row", "k6p_elem", "k6_row", "k6_p", "k6_byte", "k6_word", "k6_shift",
+    "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked"};
+constexpr const char* kToPackPrefix = "to_pack.";
+constexpr double kToPackPMax = 64;  // k6_p's range [1, 64]: a p-norm, 64 is a max for any purpose
+static_assert(IMD_PERF_TO_PACK_COUNT <= IMD_PERF_TO_PACK_CAPACITY, "to_pack slots");
+static_assert(IMD_PERF_CLASS_TO_PACK >= IMD_PERF_CLASS_CAPACITY,
+              "to_pack has no band row and no param slots");
+bool any_to_pack(const imd_perf_calib_t& cal) {
+  for (const double v : cal.to_pack)
+    if (v != 0) return true;
+  return false;
+}
 
 static_assert(IMD_PERF_CLASS_COUNT * kP <= IMD_PERF_PARAM_CAPACITY, "param slots");
 static_assert(IMD_PERF_CLASS_COUNT <= IMD_PERF_CLASS_CAPACITY, "band rows");
@@ -169,7 +186,8 @@ constexpr uint32_t kCalibV7Size = offsetof(imd_perf_calib_t, energy_byte_f_pj); 
 constexpr uint32_t kCalibV11Size = offsetof(imd_perf_calib_t, pack_l2_hit_bytes);
 constexpr uint32_t kCalibV12Size = offsetof(imd_perf_calib_t, clock_boost_mhz);
 constexpr uint32_t kCalibV13Size = offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s);
-constexpr uint32_t kCalibV16Size = sizeof(imd_perf_calib_t);
+constexpr uint32_t kCalibV16Size = offsetof(imd_perf_calib_t, to_pack);  // v16..v26
+constexpr uint32_t kCalibV27Size = sizeof(imd_perf_calib_t);
 constexpr uint32_t kRequestV1Size = offsetof(imd_perf_request_t, regime);
 constexpr uint32_t kPerfV1Size = offsetof(imd_perf_t, regime);
 constexpr uint32_t kRankRequestV1Size = offsetof(imd_perf_rank_request_t, regime);
@@ -203,6 +221,7 @@ static_assert(kPerfV8Size == kPerfV7Size + 24, "v8 prediction");
 static_assert(kCandidateV8Size == 192, "v8 candidate");
 // v16 (DESIGN §6i.5): appended HWGEMM fields only.
 static_assert(kCalibV16Size == kCalibV13Size + 16, "v16 calib");
+static_assert(kCalibV27Size == kCalibV16Size + 8 * IMD_PERF_TO_PACK_CAPACITY, "v27 calib");
 static_assert(sizeof(imd_perf_t) == kPerfV8Size + 24, "v16 prediction");
 static_assert(sizeof(imd_perf_candidate_t) == kCandidateV8Size + 40, "v16 candidate");
 static_assert(kRankRequestV16Size == kRankRequestV8Size + 24, "v16 rank request");
@@ -330,6 +349,7 @@ void to_format1_params(imd_perf_calib_t* cal) {
   cal->param[kKlDropIdx] = 0;  // v1.19
   for (int j = 0; j < kSm90Params; ++j) cal->param[kSm90 + j] = 0;  // host API 17
   cal->sm90_kernels = 0;
+  for (double& v : cal->to_pack) v = 0;  // host API 27: format 2 keys
 }
 
 // ---- features -----------------------------------------------------------------------------
@@ -963,7 +983,119 @@ void perf_pack_piece_phases(const PieceLowered& pc, const imd_perf_calib_t& cal,
   if (pc.rows > 0) pack_rows_phases(pc.view, 0, 0, cal, out);
 }
 
+// ---- host API 27 (DESIGN §6c.13): imd_contract_to_pack ---------------------------------------
+
+namespace {
+
+// K6's resident reader rows per SM (R = kK6RowsPerSm x sm_count): one 256-thread block per row, 4
+// blocks per SM on the Shift load (contract.cu kK6MinBlocks, its launch bound; 54 to 60 registers
+// on sm_89 and sm_90). A heuristic for the Word and Byte loads, whose occupancy the calibration does
+// not hold (no kernel rows for K6).
+constexpr int64_t kK6RowsPerSm = 4;
+
+// Does the calibration have every rate a phase needs (all > 0)?
+bool to_pack_has(const imd_perf_calib_t& cal, std::initializer_list<int> keys) {
+  for (const int i : keys)
+    if (!(cal.to_pack[i] > 0)) return false;
+  return true;
+}
+
+// K6's per-element rate a (ns) and the share h of its second read of W that hits L2 (§6c.13): BYTE
+// a = k6_byte, no L2 term (h = 0); WORD / SHIFT a = k6_hit + (1 - h) (k6_word or k6_shift - k6_hit),
+// h = min(1, l2_bytes / F) with F = min(rows, R) k N the W bytes of the rows in flight.
+struct K6Rate {
+  double a = 0, h = 0;
+};
+K6Rate k6_rate(const imd_perf_calib_t& cal, int32_t load, double rows, double k, double N) {
+  K6Rate r;
+  const double R = static_cast<double>(kK6RowsPerSm * cal.sm_count);
+  if (load == IMD_OUTPUT_PACK_LOAD_BYTE) {
+    r.a = cal.to_pack[IMD_PERF_TO_PACK_K6_BYTE];
+    return r;
+  }
+  const double F = std::min(rows, R) * k * N;
+  r.h = F > 0 ? std::min(1.0, cal.l2_bytes / F) : 1.0;
+  const double dram = cal.to_pack[load == IMD_OUTPUT_PACK_LOAD_WORD ? IMD_PERF_TO_PACK_K6_WORD
+                                                                    : IMD_PERF_TO_PACK_K6_SHIFT];
+  const double hit = cal.to_pack[IMD_PERF_TO_PACK_K6_HIT];
+  r.a = hit + (1 - r.h) * (dram - hit);
+  return r;
+}
+
+// The time of a to_pack phase (ns) from its features (the header's IMD_PERF_CLASS_TO_PACK): no
+// clock term (K6 is DRAM-bound, K6P and K6X are launches and rows).
+double to_pack_ns(const imd_perf_calib_t& cal, const PerfPhase& p) {
+  const double* t = cal.to_pack;
+  switch (p.phase) {
+    case IMD_PERF_PHASE_K6P:
+      return t[IMD_PERF_TO_PACK_K6P_LAUNCH] * p.x[0] + t[IMD_PERF_TO_PACK_K6P_ROW] * p.x[1] +
+             t[IMD_PERF_TO_PACK_K6P_ELEM] * p.x[2];
+    case IMD_PERF_PHASE_K6: {
+      // rows x the p-norm of the row floor and the row's elements, against one wave of blocks per
+      // ceil(rows / R), each a single block over its row (the few-rows term)
+      const double rows = p.x[0], k = p.x[1], pp = t[IMD_PERF_TO_PACK_K6_P];
+      const double row = std::pow(std::pow(t[IMD_PERF_TO_PACK_K6_ROW], pp) + std::pow(p.x[5] * k, pp), 1 / pp);
+      return std::max(rows * row, p.x[3] * k * t[IMD_PERF_TO_PACK_K6_BLOCK]);
+    }
+    case IMD_PERF_PHASE_K6X:
+      return t[IMD_PERF_TO_PACK_K6X_LAUNCH] * p.x[0] + t[IMD_PERF_TO_PACK_K6X_ROW] * p.x[1];
+    default:
+      return 0;
+  }
+}
+
+}  // namespace
+
+void perf_to_pack_phases(const ExecPlan& e, const PackLowered& pl, int32_t load, uint64_t ws_bytes,
+                         uint64_t writer_ws_bytes, const imd_perf_calib_t& cal, PerfPhases* out) {
+  PerfPhases& P = *out;
+  if (P.n == 0) return;  // an empty output: no phases
+  // Drop K5 and the call term (the last two phases of an emulated call with alpha 1, beta 0).
+  int32_t n = 0;
+  for (int32_t i = 0; i < P.n; ++i)
+    if (P.ph[i].phase != IMD_PERF_PHASE_K5 && P.ph[i].phase != IMD_PERF_PHASE_CALL) P.ph[n++] = P.ph[i];
+  for (int32_t i = n; i < P.n; ++i) P.ph[i] = PerfPhase{};  // add_phase fills only the given x
+  P.n = n;
+  const double rows = dbl(pl.b) * dbl(pl.r), k = dbl(pl.k), N = pl.N, E = rows * k;
+  // K6P: the pack's bytes of no row (gaps, tail, K padding), the vectors tv (24 bytes per row and
+  // k-bar), the group records tg (16 per group of 4 k-bar) and the marks tm (a byte per row).
+  const double zeros = static_cast<double>(pl.layout.total) - 3 * rows - N * rows * k;
+  const double k6p_bytes = zeros + 24 * (rows + k) + 16 * std::ceil(k / 4) + rows;
+  PerfPhase& a = add_phase(&P, IMD_PERF_PHASE_K6P, IMD_PERF_CLASS_TO_PACK, 1, {1, rows, E}, k6p_bytes);
+  a.roofline = !to_pack_has(cal, {IMD_PERF_TO_PACK_K6P_LAUNCH, IMD_PERF_TO_PACK_K6P_ROW,
+                                  IMD_PERF_TO_PACK_K6P_ELEM});
+  // K6: reads W twice (the second time from L2 for the share h), writes the row's N planes, sigma and
+  // the flag. The load's rate: BYTE needs k6_byte; WORD and SHIFT their DRAM rate and k6_hit.
+  const K6Rate r = k6_rate(cal, load, rows, k, N);
+  const double waves = std::ceil(rows / static_cast<double>(kK6RowsPerSm * cal.sm_count));
+  const double k6_bytes = N * E * (3 - r.h) + 3 * rows;
+  PerfPhase& b = add_phase(&P, IMD_PERF_PHASE_K6, IMD_PERF_CLASS_TO_PACK, 1,
+                           {rows, k, r.h, waves, static_cast<double>(load), r.a}, k6_bytes);
+  b.roofline = load == IMD_OUTPUT_PACK_LOAD_BYTE
+                   ? !to_pack_has(cal, {IMD_PERF_TO_PACK_K6_ROW, IMD_PERF_TO_PACK_K6_P,
+                                        IMD_PERF_TO_PACK_K6_BLOCK, IMD_PERF_TO_PACK_K6_BYTE})
+                   : !to_pack_has(cal, {IMD_PERF_TO_PACK_K6_ROW, IMD_PERF_TO_PACK_K6_P,
+                                        IMD_PERF_TO_PACK_K6_BLOCK, IMD_PERF_TO_PACK_K6_HIT,
+                                        load == IMD_OUTPUT_PACK_LOAD_WORD ? IMD_PERF_TO_PACK_K6_WORD
+                                                                          : IMD_PERF_TO_PACK_K6_SHIFT});
+  // K6X: reads the marks; no row marked (the marked rows' cost is not predicted, §6c.13).
+  PerfPhase& x = add_phase(&P, IMD_PERF_PHASE_K6X, IMD_PERF_CLASS_TO_PACK, 1, {1, rows}, rows);
+  x.roofline = !to_pack_has(cal, {IMD_PERF_TO_PACK_K6X_LAUNCH, IMD_PERF_TO_PACK_K6X_ROW});
+  // Launches: the writer's with K5 (and k5_nan) replaced by K6P, K6, K6X; every one has a phase.
+  P.launches = P.launches - 1 - (e.packed != 0 ? 1 : 0) + 3;
+  // Footprint: the to_pack workspace and the pack in place of the writer's workspace and C.
+  P.footprint += static_cast<double>(ws_bytes) - static_cast<double>(writer_ws_bytes) +
+                 static_cast<double>(pl.layout.total) - 8 * dbl(e.b) * dbl(e.m) * dbl(e.n);
+  add_phase(&P, IMD_PERF_PHASE_CALL, IMD_PERF_CLASS_CALL, 0, {1, static_cast<double>(P.launches)}, 0);
+}
+
 double perf_phase_seconds(const imd_perf_calib_t& cal, const PerfPhase& p, double scale) {
+  if (p.cls == IMD_PERF_CLASS_TO_PACK) {  // v27 (§6c.13): no param slots, no clock term
+    if (!p.roofline) return to_pack_ns(cal, p) * 1e-9;
+    // uncalibrated: the DRAM bound plus the direct.launch term per launch, as the v16 roofline
+    return p.bytes / cal.peak_dram_bytes_per_s +
+           cal.param[IMD_PERF_CLASS_DIRECT * kP] * 1e-9 * dbl(p.launches);
+  }
   const double* th = cal.param + p.cls * kP;
   if (p.cls == IMD_PERF_CLASS_SM90) {  // host API 17 (§6c.11): no clock term
     double ns = 0;
@@ -1104,6 +1236,11 @@ bool calib_valid(const imd_perf_calib_t& c) {
   for (int cl = 0; cl < IMD_PERF_CLASS_COUNT; ++cl)
     if (!band_ok(c.band_class[cl])) return false;
   if (has_sm90(c) && !band_ok(c.band_class[IMD_PERF_CLASS_SM90])) return false;
+  for (int i = 0; i < IMD_PERF_TO_PACK_CAPACITY; ++i) {  // host API 27: 0 = absent
+    const double v = c.to_pack[i];
+    if (!finite_nonneg(v) || (i >= IMD_PERF_TO_PACK_COUNT && v != 0)) return false;
+    if (i == IMD_PERF_TO_PACK_K6_P && v != 0 && !(v >= 1 && v <= kToPackPMax)) return false;
+  }
   return true;
 }
 
@@ -1215,7 +1352,8 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
   constexpr int kRetiredSlot = kOptSlot + kOptKeyCount;           // the retired op_eps keys
   constexpr int kHwSlot = kRetiredSlot + kRetiredKeyCount;  // v16: peak_fp64_tc, hw_family
   constexpr int kSm90BandSlot = kHwSlot + 2;  // band.sm90, sm90.kernels
-  constexpr int kSeen = kSm90BandSlot + 2;
+  constexpr int kToPackSlot = kSm90BandSlot + 2;  // host API 27: to_pack.*
+  constexpr int kSeen = kToPackSlot + IMD_PERF_TO_PACK_COUNT;
   int32_t seen[kSeen] = {};   // the line of each key seen (0: not seen)
   int32_t first_v2_line = 0;  // the first line of a format-2-only key
   std::string first_v2_key;
@@ -1353,6 +1491,17 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
         r.sm90_kernels = static_cast<int32_t>(v);
         slot = kSm90BandSlot + 1, v2 = true;
       }
+      for (int i = 0; i < IMD_PERF_TO_PACK_COUNT && slot < 0; ++i)  // host API 27 (§6c.13)
+        if (key.substr(0, 8) == kToPackPrefix && key.substr(8) == kToPackNames[i]) {
+          double d = 0;
+          if (i == IMD_PERF_TO_PACK_K6_P) {
+            if (!parse_number(val, &d) || !(d >= 1 && d <= kToPackPMax)) return bad("a number in [1, 64]");
+          } else if (!parse_number(val, &d) || !(d > 0)) {
+            return bad("a finite number > 0");
+          }
+          r.to_pack[i] = d;
+          slot = kToPackSlot + i, v2 = true;
+        }
       for (int j = 0; j < kSm90Params && slot < 0; ++j)
         if (key.substr(0, 5) == "sm90." && key.substr(5) == kSm90Names[j]) {
           const bool positive = j == kSm90WaveK || j == kSm90Slot;
@@ -1593,6 +1742,15 @@ std::string format_calib(const imd_perf_calib_t& c) {
     band(std::string("band.") + kClassNames[cl], c.band_class[cl]);
   }
   if (has_sm90(c)) band(kSm90BandKey, c.band_class[IMD_PERF_CLASS_SM90]);
+  if (any_to_pack(c)) {  // host API 27 (§6c.13): only the keys present
+    s += "# imd_contract_to_pack (§6c.13): K6P, K6 and K6X in ns per call, row or element.\n";
+    for (int i = 0; i < IMD_PERF_TO_PACK_COUNT; ++i) {
+      if (c.to_pack[i] == 0) continue;
+      s += std::string(kToPackPrefix) + kToPackNames[i] + " = ";
+      append_number(&s, c.to_pack[i]);
+      s += '\n';
+    }
+  }
   return s;
 }
 
@@ -1974,9 +2132,10 @@ void fill_prediction(const imd_perf_calib_t& cal, const PerfPhases& P, const Req
     o.bound_s = std::max(p.bytes / cal.peak_dram_bytes_per_s, peak > 0 ? p.ops / peak : 0.0);
     for (int j = 0; j < kP; ++j) o.x[j] = p.x[j];
     const bool call = p.cls == IMD_PERF_CLASS_CALL;
-    const double* b = cal.band_class[p.cls];
-    // v16 (§6i.5): an uncalibrated (roofline) phase is a lower bound, its interval [t, t]
-    const bool point = call || p.roofline;
+    // v16 (§6i.5): an uncalibrated (roofline) phase is a lower bound, its interval [t, t]; v27
+    // (§6c.13): the to_pack class has no band row, its interval is [t, t] too
+    const bool point = call || p.roofline || p.cls == IMD_PERF_CLASS_TO_PACK;
+    const double* b = point ? nullptr : cal.band_class[p.cls];
     r->phase_lo_s[i] = point ? o.time_s : o.time_s * b[0];
     r->phase_hi_s[i] = point ? o.time_s : o.time_s * b[1];
     if (p.roofline) r->uncalibrated_phases |= 1u << i;
@@ -2075,6 +2234,37 @@ imd_status_t predict_pack_piece(const imd_pack_desc_t& d, const imd_piece_t* pie
   return IMD_STATUS_SUCCESS;
 }
 
+// Host API 27 (§6c.13): imd_contract_to_pack. The query's statuses and fields (host_api.cpp
+// output_pack_query), then the writer's imd_contract phases with K5 replaced (perf_to_pack_phases).
+imd_status_t predict_to_pack(const imd_tensor_t* A, const imd_tensor_t* B, const imd_tensor_t* C,
+                             const imd_options_t* options, const imd_packing_t* packing,
+                             const imd_pack_desc_t& reader, const KAlignSel& sel, const Req& q,
+                             const imd_perf_calib_t& cal, imd_perf_t* r) {
+  imd_output_pack_t op;
+  std::memset(&op, 0, sizeof op);
+  op.struct_size = sizeof op;
+  OutputPackPlan pp;
+  if (const imd_status_t st = output_pack_query(A, B, C, options, packing, reader, sel, &op, &pp);
+      st != IMD_STATUS_SUCCESS)
+    return st;
+  const ExecPlan& e = pp.e;
+  PerfPhases P;
+  perf_contract_phases(pp.an, e, 0, q.k4, cal, &P);
+  perf_to_pack_phases(e, pp.pl, op.load, op.ws_bytes, pp.an.layout.total, cal, &P);
+  r->dispatch = dispatch_of(e);
+  r->workspace_bytes = op.ws_bytes;
+  r->plan_device_bytes = e.device_bytes;
+  r->pack_bytes = op.pack_bytes;
+  r->flops_eq = 2.0 * static_cast<double>(e.b) * static_cast<double>(e.m) *
+                static_cast<double>(e.n) * static_cast<double>(e.k);
+  fill_prediction(cal, P, q, r);
+  // The error of the product C whose imd_pack the call writes (as imd_perf_predict's, §6f).
+  const ErrOut eo = err_compute(e.N, pp.an.options.rounding, r->dispatch, e.k, e.b * e.m * e.n, q.err);
+  r->err_bound = eo.bound, r->err_typical = eo.typical;
+  r->err_status = eo.err_status, r->err_metric = q.err.metric;
+  return IMD_STATUS_SUCCESS;
+}
+
 // v1.15: still validated (NaN, > 1: invalid), then ignored
 bool eps_valid(double f) { return f < 0 || (f >= 0 && f <= 1); }
 
@@ -2123,12 +2313,15 @@ extern "C" {
 
 const char* imd_perf_class_name(int32_t cls) {
   if (cls == IMD_PERF_CLASS_SM90) return imd::detail::kSm90Prefix;  // host API 17
+  if (cls == IMD_PERF_CLASS_TO_PACK) return "to_pack";               // host API 27 (§6c.13)
   return cls >= 0 && cls < IMD_PERF_CLASS_COUNT ? imd::detail::kClassNames[cls] : nullptr;
 }
 
 const char* imd_perf_param_name(int32_t cls, int32_t j) {
   if (cls == IMD_PERF_CLASS_SM90)
     return j >= 0 && j < imd::detail::kSm90Params ? imd::detail::kSm90Names[j] : nullptr;
+  if (cls == IMD_PERF_CLASS_TO_PACK)  // host API 27: the to_pack.* keys by IMD_PERF_TO_PACK_* index
+    return j >= 0 && j < IMD_PERF_TO_PACK_COUNT ? imd::detail::kToPackNames[j] : nullptr;
   if (cls < 0 || cls >= IMD_PERF_CLASS_COUNT || j < 0 || j >= IMD_PERF_MAX_PARAMS) return nullptr;
   return imd::detail::kParamNames[cls][j];
 }
@@ -2323,6 +2516,31 @@ imd_status_t imd_perf_predict_pack_piece(const imd_pack_desc_t* desc, const imd_
         st != IMD_STATUS_SUCCESS)
       return st;
     return imd::detail::predict_pack_piece(*desc, piece, imd::detail::k_align_sel(), q, *cal, &r);
+  });
+  return imd::detail::finish(r, out);
+}
+
+imd_status_t imd_perf_predict_to_pack(const imd_tensor_t* A, const imd_tensor_t* B,
+                                      const imd_tensor_t* C, const imd_options_t* options,
+                                      const imd_packing_t* packing, const imd_pack_desc_t* reader,
+                                      const imd_perf_request_t* request,
+                                      const imd_perf_calib_t* calib, imd_perf_t* out) {
+  // the query's first status (reader NULL), then the prediction's own arguments
+  if (reader == nullptr || out == nullptr || out->struct_size < kPerfV1Size)
+    return IMD_STATUS_INVALID_VALUE;
+  imd::detail::Req q;
+  if (!imd::detail::request_valid(request, &q) || q.flags != 0) return IMD_STATUS_INVALID_VALUE;
+  imd_perf_t r;
+  std::memset(&r, 0, sizeof r);
+  r.struct_size = out->struct_size;
+  r.status = imd::detail::guarded([&] {
+    imd_perf_calib_t scratch;
+    const imd_perf_calib_t* cal = nullptr;
+    if (const imd_status_t st = imd::detail::resolve_calib(calib, &scratch, &cal);
+        st != IMD_STATUS_SUCCESS)
+      return st;
+    return imd::detail::predict_to_pack(A, B, C, options, packing, *reader,
+                                        imd::detail::k_align_sel(), q, *cal, &r);
   });
   return imd::detail::finish(r, out);
 }

@@ -7,7 +7,8 @@ Each case writes the pack into a buffer poisoned with 0xA5 (guard zones around i
 workspace) and compares EVERY byte of [packed, packed + pack_bytes) with
   - the GPU's own imd_contract_packed (alpha = 1, beta = 0) into an FP64 C, then imd_pack(reader, C);
   - spec/oracle.py contract_to_pack (pack(contract_tensor(...))).
-It checks the query (imd_output_pack_layout: SUCCESS, pack_bytes, ws_bytes), that no byte outside
+It checks the query (imd_output_pack_layout: SUCCESS, pack_bytes, ws_bytes, and host API 27's load
+and records: the load K6 ran with and the index it read, as spec/to_pack.py to_pack_load says), that no byte outside
 the pack and the workspace is written, that the inputs (A, B and their packs) are unchanged, and,
 with the allocation shim, that the call allocates nothing and launches the plan's kernels with K5
 replaced by K6P, K6 and K6X (the query's kernel_launches). It reads K6P's state ts and K6's marks
@@ -64,15 +65,16 @@ CURRENT = [""]     # the suite running (undecided rows per suite)
 REASONS = ["OK", "NO_W", "MODULI", "ROUNDING", "MODES", "ROW_LENGTH"]
 STATS = {"cases": 0, "bytes": 0, "rows": 0, "flag1_rows": 0, "zero_rows": 0, "roles": set(),
          "formats": set(), "refusals": set(), "statuses": set(), "rows_ts": 0, "rows_undecided": 0,
-         "word_cases": 0, "shift_cases": 0, "long_loads": set(), "k6_index": set()}
+         "word_cases": 0, "shift_cases": 0, "long_loads": set(), "k6_index": set(), "query_loads": set()}
 K6_LOADS, K6_INDEX = ("byte", "word", "shift"), ("tv", "tg")
 SUITE_UNDECIDED = {}
 
 
-class OutputPack(C.Structure):   # imd_output_pack_t (host API 26)
+class OutputPack(C.Structure):   # imd_output_pack_t (host API 27)
     _fields_ = [("struct_size", C.c_uint32), ("status", C.c_int32), ("reason", C.c_int32),
                 ("kernel_launches", C.c_int32), ("pack_bytes", C.c_uint64),
-                ("ws_bytes", C.c_uint64), ("rows", C.c_int64), ("row_length", C.c_int64)]
+                ("ws_bytes", C.c_uint64), ("rows", C.c_int64), ("row_length", C.c_int64),
+                ("load", C.c_int32), ("records", C.c_int32)]
 
 
 def bind(lib):
@@ -266,6 +268,14 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
             if ld is None or ix != want_ix:
                 raise Fail(f"{name}: K6 launches {k6}, expected one with index {want_ix}")
             STATS["k6_index"].add((ld, ix))
+            # host API 27: the query's load is the kernel's, and its records are the index K6 reads
+            # without the test hook; both are spec/to_pack.py to_pack_load's
+            sl, sr = tpk.to_pack_load(trace["view"], Cd.label, pv, pd.tensor.label)
+            want_rec = int(ld != "byte" and tpk.k6_group_records(kv))  # the hook FORCE_TV aside
+            if (K6_LOADS[q.load], q.records) != (ld, want_rec) or (K6_LOADS[sl], int(sr)) != (ld, want_rec):
+                raise Fail(f"{name}: query load {K6_LOADS[q.load]} records {q.records}, K6 ran {ld} {ix}, "
+                           f"spec {K6_LOADS[sl]} {int(sr)}")
+            STATS["query_loads"].add(ld)
         # K6's loads (the launcher's rule, seen in the index vectors): Shift when the first run of
         # k-bar (h, 0, h) has length >= 4, Word when moreover every group is aligned and in a run
         run = next((h for h in range(1, pv.k) if tuple(kv[h]) != (kv[0][0] + h, kv[0][1], kv[0][2] + h)), pv.k)
@@ -813,6 +823,8 @@ def main():
           f"{STATS['shift_cases']} with shifted loads")
     if STATS["k6_index"]:
         print(f"K6 index layouts equal to spec/to_pack.py k6_group_records: {sorted(STATS['k6_index'])}")
+        print(f"query load and records equal to the launch and to spec/to_pack.py to_pack_load on the loads "
+              f"{sorted(STATS['query_loads'])}")
     return 0
 
 

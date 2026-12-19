@@ -339,13 +339,21 @@ int main(void) {
     memset(&rl, 0, sizeof rl);
     rl.struct_size = sizeof rl;
     CHECK(imd_pack_layout(&rd, &rl) == IMD_STATUS_SUCCESS);
-    CHECK(sizeof(imd_output_pack_t) == 48 && IMD_HOST_API_VERSION >= 26);
+    CHECK(sizeof(imd_output_pack_t) == 56 && offsetof(imd_output_pack_t, load) == 48 &&
+          IMD_HOST_API_VERSION >= 27);
     memset(&op, 0xA5, sizeof op);
     op.o.struct_size = sizeof op; /* a later caller: the fields this library knows, no more */
     CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_SUCCESS);
     CHECK(op.o.status == 0 && op.o.reason == IMD_OUTPUT_PACK_OK && op.o.ws_bytes == 30976 &&
           op.o.pack_bytes == rl.pack_bytes && op.o.rows == 51 && op.o.row_length == 33 &&
           op.o.kernel_launches > 0 && op.later == 0xA5A5A5A5A5A5A5A5u);
+    /* host API 27: K = j, the writer's fastest output mode, of 33 (not a multiple of 4): the
+     * shifted load, with the group records */
+    CHECK(op.o.load == IMD_OUTPUT_PACK_LOAD_SHIFT && op.o.records == 1);
+    op.o.struct_size = 48, op.o.load = -7, op.o.records = -9; /* an API-26 caller: 48 bytes */
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_SUCCESS &&
+          op.o.ws_bytes == 30976 && op.o.load == -7 && op.o.records == -9);
+    op.o.struct_size = sizeof op;
     CHECK(imd_output_pack_layout(&A, &B, &C, &opt, NULL, &rd, &op.o) == IMD_STATUS_NOT_SUPPORTED &&
           op.o.reason == IMD_OUTPUT_PACK_MODULI && op.o.ws_bytes == 0); /* N = 9 */
     op.o.struct_size = 47, op.o.rows = 7;
@@ -500,9 +508,12 @@ int main(void) {
      * prefixes are unchanged); v11: imd_perf_calib_t 3680 (energy_byte_f_pj at 3672); v12:
      * 3688 (pack_l2_hit_bytes at 3680); v13 (DESIGN v1.18 §6c.8): 3744, seven doubles from
      * clock_boost_mhz at 3688 to pack_l2_planes at 3736 */
-    /* v16 (DESIGN §6i.5): 3760, peak_fp64_tc_flops_per_s at 3744, hw_family at 3752 */
-    CHECK(sizeof(imd_perf_calib_t) == 3760 && offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
+    /* v16 (DESIGN §6i.5): 3760, peak_fp64_tc_flops_per_s at 3744, hw_family at 3752; v27 (DESIGN
+     * §6c.13): 3888, to_pack[16] at 3760 */
+    CHECK(offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
           offsetof(imd_perf_calib_t, hw_family) == 3752);
+    CHECK(sizeof(imd_perf_calib_t) == 3888 && offsetof(imd_perf_calib_t, to_pack) == 3760 &&
+          IMD_PERF_TO_PACK_CAPACITY == 16 && IMD_PERF_TO_PACK_COUNT == 13);
     CHECK(offsetof(imd_perf_calib_t, energy_byte_f_pj) == 3672 &&
           offsetof(imd_perf_calib_t, pack_l2_hit_bytes) == 3680 && IMD_HOST_API_VERSION >= 13);
     CHECK(offsetof(imd_perf_calib_t, clock_boost_mhz) == 3688 &&
@@ -975,6 +986,14 @@ int main(void) {
     CHECK(imd_perf_param_name(IMD_PERF_CLASS_K4_128x256, 2) == NULL);
     CHECK(strcmp(imd_perf_phase_name(IMD_PERF_PHASE_PACK_B), "K3 pack B") == 0);
     CHECK(imd_perf_phase_name(IMD_PERF_PHASE_COUNT) == NULL && imd_perf_class_name(-1) == NULL);
+    /* v27 (DESIGN §6c.13): the to_pack phases, class and keys */
+    CHECK(IMD_PERF_PHASE_COUNT == 19 && strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6P), "K6 prep") == 0 &&
+          strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6), "K6") == 0 &&
+          strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6X), "K6X") == 0);
+    CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_TO_PACK), "to_pack") == 0 &&
+          strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6_SHIFT), "k6_shift") == 0 &&
+          strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6X_MARKED), "k6x_marked") == 0 &&
+          imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_COUNT) == NULL);
 
     /* predict: KF, the later groups' packs, K4, K5, the call term */
     static imd_perf_t pr;
