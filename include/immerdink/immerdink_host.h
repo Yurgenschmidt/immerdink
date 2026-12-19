@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 27 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 28 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -106,7 +106,13 @@ extern "C" {
                                       the phases K6P, K6 and K6X (IMD_PERF_CLASS_TO_PACK),
                                       imd_perf_calib_t to_pack with the optional calibration
                                       keys to_pack.* (§6c.13). A version of 27 does not mean
-                                      that 20-23's features exist */
+                                      that 20-23's features exist;
+                                  28: 27 plus the DRAM floor of the K5 and KL phases
+                                      (§6c.1 "DRAM floor"): imd_perf_calib_t
+                                      dram_stream_bytes_per_s and dram_gather_ratio with the
+                                      optional calibration keys dram.stream_bytes_per_s and
+                                      dram.gather_ratio. A version of 28 does not mean that
+                                      20-23's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -584,7 +590,8 @@ IMD_API const char* imd_status_string(imd_status_t status);
  * configurations a caller may choose (N, g, vec_mode, packed operands) inside a device-memory
  * budget, each with its exact footprint. Each phase time is linear in calibrated per-kernel
  * parameters:  t_p = sum_j param[class(p) * IMD_PERF_MAX_PARAMS + j] * x[p][j]  (ns; for the
- * K4 classes the max of the round-model terms j != 4 and the DRAM term j = 4), over
+ * K4 classes the max of the round-model terms j != 4 and the DRAM term j = 4; [v28] K5 and KL
+ * at least their DRAM bytes at dram_stream_bytes_per_s when it is > 0), over
  * features x computed exactly from the plan's lowering (the table in §6c.1). A calibration is
  * a caller-owned plain struct (no handle, no allocation); NULL = the shipped one (RTX 4090,
  * sm_89). The calibration is read only by these functions, never by plan creation. */
@@ -844,6 +851,14 @@ typedef struct {
    *      uncalibrated roofline (imd_perf_t.uncalibrated_phases, IMD_PERF_MARK_NOT_MEASURED); a
    *      caller with a v16..v26 struct_size gets every K6 phase uncalibrated. ---- */
   double to_pack[IMD_PERF_TO_PACK_CAPACITY]; /* [IMD_PERF_TO_PACK_*], ns; 0 unused         */
+  /* ---- v28 (DESIGN §6c.1 "DRAM floor"). Optional keys, format 2, 0 when absent: no floor, the
+   *      predictions of v27. A caller with a v27 or smaller struct_size gets no floor. ---- */
+  double dram_stream_bytes_per_s; /* key dram.stream_bytes_per_s: the measured DRAM rate of a
+                                     read + write stream (a copy). A K5 or KL phase takes at
+                                     least its DRAM bytes at this rate; 0: no floor           */
+  double dram_gather_ratio; /* key dram.gather_ratio (0, or >= 1): the floor of a KL operand
+                               whose K indices are not one run of stride 1 along k-bar, over
+                               that of a unit-stride one at the same bytes; 0: 1             */
 } imd_perf_calib_t;
 
 /* The shipped calibration (RTX 4090, sm_89). out->struct_size must be set; SUCCESS. A
@@ -963,7 +978,8 @@ typedef struct {
 
 /* One phase: its features x (the model is sum_j param[cls * 6 + j] x[j]; K4: the max of the
  * terms j != 4 and the term j = 4; KL with kl.chain > 0: the byte term j = 1 against the chain
- * term j = 4, plus the others; the op_eps features are 0 since API 11), its
+ * term j = 4, plus the others; the op_eps features are 0 since API 11; [v28] K5 and KL: the max
+ * of that and the DRAM floor, not a feature), its
  * predicted time, and its MEMORY_MODEL §4 lower bound: bound_s = max(bytes / peak DRAM,
  * ops / peak). It has no struct_size: its layout (96 bytes) and IMD_PERF_MAX_PHASES are
  * FROZEN for host API version 6; a change would be a new struct and function names. */

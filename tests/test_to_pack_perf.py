@@ -17,6 +17,9 @@
     error. Bad arguments: out or reader NULL, a short struct_size, request flags.
   - Fidelity: the shipped table (RTX 4090) reproduces the measured K6P + K6 + K6X within each case's
     tolerance on bench/sweep_to_pack_calib.txt, and the library equals bench/to_pack_fit.py's model.
+  - Baseline (host API 28): imd_perf_predict's K5 plus imd_perf_predict_pack's prep and KL is within
+    5 % of the measured K5 + imd_pack on the long-row, short-row and Byte cases, and the predicted
+    saving on long rows is within 2.5 ps per element of the measured one.
 """
 
 import argparse
@@ -280,6 +283,48 @@ def check_fidelity(lib, data):
     return rows
 
 
+# Host API 28 (DESIGN §6c.1 "DRAM floor", §6c.13 "The baseline"): the cases of each regime whose
+# baseline, imd_perf_predict's K5 plus imd_perf_predict_pack's prep and KL, is checked against the
+# measured K5 + imd_pack within BASE_TOL; the others are reported only (k 16380 and 64 / 128 rows:
+# KL's own fit, not the floor; §6c.13 "Gaps").
+BASE_CASES = ("word", "shift", "byte", "k60", "k252", "k1020", "k4092",
+              "rows256", "rows512", "rows1024", "rows2048", "rows4096")
+BASE_TOL = 0.05
+LONG_ROWS = ("word", "shift", "rows256", "rows512", "rows1024", "rows2048", "rows4096")
+SAVING_TOL_PS = 2.5   # the saving (baseline - to_pack) per element of C on long rows (rows256: 2.0 off,
+                      # 1.1 of it the to_pack model)
+
+
+def check_baseline(data):
+    out = []
+    for c in to_pack_fit.load_cases(data):
+        if c["tol"] is None:
+            continue
+        ext = {k: int(v) for k, v in (x.split("=") for x in c["extents"].split(","))}
+        X, Y, V, T, A = c["labels"]
+        rd = host.pack_desc_for(f"{T},{V}->{A}", ext, operand=1, N=c["N"])
+        w = host.predict(f"{X},{Y}->{V}", ext, N=c["N"])
+        pk = host.predict_pack(rd)
+        tp = host.predict_to_pack(f"{X},{Y}->{V}", ext, reader=rd, N=c["N"])
+        got = w.phase("K5 crt").time_s + pk.phase("pack prep").time_s + pk.phase("pack KL").time_s
+        meas = (c["k5"] + c["pack_prep"] + c["pack_kl"]) * 1e-6
+        f = got / meas - 1
+        if c["name"] in BASE_CASES and abs(f) > BASE_TOL:
+            raise Fail(f"{c['name']}: baseline predicted {got * 1e6:.1f} us, measured {meas * 1e6:.1f} "
+                       f"({f:+.3f}, tolerance {BASE_TOL})")
+        if c["name"] in LONG_ROWS:
+            E = c["rows"] * c["k"]
+            to_pack = sum(x.time_s for x in tp.phases if x.name in K6)
+            s_pred = (got - to_pack) / E * 1e12
+            s_meas = (meas - (c["k6p"] + c["k6"] + c["k6x"]) * 1e-6) / E * 1e12
+            if abs(s_pred - s_meas) > SAVING_TOL_PS:
+                raise Fail(f"{c['name']}: saving {s_pred:+.1f} ps per element predicted, {s_meas:+.1f} measured")
+        out.append((c["name"], f))
+    if {n for n, _ in out} < set(BASE_CASES) | set(LONG_ROWS):
+        raise Fail("baseline cases missing from the sweep file")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host-lib", required=True)
@@ -308,6 +353,10 @@ def main():
     print(f"  ok  arguments: {check_arguments(lib)} checks")
     fid = check_fidelity(lib, a.data)
     print(f"  ok  fidelity ({len(fid)} cases): " + ", ".join(f"{k} {f:+.3f}" for k, f in fid))
+    if lib.imd_host_api_version() >= 28:
+        base = check_baseline(a.data)
+        print(f"  ok  baseline K5 + imd_pack ({len(base)} cases, {len(BASE_CASES)} checked): " +
+              ", ".join(f"{k} {f:+.3f}" for k, f in base))
     print("imd_perf_predict_to_pack: PASS")
 
 

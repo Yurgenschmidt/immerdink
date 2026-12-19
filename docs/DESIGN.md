@@ -3330,6 +3330,61 @@ predicted 24 % low; refit on the v1.8 data: K5 phase median on ≥ 1 ms calls 8.
     1 point over `elem` + `dram` (NOTES-B2 §11). [v1.18] Re-examined and again not adopted
     (§6c.8: `kf.row` is non-zero in format-1 files, so it cannot be retired without a format
     bump; gain ≤ 0.8 points).
+- **[host API 28] DRAM floor** (issue 135; found by §6c.13's baseline check). A K5 or KL phase
+  takes at least its DRAM bytes at the card's measured read + write stream rate:
+  `t = max(t_linear, D / dram.stream_bytes_per_s)`, as K4 is a max of its round model and its
+  DRAM term. Not clock-bound. The floor is not a feature (no param slot); `imd_perf_phase_t.x`
+  is unchanged, and the phase's `bytes` (the roofline's) are not D.
+  - *Why.* The byte rates of K5 and KL are fitted on calls whose planes and operand rows are
+    mostly in L2, so they are L2-blended rates (`k5.byte` 0.55 ps per byte, 1.8 TB/s). A large
+    call streams from DRAM, and no term said so. The calibration's own records show it: K5 at
+    N 8 with 3.8e7 outputs or more measures 16.7 to 17.4 ps per output against 13.8 to 13.9
+    predicted (−17 to −20 %), while N 14 fits (the op term carries the time). Time per DRAM byte
+    on those records and on §6c.13's sweep: 1.085 to 1.114 ps (0.90 to 0.92 TB/s), the copy
+    stream's rate. KL's re-reads (the `l2` feature) were priced as L2 hits at any row length;
+    on rows of 94208 values ncu measures 24.3 bytes per element from DRAM, not 16.
+  - *K5's D* = K5's bytes less the planes K4 leaves in L2: `x₁ − min(N·b·m·n̂, l2_bytes)`
+    (the planes beyond `l2_bytes` are `k5.dram`'s x₄). At N 8: 16 bytes per output from DRAM,
+    15.8 measured (ncu).
+  - *KL's D* = KL's bytes (x₁: the operand once, group 1's residues, σ and the flag) plus the
+    re-reads that miss: `x₁ + (1 − h)·x₃`, `h = min(1, L / F)`. F is the bytes of the rows in
+    flight, `min(tiles, SMs·r)·th·k̂·(8 + g)` (their operand row and the residues they write,
+    which pass through L2 between a row's reads; r = the KL kernel's CTAs per SM), and L the L2
+    that holds data between two reads, `warm.l2_bytes` (else `l2_bytes`). On rows of 94208:
+    F = 193 MB, h = 0.33, D = 25.8 bytes per element (24.3 measured). Rows of up to two tiles
+    (k̂ ≤ 8192 along k̄) have no re-reads.
+  - *A gathered operand* (read along k̄, its K indices starting with a run of fewer than 4
+    contiguous values, one 32-byte sector: a warp's consecutive k̄ loads fall in different
+    sectors) has D × `dram.gather_ratio`. On the 4090 the KL of such an operand moves the same
+    DRAM bytes (23.7 per element, ncu) at 66 % of peak instead of 88.6 % (20 sectors per
+    request instead of 8): ratio 1.34. **A heuristic from one measured case** (the reader
+    T(ijdc) of §6c.13, a stride of 1472 values); other strides are not measured.
+  - *Keys* (§6c.2): `dram.stream_bytes_per_s` (≥ 0) and `dram.gather_ratio` (0, or ≥ 1; 0 = 1),
+    optional format-2 keys, 0 = absent = no floor and the predictions of API 27 bit for bit.
+    Fields `imd_perf_calib_t.dram_stream_bytes_per_s`, `dram_gather_ratio` (3888 → 3904 bytes);
+    a caller with a v27 or smaller struct has no floor. The shipped RTX 4090 table:
+    | Key | Value | Source |
+    |---|---|---|
+    | `dram.stream_bytes_per_s` | 9.0e11 | the copy pattern of the memory-bandwidth sweep (`bench/membw`, read + write, 68 launch shapes): 899 GB/s median, 907 best; K5's large records 0.90 to 0.92 TB/s |
+    | `dram.gather_ratio` | 1.34 | ncu on §6c.13's Byte case: KL at 88.6 % of peak on the unit-stride reader, 66 % on the gathered one, same bytes |
+    The H100 / H200 class (§6c.11) prices its KL with its own model and has no floor; the
+    other tables have no keys.
+  - *Effect on the 4090* (REPEAT, default plans; untracked calibration records of the shipped
+    fit and its hold-out, scored with and without the keys; |error| median / p90 / max):
+    | Set | Phase | Without | With |
+    |---|---|---|---|
+    | fit (48 / 70 / 60 phases) | K5 | 3.2 / 7.8 / 20.0 % | 2.8 / 6.6 / 8.3 % |
+    | | KL A | 5.3 / 16.8 / 23.1 % | 2.6 / 12.1 / 15.2 % |
+    | | KL B | 7.5 / 20.0 / 23.6 % | 3.2 / 10.7 / 14.5 % |
+    | | calls ≥ 1 ms | 6.1 / 12.8 % (p90) | 4.0 / 8.7 % |
+    | hold-out (36 / 57 / 43) | K5 | 2.4 / 17.6 / 22.0 % | 2.2 / 3.3 / 4.5 % |
+    | | KL A | 3.3 / 11.9 / 16.0 % | 3.1 / 10.8 / 14.4 % |
+    | | KL B | 3.4 / 9.6 / 17.1 % | 2.9 / 7.3 / 12.7 % |
+    | | calls ≥ 1 ms | 6.0 / 8.9 / 17.9 % | 6.9 / 8.2 / 10.3 % |
+    The narrow multi-pass KL B sets of §6c.10 do not move (the floor does not bind there). The
+    hold-out median of calls ≥ 1 ms rises 0.9 points: errors of other phases that the fast K5
+    and KL had cancelled. The linear parameters were not refitted; `perf_fit.py` does not know
+    the floor yet (a refit would fit the byte rates on phases where the floor binds).
 - **K4's DRAM term.** The operands of a group were just written by the packs and stay in L2
   while the group's operands and W planes fit; beyond that K4 streams them from DRAM
   (measured memory-bound: r_mm-like n̂ = 64–128 with long k, skinny m ≫ n). The calibration
@@ -3647,6 +3702,10 @@ candidate by appended fields (`struct_size`, `candidate_size`), not by changing 
     is misread. A bump would be needed if an existing key's meaning changed (e.g. the KF
     read / write split of §6c.1, not adopted). A library older than API 12 rejects a file
     containing any of the three keys.
+  - **[host API 28] optional** (§6c.1 "DRAM floor"): `dram.stream_bytes_per_s` (≥ 0) and
+    `dram.gather_ratio` (0, or ≥ 1), written after `warm.l2_bytes` when non-zero; format-2 keys.
+    Absent, a calibration predicts bit-identically to API 27 (tested); no existing key changes
+    meaning; a library older than API 28 rejects a file with either key.
   - **[v1.18, host API 13] optional** (§6c.8): `power.clock_boost_mhz`, `power.act_w`,
     `power.act_gap_us`, `power.dram_pj`, `warm.call_ns`, `warm.clean_byte`,
     `warm.pack_l2_planes` (0 or 1), each absent = 0 and written only when non-zero; format-2
@@ -4722,6 +4781,9 @@ its REPEAT prediction.
   `(byte rate, chain)`, fits `launch, l2byte, wave` by NNLS on the remainder, takes the global
   minimum of the relative squared error, and writes the key only if the shape-blocked held-out
   error beats the fit without it. Opt-in, like `--kl-drop`.
+- **[host API 28]** A KL phase also takes at least its DRAM bytes at the stream rate, with the
+  re-reads that miss L2 on long rows and a gathered operand's ratio (§6c.1 "DRAM floor"). The
+  max is taken over this phase time, the chain arm included.
 - **Not modeled / known weak spots.** Within a CTA load, sync and emit are serial, so near the
   crossover the truth lies between the max and the sum (the hard max is low by up to half the
   smaller arm at equal arms); no shipped fit row sits there, the fit sweep's `cross` group does. If
@@ -4939,20 +5001,23 @@ point, so no term is added, and the test allows it 15 %.
 - Word and Byte share Shift's occupancy (R).
 - K6P's per-row cost grows with k (0.55 ns at k ≤ 252, up to 1.8 ns at k 4k): under 1.5 ps per element for k ≥ 1000.
 
-**The baseline it is compared with** (the existing model, not changed here): on the same cases, `imd_perf_predict`'s
-K5 plus `imd_perf_predict_pack`'s prep and KL against the measured K5 + `imd_pack`, in ps per element of C:
+**The baseline it is compared with**: on the same cases, `imd_perf_predict`'s K5 plus `imd_perf_predict_pack`'s prep
+and KL against the measured K5 + `imd_pack`, in ps per element of C (COLD). Host API 27 predicted K5 20 % fast on long
+rows (2.68 ms against 3.37 at 2048 rows) and KL 11 % fast, and had no term for a gathered KL operand; host API 28's
+DRAM floor (§6c.1) fixes all three:
 
-| Regime | Measured | Predicted (COLD) | Miss |
-|---|---|---|---|
-| Long rows (k 94080, 256 to 4096 rows; the ladder tile) | 45.5 to 46.5 | 39.0 to 39.3 | −6.5 to −7.2 |
-| Rows up to about 4k (k 60 to 4092: KL's second read hits L2) | 35.2 to 36.1 | 31.9 to 32.7 | −3.2 to −3.3 |
-| Byte-strided (the reader's K order strided in V) | 54.1 | 39.0 | −15.1 |
-| 32 rows | 67.2 | 69.8 | +2.6 |
+| Regime | Measured | API 27 | API 28 | Saving measured / API 27 / API 28 |
+|---|---|---|---|---|
+| Long rows (k 94080, 256 to 4096 rows; the ladder tile) | 45.5 to 46.5 | 39.0 to 39.3 | 45.5 to 46.3 | 10.8 to 13.1 / about 4 / 11.0 to 12.7 |
+| Rows up to about 4k (k 60 to 4092: KL's re-reads hit L2) | 35.2 to 36.1 | 31.9 to 32.7 | 35.8 to 36.6 | |
+| Byte-strided (the reader's K order strided in V) | 54.1 | 39.0 | 56.0 | −29.9 / −45 / −28.0 |
+| k 16380 | 37.9 | 37.5 | 41.4 | |
+| 32, 64, 128 rows | 67.2, 44.4, 40.5 | 69.8, 47.9, 39.7 | 69.8, 47.9, 44.6 | |
 
-On long rows K5 is predicted 20 % fast (2.68 ms against 3.37 at 2048 rows), and KL 11 % fast. So the predicted saving
-there is about 4 ps per element against 11 measured. The choice is right but understated. Strided KL is not in the pack
-model: on the Byte case the predicted loss of the new call is −45 ps against −30 measured, still a loss. These misses
-are §6c.1's (K5) and §6c.10's (KL) to fix, not this section's.
+`host_to_pack_perf` holds the first three regimes within 5 % and the long-row saving within 2.5 ps. The misses that
+remain are KL's own fit, not the floor: at k 16380 (nc 4) KL is predicted 2851 µs against 2414 (its wave and chain terms;
+the floor does not bind), which K5's old deficit used to cancel; at 128 rows KL measures 24.6 ps per element against
+28.3 to 29.3 at 256 rows and more, unexplained (one point, no ncu run); 64 and 32 rows are unchanged.
 
 **Tests.** `host_to_pack_perf` (tests/test_to_pack_perf.py) checks:
 - parity with `imd_output_pack_layout` on random plans, packings and readers, and the phase structure (prefix bit for
@@ -7764,3 +7829,13 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   `IMD_PERF_PHASE_COUNT` 19), and `imd_perf_calib_t.to_pack[16]` (3760 → 3888 bytes) with the optional keys
   `to_pack.*`. The shipped RTX 4090 table gains them. Python: `host.predict_to_pack`, `Calibration.to_pack`.
 - No change to any existing prediction, plan, kernel or byte.
+
+## Host API 28 (§6c.1's DRAM floor; issue 135)
+
+- `imd_perf_calib_t` gains `dram_stream_bytes_per_s` and `dram_gather_ratio` (3888 → 3904 bytes) with the optional
+  format-2 keys `dram.stream_bytes_per_s` and `dram.gather_ratio`. A K5 or KL phase takes at least its DRAM bytes at the
+  stream rate; a gathered KL operand's floor is times the ratio. Without the keys, or with a v27 or smaller struct, every
+  prediction is API 27's bit for bit.
+- The shipped RTX 4090 table gains both keys (9.0e11 bytes per second, 1.34). Its K5 and KL predictions of large
+  calls change (§6c.1 "DRAM floor": fit and hold-out errors); no other table, plan, kernel or byte changes.
+- Python: `Calibration.dram`; `_PerfCalib` mirrors the new fields.

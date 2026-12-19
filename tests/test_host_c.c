@@ -509,10 +509,13 @@ int main(void) {
      * 3688 (pack_l2_hit_bytes at 3680); v13 (DESIGN v1.18 §6c.8): 3744, seven doubles from
      * clock_boost_mhz at 3688 to pack_l2_planes at 3736 */
     /* v16 (DESIGN §6i.5): 3760, peak_fp64_tc_flops_per_s at 3744, hw_family at 3752; v27 (DESIGN
-     * §6c.13): 3888, to_pack[16] at 3760 */
+     * §6c.13): 3888, to_pack[16] at 3760; v28 (§6c.1 "DRAM floor"): 3904, dram_stream_bytes_per_s
+     * at 3888, dram_gather_ratio at 3896 */
     CHECK(offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
           offsetof(imd_perf_calib_t, hw_family) == 3752);
-    CHECK(sizeof(imd_perf_calib_t) == 3888 && offsetof(imd_perf_calib_t, to_pack) == 3760 &&
+    CHECK(sizeof(imd_perf_calib_t) == 3904 && offsetof(imd_perf_calib_t, dram_stream_bytes_per_s) == 3888 &&
+          offsetof(imd_perf_calib_t, dram_gather_ratio) == 3896 && IMD_HOST_API_VERSION >= 28);
+    CHECK(offsetof(imd_perf_calib_t, to_pack) == 3760 &&
           IMD_PERF_TO_PACK_CAPACITY == 16 && IMD_PERF_TO_PACK_COUNT == 13);
     CHECK(offsetof(imd_perf_calib_t, energy_byte_f_pj) == 3672 &&
           offsetof(imd_perf_calib_t, pack_l2_hit_bytes) == 3680 && IMD_HOST_API_VERSION >= 13);
