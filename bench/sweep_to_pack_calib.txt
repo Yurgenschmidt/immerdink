@@ -1,0 +1,40 @@
+# imd_contract_to_pack (DESIGN §6c.13): the calibration sweep of the K6 phases on one RTX 4090 at
+# 450 W (nvidia-smi power limit), N 8, mixed scales, immerdink d654b4d, Release with IMMERDINK_PROFILE
+# and IMMERDINK_BUILD_TESTS. Measured with bench/to_pack_tile.cu (the labelled form; reps 20, the
+# first third warm-up) and fitted by bench/to_pack_fit.py; tests/test_to_pack_perf.py checks that the
+# shipped table (src/host/calib/rtx4090_sm89.calib, to_pack.*) reproduces K6P + K6 + K6X within tol.
+#   writer V(Vlab) = X(Xlab) Y(Ylab); reader A(Alab) = T(Tlab) V(Vlab) reading V packed (imd_pack_desc_for,
+#   operand 1). rows and k are the reader's pack rows and row length (imd_output_pack_layout); load is
+#   K6's load, counted by the launch hook.
+# Groups:
+#   ladder   the DF-CCSD ladder tile (c 64, Q 2976, o 48): Word (d 1472), Shift (d 1470), Byte (the reader
+#            T(ijdc): its fastest contracted index is not V's fastest)
+#   k        Shift, k 60 to 16380 at about 1.2e8 elements: the per-row floor (k6_row, k6_p) and the L2 hit
+#            of K6's second read of W (k 4092: every row's W of a full wave fits l2_bytes)
+#   rows     Shift, long rows (k 94080), rows 32 to 4096 (1/16 to 8 waves of 4 x 128 rows): the single-block
+#            term (k6_block) and the row-count independence of the per-element rate
+#   markall  every row sent to K6X (test hook): k6x_marked only; not a fidelity case (marked rows are not
+#            predicted)
+# Times: microseconds, the mean of two runs' medians, phase marks (IMD_PROF): K6P, K6, K6X of
+# imd_contract_to_pack, and K5 (crt), pack prep and pack KL of imd_contract then imd_pack (DESIGN §6c.13's
+# baseline check). tol: the fidelity bound on K6P + K6 + K6X. rows64 has 0.15: one partial wave of 64
+# blocks lies between the single-block term (170 us) and the throughput term with its L2 credit (h 0.47);
+# it runs at 33 ps per element, as with no L2 hit (DESIGN §6c.13, "Gaps").
+# name | X Y V T A | extents | N | markall | load | rows k | K6P K6 K6X K5 prep KL (us) | tol
+word     | acQ bdQ abcd ijcd ijab | a=256,b=8,c=64,d=1472,Q=2976,i=48,j=48 | 8 | 0 | word  | 2048 94208    | 34.8 6423.6 6.8 3376.7 3.1 5407.8 | 0.10
+shift    | acQ bdQ abcd ijcd ijab | a=256,b=8,c=64,d=1470,Q=2976,i=48,j=48 | 8 | 0 | shift | 2048 94080    | 34.8 6637.1 7.0 3364.9 3.6 5433.8 | 0.10
+byte     | acQ bdQ abcd ijdc ijab | a=256,b=8,c=64,d=1472,Q=2976,i=48,j=48 | 8 | 0 | byte  | 2048 94208    | 33.4 16172.4 7.1 3377.2 3.6 7054.1 | 0.10
+k60      | acQ bdQ abcd ijcd ijab | a=250000,b=8,c=2,d=30,Q=64,i=2,j=2     | 8 | 0 | shift | 2000000 60    | 1122.3 16344.6 2407.4 2100.2 12.3 2214.4 | 0.10
+k252     | acQ bdQ abcd ijcd ijab | a=59520,b=8,c=2,d=126,Q=64,i=2,j=2     | 8 | 0 | shift | 476160 252    | 344.1 4328.4 775.7 2101.2 5.1 2132.5 | 0.10
+k1020    | acQ bdQ abcd ijcd ijab | a=14700,b=8,c=2,d=510,Q=64,i=2,j=2     | 8 | 0 | shift | 117600 1020   | 161.3 2129.4 193.6 2101.0 3.1 2118.3 | 0.10
+k4092    | acQ bdQ abcd ijcd ijab | a=3665,b=8,c=2,d=2046,Q=64,i=2,j=2     | 8 | 0 | shift | 29320 4092    | 52.6 2182.2 50.2 2105.3 3.1 2109.0 | 0.10
+k16380   | acQ bdQ abcd ijcd ijab | a=916,b=8,c=2,d=8190,Q=64,i=2,j=2      | 8 | 0 | shift | 7328 16380    | 74.3 3518.4 15.4 2136.1 3.1 2413.5 | 0.10
+rows32   | acQ bdQ abcd ijcd ijab | a=4,b=8,c=64,d=1470,Q=2976,i=8,j=8     | 8 | 0 | shift | 32 94080      | 17.8 166.9 3.1 44.1 3.1 155.2 | 0.10
+rows64   | acQ bdQ abcd ijcd ijab | a=8,b=8,c=64,d=1470,Q=2976,i=8,j=8     | 8 | 0 | shift | 64 94080      | 17.4 200.7 3.1 85.0 3.4 178.9 | 0.15
+rows128  | acQ bdQ abcd ijcd ijab | a=16,b=8,c=64,d=1470,Q=2976,i=8,j=8    | 8 | 0 | shift | 128 94080     | 18.4 346.6 3.1 188.4 3.1 295.9 | 0.10
+rows256  | acQ bdQ abcd ijcd ijab | a=32,b=8,c=64,d=1470,Q=2976,i=8,j=8    | 8 | 0 | shift | 256 94080     | 20.0 779.2 3.8 409.2 3.1 706.6 | 0.10
+rows512  | acQ bdQ abcd ijcd ijab | a=64,b=8,c=64,d=1470,Q=2976,i=8,j=8    | 8 | 0 | shift | 512 94080     | 21.7 1644.0 4.1 847.9 3.4 1372.2 | 0.10
+rows1024 | acQ bdQ abcd ijcd ijab | a=128,b=8,c=64,d=1470,Q=2976,i=8,j=8   | 8 | 0 | shift | 1024 94080    | 25.7 3351.3 5.1 1688.3 3.4 2727.1 | 0.10
+rows2048 | acQ bdQ abcd ijcd ijab | a=256,b=8,c=64,d=1470,Q=2976,i=8,j=8   | 8 | 0 | shift | 2048 94080    | 34.8 6650.9 7.1 3367.9 3.1 5423.1 | 0.10
+rows4096 | acQ bdQ abcd ijcd ijab | a=512,b=8,c=64,d=1470,Q=2976,i=8,j=8   | 8 | 0 | shift | 4096 94080    | 51.7 13379.0 10.2 6732.6 4.0 10898.9 | 0.10
+markall  | acQ bdQ abcd ijcd ijab | a=256,b=8,c=64,d=1470,Q=2976,i=48,j=48 | 8 | 1 | shift | 2048 94080    | 34.8 5.1 22804.9 3364.1 3.4 5415.0 | -
