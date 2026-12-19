@@ -1001,8 +1001,11 @@ workspace_size = Σ_regions align(bytes), regions in this order at 256-aligned o
 plan device bytes (imd_plan_device_bytes) [v1.2]
                = 8·(2m + 2n + 2k + 3b)   if vec_mode = IMD_VEC_RESIDENT and b·m·n > 0
                = 0                       otherwise
-[v1.26] imd_contract_to_pack only (§6j), after the total above (b'r' rows of k' in the reader's pack):
+[v1.26] imd_contract_to_pack only (§6j), after W (b'r' rows of k' in the reader's pack):
+wg          4                           the 4 bytes right after W's last byte (K6's Shift load reads them; K6P zeroes them);
+                                        in W's alignment gap unless W ends on a multiple of 256
 tv          24·(b'r' + k')              int64 W offset, σ index, τ index per reader row and per reader k̄
+tg          16·⌈k'/4⌉                   int32 W offset, σ index, τ index, 0 per group of 4 k̄ (K6's index when they fit)
 tm          1·b'r'                      u8 marks: rows left to K6X
 ts          16                          int32 E_r, E_max, any writer flag, 0
 ```
@@ -6465,7 +6468,7 @@ typedef struct {
   int32_t  status, reason;   /* as returned; reason IMD_OUTPUT_PACK_*                            */
   int32_t  kernel_launches;  /* the plan's, with K5 (and k5_nan) replaced by K6P, K6, K6X        */
   uint64_t pack_bytes;       /* imd_pack_layout(reader).pack_bytes                               */
-  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack (§4a, rows tv, tm, ts)         */
+  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack (§4a, rows wg, tv, tg, tm, ts) */
   int64_t  rows, row_length; /* the reader's b·r (one block of K6 each) and k                    */
 } imd_output_pack_t;
 imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B, const imd_tensor_t* C,
@@ -6530,8 +6533,8 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 
 | Kernel | Grid | What it does |
 |---|---|---|
-| K6P | small | writes the pack's bytes that belong to no row (alignment gaps, the tail) and each row's K padding [k, k̂) in every plane; the index vectors (tv); E_r = min σ + min τ, E_max = max σ + max τ and "any writer flag" (ts); clears the marks (tm) |
-| K6 | one block per reader row, ≥ 256 threads (L8c's depth bound at k = 2^24) | if ts says so, marks the row and returns. Pass 1: z, d, s, d_m, reduced over the block; the interval test; σ' and flag 0, or a mark. Pass 2: z, X, a', and the residues SMod(a', p_l) of every plane through the pack emitter (§3.4.1) |
+| K6P | small | writes the pack's bytes that belong to no row (alignment gaps, the tail) and each row's K padding [k, k̂) in every plane; the guard after W (wg, zero); the index vectors (tv), and the group records (tg) when K6 reads them; E_r = min σ + min τ, E_max = max σ + max τ and "any writer flag" (ts); clears the marks (tm) |
+| K6 | one block per reader row, ≥ 256 threads (L8c's depth bound at k = 2^24); on the Shift load compiled for at least 4 resident blocks per SM (`kK6MinBlocks`, a launch bound: at most 64 registers; the Byte and Word loads have none, the Word load having measured no gain from it on the RTX 4090 and the Byte load not timed) | if ts says so, marks the row and returns. Pass 1: z, d, s, d_m, reduced over the block; the interval test; σ' and flag 0, or a mark. Pass 2: z, X, a', and the residues SMod(a', p_l) of every plane through the pack emitter (§3.4.1) |
 | K6X | one block per reader row | returns unless the row is marked. K5's decode of each element (CRT, RN53; a flagged writer side or an overflow is non-finite), K1's integer row rule (§3.2), the pack emitter: the row's σ', flag and residues |
 
 - An element's W offset, σ index and τ index are sums over C's modes of one term each, so tv holds, for every reader
@@ -6539,9 +6542,16 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
   in the reader's row classes and in its K class. K6 adds two entries per element. Where consecutive k̄ of the reader are
   consecutive bytes of W (the reader's fastest K index is the writer's j̄), K6 loads the 4 bytes of a group of a plane
   at once: in one aligned 4-byte load when that index's extent and every other W unit are multiples of 4, else from
-  the two aligned words that hold them, with a funnel shift (a group across the end of a run of that index takes one
-  byte per element). Elsewhere one byte per element. Any order is correct; this one is faster.
-- K6 reads W, σ, τ, tv and ts, and writes tm and the rows it decides: W's padding columns j̄ ≥ n are never read. K6X reads W, σ, τ, fA, fB, tv and tm.
+  the aligned word that holds the first byte and the next aligned word (an immediate offset: no address per plane),
+  with a funnel shift (a group across the end of a run of that index takes one byte per element). Elsewhere one byte
+  per element. Any order is correct; this one is faster.
+- A group of those 4-byte loads takes its W offset, σ index and τ index from one 16-byte record (int32, region tg,
+  written by K6P) when every k̄ entry fits int32: the k̄ units are ≥ 0, so the host checks Σ (extent − 1)·unit ≤ 2^31 − 1
+  for each of the three. Neighbouring threads then read adjacent records, against three 8-byte entries 32 bytes apart
+  in tv: on an H200 at the ladder tile, 1.9 L2 sectors per request against 4.5 (Nsight Compute). Otherwise (a W plane
+  of more than 2 GB) K6 reads tv. `spec/to_pack.py` `k6_group_records` is the rule; the bytes are the same either way.
+- K6 reads W, σ, τ, tv (or tg) and ts, and writes tm and the rows it decides. W's padding columns j̄ ≥ n, and the guard wg,
+  are read only as the unused second word of an aligned Shift group (shift 0): their values reach no byte. K6X reads W, σ, τ, fA, fB, tv and tm.
 - K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
 
@@ -6549,12 +6559,16 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 
 | Region | Bytes | Contents |
 |---|---|---|
+| wg | 4 | the guard: the 4 bytes right after W's last byte (K6P zeroes them) |
 | tv | 24·(b'r' + k') | int64 (W offset, σ index, τ index) per reader row and per reader k̄ |
+| tg | 16·⌈k'/4⌉ | int32 (W offset, σ index, τ index, 0) of the first k̄ of each group of 4: K6's index where every entry fits int32 (else unused) |
 | tm | b'r' | u8 marks: rows left to K6X |
 | ts | 16 | int32 E_r, E_max, any writer flag, 0 |
 
-at 256-aligned offsets after the writer's total (b'r' and k' are the reader's rows and k). The regions after W also keep
-K6's 4-byte loads of W inside the workspace (a load reads only the aligned words that hold the bytes it needs). **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
+wg right after W, then tv, tg, tm and ts at 256-aligned offsets (b'r' and k' are the reader's rows and k). W ends on a
+multiple of 16, so wg lies in W's alignment gap and costs nothing, unless W ends on a multiple of 256 (then 256 bytes).
+K6's Shift load reads the aligned word that holds a group's first byte and the next aligned word, so up to 4 bytes
+past W's last byte: wg keeps them inside the workspace and written. **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
 partition the pack)]**
 
 **Predicted time.** Not in the §6c model yet. Measured with the prototype of K6 (one H200 at 560 W, N = 8, the ladder
@@ -6568,6 +6582,14 @@ with d = 1472 (aligned loads) K6 takes 33.1 ps and the call saves 12.0 to 13.3 p
 with d = 1470 (shifted loads) K6 takes 35.6 ps and the call saves 9.6 to 10.7 ps. Predicted for d = 1470: K6 33.5
 to 36.5 ps, from the prototype's 35.0 ps with the same loads. With one byte per element K6 took 59.2 ps at d = 1470.
 No row was undecided.
+Then K6's shifted load read its second word at +4 (sm_90: 195.6 instructions per element against 205.1), its index
+from the group records tg, and, on the Shift load only, a launch bound of 4 blocks per SM. Measured with the library on one H200 at 560 W
+(N = 8, the ladder tile a 1024, b 16, c 64, d 1470, Q 2976, two runs; K5 + `imd_pack` 18.7 to 18.9 ps per element of
+C): K6 13.45 to 13.51 ps (14.58 to 14.67 before the three changes), the conversion saves 5.15 to 5.30 ps and the whole
+call 5.10 to 5.55 ps (3.2 to 3.9 before). The record layout alone took K6 to 14.02 to 14.09 ps (4 blocks per SM by
+its registers): the bound is what turns its fewer L2 sectors (1.9 per request against 4.5) into time. On the RTX
+4090 (a 256, b 8) K6 takes 34.3 to 34.5 ps against 35.4 to 35.6, the change small because K6 there is bound by DRAM,
+not by issue.
 
 **Python.** `spec/to_pack.py` is the bit-exact model of K6P, K6 and K6X; `spec/test_to_pack.py` checks it against the
 oracle with planted bugs (each caught); `oracle.contract_to_pack` and `oracle.output_pack_layout` are the reference.
@@ -7623,8 +7645,9 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 
 - Implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26); `imd_contract_to_pack` with the macro
   `IMD_FEATURE_CONTRACT_TO_PACK`, the kernels K6P and K6X in K5's place (every row on the exact path), and the
-  workspace rows tv, tm and ts after W (§4a); then K6, the fast row kernel, between them (K6X writes only the rows
-  K6 leaves). K6P, K6X and K6 are extra kernel indexes 26, 27 and 28. The call launches the query's
+  workspace rows wg, tv, tg, tm and ts after W (§4a); then K6, the fast row kernel, between them (K6X writes only the rows
+  K6 leaves). K6P, K6X and K6 are extra kernel indexes 26, 27 and 28. K6 reads its index from the group records tg
+  where every entry fits int32 (else tv), and on the Shift load is compiled for at least 4 blocks per SM (`kK6MinBlocks`). The call launches the query's
   `kernel_launches`. Not yet: the Python front end. The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
   format, the key, §3 or any existing call.
 - Proofs: PROOFS L8 (the fixed point z, z = 0 iff X = 0, the interval test, the element step) and R7 (X from z and two

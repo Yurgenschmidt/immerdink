@@ -61,6 +61,12 @@ if(Python3_FOUND)
   target_link_libraries(test_k_align PRIVATE imd_host_internal imd_warnings)
   add_test(NAME host_k_align COMMAND test_k_align)
 
+  # DESIGN v1.26 §6j: K6's index layout rule (to_pack_group_records_fit) at the int32 limit and
+  # against brute-force maxima. CPU only.
+  add_executable(test_to_pack_index test_to_pack_index.cpp)
+  target_link_libraries(test_to_pack_index PRIVATE imd_host_internal imd_warnings)
+  add_test(NAME host_to_pack_index COMMAND test_to_pack_index)
+
   # Issue 21: K1's L2 budgets as fractions of the card's L2 (the 4090's values exactly). CPU only.
   add_executable(test_l2_knobs test_l2_knobs.cpp)
   target_link_libraries(test_l2_knobs PRIVATE imd_host_internal imd_warnings)

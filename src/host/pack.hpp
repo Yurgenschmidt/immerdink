@@ -133,6 +133,14 @@ IMD_HOST_INTERNAL int32_t output_pack_reason(const imd_options_t& options, int64
 // (B = b_num / b_den, constants.hpp kToPack). False outside those ranges, or if kappa >= T (no such plan).
 IMD_HOST_INTERNAL bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat);
 
+// v1.26 §6j: whether K6 reads its group records tg (spec/to_pack.py k6_group_records): every
+// k-bar's W offset, sigma index and tau index fits int32. tv is the reader's K0 description (its K
+// class, tv.first[2] .. + tv.count[2], with the writer's three units as strides). Each entry is a
+// sum over those modes of digit x unit, so with every unit >= 0 the largest is the sum of
+// (extent - 1) unit. A negative unit (none today) on a mode of extent >= 2 keeps the vectors.
+struct VecDesc;
+IMD_HOST_INTERNAL bool to_pack_group_records_fit(const VecDesc& tv);
+
 // A pack as a plan sees it (imd_pack_t's copy, or a host query's descriptor): the labels of
 // the pack's X by mode position (they map onto the plan's X by position) and its lowering.
 struct PackSource {

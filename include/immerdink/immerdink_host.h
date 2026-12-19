@@ -535,8 +535,9 @@ typedef struct {
   int32_t  kernel_launches;  /* the plan's (imd_lowering_packed, the reference device), with K5
                                 (and k5_nan) replaced by K6P, K6, K6X; 0 for an empty output     */
   uint64_t pack_bytes;       /* imd_pack_layout(reader).pack_bytes                               */
-  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack: the plan's (§4a / §6b.6), then
-                                tv 24 (rows + row_length), tm rows and ts 16 bytes at 256-aligned
+  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack: the plan's (§4a / §6b.6), the
+                                guard wg (4 bytes right after W), then tv 24 (rows + row_length),
+                                tg 16 ceil(row_length / 4), tm rows and ts 16 bytes at 256-aligned
                                 offsets; 0 for an empty output                                   */
   int64_t  rows, row_length; /* the reader's b r and k                                           */
 } imd_output_pack_t;
