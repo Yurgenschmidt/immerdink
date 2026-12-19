@@ -4867,6 +4867,102 @@ layouts, batches, residue groups, K chunks, a packed operand), the grammar, the 
 `host_perf_sm90` walks through every launch of random plans as `gemm_k4.cu` does and compares all features, bytes and
 counts.
 
+### 6c.13 The phases of `imd_contract_to_pack`: K6P, K6 and K6X **[host API 27; RTX 4090 table only]**
+
+**What it is for.** A caller chooses between `imd_contract` followed by `imd_pack` and `imd_contract_to_pack` (§6j)
+by predicted time. `imd_perf_predict_to_pack` gives the second; `imd_perf_predict` and `imd_perf_predict_pack` give the
+first. (§6c.12 is the user-table line's number; it is not on this line.)
+
+**Phases.** `imd_perf_predict_to_pack(A, B, C, options, packing, reader, request, calib, out)` returns the statuses of
+`imd_output_pack_layout` in its order, and INVALID_VALUE for `out` or `reader` NULL, a short `struct_size`, request
+flags other than 0 (the call is α = 1, β = 0), or an invalid calibration. Its phases are `imd_perf_predict`'s up to K4,
+unchanged; then K6P, K6 and K6X (`IMD_PERF_PHASE_K6P` 16, `_K6` 17, `_K6X` 18) in K5's place; then the call term with 3
+launches in place of K5 (and of `k5_nan` with a packed operand). An empty output has no K6 phases. `workspace_bytes` and
+`pack_bytes` are the query's `ws_bytes` and `pack_bytes`. At a fixed clock (BURST, or `clock_mhz`) the phases before
+K5 are bit-identical to `imd_perf_predict`'s; in SUSTAINED the clock is the call's own, from its power, so they move a little.
+
+**Form.** The three phases have their own class, `IMD_PERF_CLASS_TO_PACK` (16), past `IMD_PERF_CLASS_CAPACITY`: no
+`param[]` slots and no band, so each phase's interval is [t, t]; the call band applies as for any call. Its rates are
+`imd_perf_calib_t.to_pack[]` (ns), keys `to_pack.<name>`. With rows = the reader's pack rows b·r, k its row length,
+E = rows·k, N the moduli, and R = 4·sm_count (K6's resident rows: 4 blocks of one row each per SM, the launch bound of
+the Shift load; a heuristic for the other loads):
+
+    K6P = k6p_launch + k6p_row·rows + k6p_elem·E
+    K6  = max( rows·(k6_row^p + (a·k)^p)^(1/p),  ceil(rows / R)·k·k6_block ),   p = k6_p
+    K6X = k6x_launch + k6x_row·rows
+
+- *The per-element rate a* depends on K6's load, which `imd_output_pack_layout` reports (`load`, host API 27). Byte:
+  a = k6_byte. Word and Shift: a = k6_hit + (1 − h)(k6_word or k6_shift − k6_hit). Here h = min(1, l2_bytes / F) is the
+  share of K6's second read of W that hits L2, and F = min(rows, R)·k·N is the W bytes of the rows in flight.
+- *The row floor.* A row of 256 threads spends a fixed latency in its two passes, its reductions and its shift: about
+  8 ns per row with 512 rows in flight. The p-norm joins that floor and the element term smoothly. At k = 60 the floor
+  dominates (K6 136 ps per element), and above about 1000 elements it is negligible.
+- *The single-block term.* With fewer rows than R, a row's block runs alone over its row: about k·1.8 ns. It is the
+  larger term below about 64 rows of 94080 elements.
+- *Bytes.* K6P counts the pack's bytes of no row, the index vectors and the group records. K6 counts N·E·(3 − h) + 3·rows
+  (W twice, the planes once, σ and the flag). K6X counts the marks. These bytes feed the roofline and the power model.
+
+**Not predicted: marked rows.** K6X re-does each row K6 cannot decide, element by element: about k6x_marked = 118 ps
+per element on the 4090. Which rows are marked depends on the data (PROOFS L8e). A writer operand with a NaN or Inf
+marks every row it meets. The rate is in the calibration and documented, never added. On random data no row was marked.
+
+**Calibration.** The 13 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
+that is absent makes that phase an uncalibrated roofline: its bit in `uncalibrated_phases`, and `IMD_PERF_MARK_NOT_MEASURED`.
+K6 needs k6_row, k6_p and k6_block, plus k6_byte on the Byte load or k6_hit and the load's DRAM rate otherwise. So a
+card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_calib_t` is smaller than the v27 size
+(3888 bytes) gets every K6 phase uncalibrated. The shipped RTX 4090 table (450 W, N 8):
+
+| Key | Value | Source (bench/sweep_to_pack_calib.txt) |
+|---|---|---|
+| k6p_launch, k6p_row, k6p_elem | 18 µs, 0.55 ns, 0.085 ps | the 32-row case; k 60; the slope over 1024 to 4096 rows |
+| k6_row, k6_p | 8.2 ns, 2.8 | k 60 to 4092 (h = 1), within 6 % |
+| k6_hit | 18.2 ps | k 4092 |
+| k6_shift, k6_word | 35.4 ps, 34.3 ps | the ladder tile (h ≈ 0.06): 34.4 and 33.3 ps measured |
+| k6_byte | 83.8 ps | the ladder tile with the reader T(ijdc); L2-sector bound (ncu) |
+| k6_block | 1.8 ns | the 32-row case |
+| k6x_launch, k6x_row | 3 µs, 1.5 ns | every case (1.2 to 1.7 ns per row measured, 2.1 at k 16380) |
+| k6x_marked | 118 ps | the mark-all case (documented only) |
+
+`bench/to_pack_tile.cu` measures a case, and `bench/to_pack_fit.py` derives the keys from a sweep file. It prints the
+fitted and the shipped values and the fidelity of each case. The H200 (50 MB L2, 132 SMs) moves the k at which h
+falls below 1. It needs its own sweep and fit: until then it has no to_pack keys, and every K6 phase is uncalibrated there.
+
+**Fidelity** (the shipped table against the 16 timed cases, K6P + K6 + K6X): within 3.4 % on the ladder tile, k 60, k
+1020 to 16380, and 32 rows or 256 rows and more. The misses are k 252 (−5.1 %), 128 rows (+8.6 %), and 64 rows (−13.7 %).
+At 64 rows, 64 blocks run at 33 ps per element, as with no L2 hit. With h = 0.47 the model gives a = 27 ps, and K6 is the
+single-block term, 169 µs against 201 measured. A row's second read evidently does not find its first in L2 here. This is one
+point, so no term is added, and the test allows it 15 %.
+
+**Gaps.**
+- The rates are measured at N 8 only and are not scaled with N: the per-element rates of another N are an assumption.
+- The Byte load's bytes are 3N per element (24 at N 8; 25 measured with ncu).
+- Word and Byte share Shift's occupancy (R).
+- K6P's per-row cost grows with k (0.55 ns at k ≤ 252, up to 1.8 ns at k 4k): under 1.5 ps per element for k ≥ 1000.
+
+**The baseline it is compared with** (the existing model, not changed here): on the same cases, `imd_perf_predict`'s
+K5 plus `imd_perf_predict_pack`'s prep and KL against the measured K5 + `imd_pack`, in ps per element of C:
+
+| Regime | Measured | Predicted (COLD) | Miss |
+|---|---|---|---|
+| Long rows (k 94080, 256 to 4096 rows; the ladder tile) | 45.5 to 46.5 | 39.0 to 39.3 | −6.5 to −7.2 |
+| Rows up to about 4k (k 60 to 4092: KL's second read hits L2) | 35.2 to 36.1 | 31.9 to 32.7 | −3.2 to −3.3 |
+| Byte-strided (the reader's K order strided in V) | 54.1 | 39.0 | −15.1 |
+| 32 rows | 67.2 | 69.8 | +2.6 |
+
+On long rows K5 is predicted 20 % fast (2.68 ms against 3.37 at 2048 rows), and KL 11 % fast. So the predicted saving
+there is about 4 ps per element against 11 measured. The choice is right but understated. Strided KL is not in the pack
+model: on the Byte case the predicted loss of the new call is −45 ps against −30 measured, still a loss. These misses
+are §6c.1's (K5) and §6c.10's (KL) to fix, not this section's.
+
+**Tests.** `host_to_pack_perf` (tests/test_to_pack_perf.py) checks:
+- parity with `imd_output_pack_layout` on random plans, packings and readers, and the phase structure (prefix bit for
+  bit at BURST, no K5);
+- that an empty output has no K6 phases;
+- monotonicity in rows and in k for each load;
+- each missing key against the phases that need it, and the v26-sized calibration;
+- the grammar;
+- the fidelity on bench/sweep_to_pack_calib.txt (10 %, 64 rows 15 %), and that the library equals bench/to_pack_fit.py's model.
+
 ## 6e. Hot-path planner queries from Python [v1.11]
 
 Eric (2026-10-05): **"Planner calls will be very many one at a time calls on a hot path"**
@@ -6440,7 +6536,8 @@ against the oracle and `to_pack_workspace`), and `imd_contract_to_pack` with `IM
 checks, the front half of `imd_contract`, K6P, K6 for the rows it decides, and K6X for the rest (issue 135 steps 4
 and 5). The call launches exactly the query's `kernel_launches`. `tests/test_contract_to_pack.py` checks every byte
 of the pack against `imd_contract_packed` + `imd_pack` and the oracle, and K6's marks against `spec/to_pack.py`.
-Not yet: the Python front end. The agreement with the caller is docs/NOTES-contract-to-pack.md.
+Host API 27: the query also reports K6's load and index layout (`load`, `records`), and `imd_perf_predict_to_pack`
+predicts the call (§6c.13). Not yet: the Python front end. The agreement with the caller is docs/NOTES-contract-to-pack.md.
 
 **What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
 element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
@@ -6571,7 +6668,8 @@ K6's Shift load reads the aligned word that holds a group's first byte and the n
 past W's last byte: wg keeps them inside the workspace and written. **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
 partition the pack)]**
 
-**Predicted time.** Not in the §6c model yet. Measured with the prototype of K6 (one H200 at 560 W, N = 8, the ladder
+**Predicted time.** `imd_perf_predict_to_pack` (host API 27, §6c.13) predicts the call from K6's load and the reader's
+rows and row length, with the 4090 table's to_pack keys. The measurements behind it follow. Measured with the prototype of K6 (one H200 at 560 W, N = 8, the ladder
 tile a 1024, b 16, c 64, d 1470, alternating with K5 + `imd_pack` after the same product in one stream): 5.87 ps saved
 per element of C on the conversion alone, 6.03 ps over the whole tile. The prototype covered b = 1, k a multiple of 64
 and r a multiple of 16, and wrote no K padding, tail or flags; the library's K6P, index vectors and K6X are not in that
@@ -7656,3 +7754,13 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   oracle test (15) (`oracle.contract_to_pack`, `oracle.output_pack_layout`). No TLA+ model: the call adds no protocol
   between streams beyond `imd_contract`'s, and its bytes are checked against the oracle.
 - The kernel names K6P, K6 and K6X are new; "KC" stays K_c, the K-chunk length.
+
+## Host API 27 (§6j's load kind and §6c.13's prediction; issue 135)
+
+- `imd_output_pack_t` gains `load` (`IMD_OUTPUT_PACK_LOAD_BYTE` 0, `_WORD` 1, `_SHIFT` 2: the load K6 uses) and `records`
+  (1 when K6 reads its index from the group records tg). It grows from 48 to 56 bytes. The library writes the two only
+  when `struct_size` ≥ 56, and an API-26 caller sees nothing past byte 48. `spec/to_pack.py` `to_pack_load` is the rule.
+- `imd_perf_predict_to_pack`, the class `IMD_PERF_CLASS_TO_PACK` (16), the phases K6P, K6 and K6X (16 to 18;
+  `IMD_PERF_PHASE_COUNT` 19), and `imd_perf_calib_t.to_pack[16]` (3760 → 3888 bytes) with the optional keys
+  `to_pack.*`. The shipped RTX 4090 table gains them. Python: `host.predict_to_pack`, `Calibration.to_pack`.
+- No change to any existing prediction, plan, kernel or byte.
