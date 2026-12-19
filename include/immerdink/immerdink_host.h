@@ -857,8 +857,9 @@ typedef struct {
                                      read + write stream (a copy). A K5 or KL phase takes at
                                      least its DRAM bytes at this rate; 0: no floor           */
   double dram_gather_ratio; /* key dram.gather_ratio (0, or >= 1): the floor of a KL operand
-                               whose K indices are not one run of stride 1 along k-bar, over
-                               that of a unit-stride one at the same bytes; 0: 1             */
+                               read along k-bar whose K indices start with a run of fewer
+                               than 4 contiguous values (one 32-byte sector), over that of a
+                               unit-stride one at the same bytes; 0: 1                       */
 } imd_perf_calib_t;
 
 /* The shipped calibration (RTX 4090, sm_89). out->struct_size must be set; SUCCESS. A
