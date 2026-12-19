@@ -110,6 +110,8 @@ Not implemented yet: no library, API or layout change until §6i's gates pass. C
 
 v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is implemented too (host API 25), marked **[v1.25]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
 
+v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the library code is not. Marked **[v1.26]**.
+
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
 - Uchino et al., arXiv:2508.03984 [SC25].
@@ -999,6 +1001,10 @@ workspace_size = Σ_regions align(bytes), regions in this order at 256-aligned o
 plan device bytes (imd_plan_device_bytes) [v1.2]
                = 8·(2m + 2n + 2k + 3b)   if vec_mode = IMD_VEC_RESIDENT and b·m·n > 0
                = 0                       otherwise
+[v1.26] imd_contract_to_pack only (§6j), after the total above (b'r' rows of k' in the reader's pack):
+tv          24·(b'r' + k')              int64 W offset, σ index, τ index per reader row and per reader k̄
+tm          1·b'r'                      u8 marks: rows left to K6X
+ts          16                          int32 E_r, E_max, any writer flag, 0
 ```
 **[spec: Pipeline LayoutExact, RegionsUsed, PlanBytesExact, pos_resident_*,
 neg_resident_ws_vec, neg_resident_reads_ws]**
@@ -6422,6 +6428,139 @@ FFMA or 3×TF32; TF32 only as an explicit opt-in) and its own typed `imd_contrac
 §6i.5 ABI break also adds `struct_size`, `dtype` and `compute` to `imd_options_t` so that FP32
 is additive. Details: NOTES-HWGEMM §4.6.
 
+## 6j. A product written as a reader's pack: `imd_contract_to_pack` [v1.26]
+
+**State.** Designed (2026-12-17): this section, PROOFS L8 and R7, the certificates `cert_to_pack_fixed` and
+`cert_to_pack_interval` (`spec/params.py`), the model `spec/to_pack.py` with `spec/test_to_pack.py`, and oracle
+test (15). No library code yet: the host query, the device call and the kernels follow in that order. The agreement
+with the caller is docs/NOTES-contract-to-pack.md.
+
+**What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
+element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
+into FP64 outputs (§3.6, §3.7). A **reader** is a later emulated contraction that reads C as a packed operand (§6b):
+its **pack** holds per row a shift σ, a flag byte and N planes of int8 residues (§6b.4). Today a caller pays for K5's
+decode, then `imd_pack`'s pass over the FP64 C, and keeps C's FP64 buffer between the two.
+`imd_contract_to_pack` writes the reader's pack straight from W. Its bytes are, by definition, those of
+
+    imd_contract(plan, α = 1, A, B, β = 0, C);  imd_pack(reader, C, packed)
+
+so the packed format, the key, the reader and its results do not change, and no FP64 C exists. For the DF-CCSD ladder
+intermediate V(abcd) = X(acQ) Y(bdQ), read by t2(ijcd) V(abcd), this is most of one FP64 round trip per element of V.
+
+**Scope.** Mode EMULATE, N from 2 to 8, round to nearest (RN), α = 1 and β = 0. At N ≤ 8 the product of the moduli
+is P < 2^64, so X fits one signed 64-bit word and is recovered exactly from a fixed-point sum (L8a, R7): no element is
+ever approximated. Everything else is refused with a reason (below).
+
+**Functions.**
+```c
+/* immerdink_host.h (host API 26) */
+enum { IMD_OUTPUT_PACK_OK = 0, IMD_OUTPUT_PACK_NO_W = 1, IMD_OUTPUT_PACK_MODULI = 2,
+       IMD_OUTPUT_PACK_ROUNDING = 3, IMD_OUTPUT_PACK_MODES = 4, IMD_OUTPUT_PACK_ROW_LENGTH = 5 };
+typedef struct {
+  uint32_t struct_size;      /* in: sizeof(imd_output_pack_t) as the caller compiled it          */
+  int32_t  status, reason;   /* as returned; reason IMD_OUTPUT_PACK_*                            */
+  int32_t  kernel_launches;  /* the plan's, with K5 (and k5_nan) replaced by K6P, K6, K6X        */
+  uint64_t pack_bytes;       /* imd_pack_layout(reader).pack_bytes                               */
+  uint64_t ws_bytes;         /* workspace of imd_contract_to_pack (§4a, rows tv, tm, ts)         */
+  int64_t  rows, row_length; /* the reader's b·r (one block of K6 each) and k                    */
+} imd_output_pack_t;
+imd_status_t imd_output_pack_layout(const imd_tensor_t* A, const imd_tensor_t* B, const imd_tensor_t* C,
+                                    const imd_options_t*, const imd_packing_t*,   /* NULL: both in-line */
+                                    const imd_pack_desc_t* reader, imd_output_pack_t* out);
+/* immerdink.h (IMD_FEATURE_CONTRACT_TO_PACK) */
+imd_status_t imd_contract_to_pack(imd_plan_t, const imd_operand_t* A, const imd_operand_t* B,
+                                  imd_pack_t reader, void* packed, size_t packed_bytes,
+                                  void* ws, size_t ws_bytes, cudaStream_t);
+```
+- `reader->tensor` describes C under the reader's labels: mode p of the reader's tensor is mode p of C, with the same
+  extent and stride (labels are matched by position, as in §6b.12). The reader's classes and orders are its own.
+- The plan is an ordinary one (`imd_plan_create` or `imd_plan_create_packed`); A and B are passed as to
+  `imd_contract_packed`. The `data` of a packed operand may be NULL and is never read: a flagged output is non-finite
+  on every path (§3.7, §6b.12), and `imd_pack` counts a non-finite value as 0 and sets the row's flag to 1 (§3.1).
+- `imd_output_pack_layout` needs no GPU. Statuses and reasons, in this order: NULL pointers or `struct_size` →
+  INVALID_VALUE; the plan's own checks (§6, §6b.5, §3.2 RN acceptance) → their status; `imd_pack_layout(reader)` → its
+  status; then NOT_SUPPORTED with a reason, else SUCCESS with reason OK:
+  1. MODULI: N > 8, or the reader's N is not the plan's;
+  2. ROUNDING: the plan or the reader is not RN;
+  3. NO_W: the plan has no residues: mode DIRECT or HWGEMM, or k ≤ 1 (k = 0, or K empty after §5);
+  4. MODES: the reader's tensor is not C (another rank; at some position another extent or stride; a label used twice);
+  5. ROW_LENGTH: the reader's k > 2^24 (L8c is certified up to there).
+  An empty output is reason OK with `pack_bytes` = 0.
+- `imd_contract_to_pack` checks, in order: A, B or `reader` NULL, and each operand's packed rule and key as
+  `imd_contract_packed` step 1 → INVALID_VALUE / PACK_MISMATCH; the reasons above → NOT_SUPPORTED; the null rule (`data`
+  of an in-line operand, `packed` of a packed one, `packed` when `pack_bytes` > 0, `ws` when the workspace is > 0) →
+  INVALID_VALUE; an empty pack → SUCCESS, nothing touched; ALIASING: `[packed, packed + pack_bytes)` against A and B's
+  data and packs and the workspace, and the workspace against the inputs; MISALIGNED (`packed`, `ws` and input packs
+  256 bytes, data 8); `packed_bytes` below `pack_bytes`, an input's `packed_bytes` below its `pack_bytes`, or `ws_bytes`
+  below the query's `ws_bytes` → INSUFFICIENT_WORKSPACE. Then it only launches kernels: no allocation, no synchronization, capturable.
+- **The bytes.** After the call, `[packed, packed + pack_bytes)` holds exactly the bytes of the two calls above, for
+  every plan, operand form and GPU **[oracle: `contract_to_pack`, test (15)]**. No byte outside that range is written,
+  and no input is written. It equals `imd_pack_begin` followed by one piece covering X (§6b.12): every row is written,
+  so no flag is 2. A writer row or column with flag 1 or 2 gives the reader rows it meets flag 1.
+
+**The method** (proofs: PROOFS L8, R7; constants: `params.to_pack_constants`). For one reader row of k elements h,
+each with its residues `W_l(h)` (bytes in [0, p_l)) and the shift `E(h) = σ_i + τ_j` of its writer row and column:
+
+    w_l  = round(2^64 q_l / p_l),  q_l = (P/p_l)^-1 mod p_l                            per N, exact (cert)
+    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 283)
+    X    = X0 + u + 256 j,  X0 = ⌊z P / 2^64⌋,  u = (W_0 − X0) mod 256,
+           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 211)
+    D    = RN53(X 2^-E)      the FP64 value K5 would write; σ' = §3.2's RN rule over the row's D
+    a'   = RN(D 2^σ'),  computed as  fma(binary64(X), 2^t, 1.5·2^52),  t = σ' − E clamped to [−100, 100]   (L8d)
+
+The scale σ' needs the whole row, before any a'. Pass 1 decides it in binary64 with an interval (L8c): with any
+integer E_r ≤ every E, d = min(E − E_r, 400), s the binary64 sum of `(z 2^(−64−d))²` along a tree of depth ≤ 2^16 + 64,
+d_m the least d with z ≠ 0, Â a double ≥ B √k 2^-64, ρ = (2T − κ)²/(4P²) and η = 2^-35:
+
+    lo = (√s (1 − η) − Â 2^-d_m)² (1 − η),    hi = (√s (1 + η) + Â 2^-d_m)² (1 + η)
+    if s > 2^-700, lo > 0 and ⌊log4(ρ/lo)⌋ = ⌊log4(ρ/hi)⌋:  σ' = that value + E_r,  else the row is undecided
+
+The power `2^(−64−d)` is built from its exponent field, which holds it only for d ≤ 958; the clamp at 400 also keeps
+x² ≥ 2^-928 normal (L8c step 4), and s > 2^-700 bounds the error of the clamped elements (L8c step 3).
+Every z = 0 means a zero row (σ' = 0), since z = 0 iff X = 0 (L8b). Each rounding of pass 1 is inside η; that is what
+L8c proves and `cert_to_pack_interval` checks at the real constants. An undecided row and any row of a call whose
+writer has a flag, or an E outside [−960, 1022], takes the exact path. Which rows take it cannot be seen in the bytes
+(L8e), so an implementation may send any row there.
+
+**How it runs.** The plan's kernels up to the last K4 run as in `imd_contract`; then, in K5's place:
+
+| Kernel | Grid | What it does |
+|---|---|---|
+| K6P | small | writes the pack's bytes that belong to no row (alignment gaps, the tail) and each row's K padding [k, k̂) in every plane; the index vectors (tv); E_r = min σ + min τ, E_max = max σ + max τ and "any writer flag" (ts); clears the marks (tm) |
+| K6 | one block per reader row, ≥ 256 threads (L8c's depth bound at k = 2^24) | if ts says so, marks the row and returns. Pass 1: z, d, s, d_m, reduced over the block; the interval test; σ' and flag 0, or a mark. Pass 2: z, X, a', and the residues SMod(a', p_l) of every plane through the pack emitter (§3.4.1) |
+| K6X | one block per reader row | returns unless the row is marked. K5's decode of each element (CRT, RN53; a flagged writer side or an overflow is non-finite), K1's integer row rule (§3.2), the pack emitter: the row's σ', flag and residues |
+
+- An element's W offset, σ index and τ index are sums over C's modes of one term each, so tv holds, for every reader
+  row and every reader k̄, the three partial sums (int64): `λ m n̂ + ī n̂ + j̄`, `λ m + ī`, `λ n + j̄` split by the modes
+  in the reader's row classes and in its K class. K6 adds two entries per element. Where consecutive k̄ of the reader are
+  consecutive bytes of W (the reader's fastest K index is the writer's j̄), K6 loads 4 bytes of a plane at once;
+  elsewhere one. Any order is correct; this one is faster.
+- K6 reads W, σ, τ, tv and ts, and writes tm and the rows it decides: W's padding columns j̄ ≥ n are never read. K6X reads W, σ, τ, fA, fB, tv and tm.
+- K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
+- A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
+
+**Workspace** (§4a): the writer plan's regions (§4a, or §6b.6 with packed operands), W last, then
+
+| Region | Bytes | Contents |
+|---|---|---|
+| tv | 24·(b'r' + k') | int64 (W offset, σ index, τ index) per reader row and per reader k̄ |
+| tm | b'r' | u8 marks: rows left to K6X |
+| ts | 16 | int32 E_r, E_max, any writer flag, 0 |
+
+at 256-aligned offsets after the writer's total (b'r' and k' are the reader's rows and k). The regions after W also keep
+K6's 4-byte loads of W inside the workspace. **[cert: cert_workspace (§6j part), cert_pack_layout (K6P and the rows
+partition the pack)]**
+
+**Predicted time.** Not in the §6c model yet. Measured with the prototype of K6 (one H200 at 560 W, N = 8, the ladder
+tile a 1024, b 16, c 64, d 1470, alternating with K5 + `imd_pack` after the same product in one stream): 5.87 ps saved
+per element of C on the conversion alone, 6.03 ps over the whole tile. The prototype covered b = 1, k a multiple of 64
+and r a multiple of 16, and wrote no K padding, tail or flags; the library's K6P, index vectors and K6X are not in that
+figure. Random rows of 64 elements: 0 of 20,000 undecided (model).
+
+**Python.** `spec/to_pack.py` is the bit-exact model of K6P, K6 and K6X; `spec/test_to_pack.py` checks it against the
+oracle with planted bugs (each caught); `oracle.contract_to_pack` and `oracle.output_pack_layout` are the reference.
+The front end (§6d) gets `Plan.contract_to_pack` and `host.output_pack_layout` with the device code.
+
 ## 7. What was considered and rejected
 
 | Option | Why not |
@@ -7467,3 +7606,16 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   `host.predict_pack_piece`.
 - `imd_pack_begin` is extra kernel index 24 (`kp_begin`). No change to the packed format, the key or any existing call.
 - Planned as host API 18, a number no library in `dev` ever had.
+
+## v1.26 (§6j `imd_contract_to_pack`: a product written as a reader's pack; designed 2026-12-17)
+
+- Designed, not implemented: `imd_output_pack_layout` and `imd_output_pack_t` (host API 26), `imd_contract_to_pack` and
+  the macro `IMD_FEATURE_CONTRACT_TO_PACK`, the kernels K6P, K6 and K6X in K5's place, and the workspace rows tv, tm and
+  ts after W (§4a). The bytes are those of `imd_contract` (α = 1, β = 0) followed by `imd_pack`: no change to the packed
+  format, the key, §3 or any existing call.
+- Proofs: PROOFS L8 (the fixed point z, z = 0 iff X = 0, the interval test, the element step) and R7 (X from z and two
+  residues), by hand. Certificates: `cert_to_pack_fixed`, `cert_to_pack_interval`; `cert_workspace` and
+  `cert_pack_layout` cover the new regions. Model: `spec/to_pack.py`, tested by `spec/test_to_pack.py` (with mutants) and
+  oracle test (15) (`oracle.contract_to_pack`, `oracle.output_pack_layout`). No TLA+ model: the call adds no protocol
+  between streams beyond `imd_contract`'s, and its bytes are checked against the oracle.
+- The kernel names K6P, K6 and K6X are new; "KC" stays K_c, the K-chunk length.
