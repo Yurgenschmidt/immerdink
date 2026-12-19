@@ -27,6 +27,20 @@ imd_status_t enqueue_contract(const ExecPlan& p, double alpha, const double* A, 
                               double beta, double* C, void* ws, cudaStream_t stream,
                               const void* const* packed = nullptr);
 
+// v1.26 (DESIGN §6j): imd_contract_to_pack's launches after its checks (api.cpp). `w` is the
+// writer's plan, `r` the reader's pack_exec (N, b, m = r, k, k_hat and the §3.2 constants), `pl`
+// the reader's layout. `tv` describes the index vectors: class 0 (I) is the reader's rows (its R
+// labels, then its L labels: row q = lambda r + rho) and class 2 (K) its k-bar, each mode with its
+// extent and, in stride[0..2], what one step of it adds to the W offset, the sigma index and the
+// tau index of the writer (§6j "How it runs"). The workspace: the writer's regions, then tv, tm
+// and ts at `tp`'s offsets. Runs enqueue_contract's front half (alpha = 1) and then, in K5's
+// place, K6P and K6X (every row takes the exact path). SUCCESS or CUDA_ERROR.
+imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const double* B,
+                                      const void* const* packed_in, const ExecPlan& r,
+                                      const PackLayout& pl, const VecDesc& tv,
+                                      const ToPackLayout& tp, void* packed, void* ws,
+                                      cudaStream_t stream);
+
 // imd_pack (contract.cu, DESIGN v1.7 §6b): the packed bytes of X on `stream`. `p` is the pack's
 // pack_exec (libimmerdink_host) with kl_lg_rows from pack_kl_lg_rows; `pl` its layout
 // (offsets, region bytes, total). Writes X's scatter vectors into `ws` (pack_ws_bytes), every
@@ -61,7 +75,7 @@ cudaError_t kernel_occupancy_w(int32_t kernel, int32_t w, int32_t* out);
 cudaError_t kernel_versions(int32_t kernel, int32_t w, int32_t* binary, int32_t* ptx);
 // The same for the launches without an IMD_PERF_KERNEL_* id (index 0 .. kExtraKernels - 1; cudaErrorInvalidValue
 // beyond). Their failing_kernel id in imd_device_info_t is IMD_PERF_KERNEL_COUNT + index.
-constexpr int32_t kExtraKernels = 26;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions); 23: k5_nan, 24: kp_begin (§6b.12), 25: permute_chunk
+constexpr int32_t kExtraKernels = 28;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions); 23: k5_nan, 24: kp_begin (§6b.12), 25: permute_chunk; 26, 27: k6p, k6x (§6j)
 cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx);
 
 // K0 (contract.cu): write the p.vec_count scatter vectors to `vec` from p.vec_desc, on
