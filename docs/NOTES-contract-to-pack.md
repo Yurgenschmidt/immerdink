@@ -93,12 +93,21 @@ Break-even: k ≈ 310; none in rows from 32 to 4096; about 13 % of the elements 
 - *The Byte load* is bound by L2 sectors, not DRAM. `imd_pack` is slow there too (54 ps against 46), because it reads V
   strided.
 
-**The baseline's own error.** On the same cases the existing model predicts K5 + `imd_pack` at 39.0 ps per element
-on long rows against 45.6 measured. K5 is predicted 20 % fast, and KL is predicted 11 % fast. The model also misses
-the strided KL of the Byte case: 39.0 predicted against 54.1 measured. Rows up to about 4k (35.2 measured, 31.9
-predicted) and 32 rows (67 measured, 70 predicted) are within 5 ps. So the predicted saving on long rows is about 4 ps
-per element against 11 measured: the choice is right but understated. The fix belongs to that model (DESIGN §6c.13,
-"The baseline").
+**The baseline's prediction** (host API 28). Host API 27 predicted K5 + `imd_pack` at 39.0 ps per element on long rows
+against 45.6 measured (K5 20 % fast, KL 11 % fast) and 39.0 against 54.1 on the Byte case, so its saving on long rows
+was about 4 ps against 11. Host API 28 gives K5 and KL a DRAM floor (DESIGN §6c.1 "DRAM floor": their DRAM bytes at the
+card's copy-stream rate, KL's re-reads that miss L2 on long rows, and a ratio for an operand read gathered). In ps per
+element of C:
+
+| Case | Measured | API 27 | API 28 |
+|---|---|---|---|
+| Long rows (ladder tile, 256 to 4096 rows) | 45.5 to 46.5 | 39.0 to 39.3 | 45.5 to 46.3 |
+| Rows up to about 4k (k 60 to 4092) | 35.2 to 36.1 | 31.9 to 32.7 | 35.8 to 36.6 |
+| Byte case | 54.1 | 39.0 | 56.0 |
+| Saving on long rows (baseline − to_pack) | 10.8 to 13.1 | about 4 | 11.0 to 12.7 |
+
+A caller should still expect two misses: k 16380 (41.4 predicted against 37.9: KL's own fit at four chunks per row) and
+128 rows (44.6 against 40.5). The gather ratio rests on one measured stride.
 
 **Other cards need their own fit.** Only the RTX 4090 table has the to_pack keys. Without them, every K6 phase is an
 uncalibrated roofline and is marked NOT_MEASURED, so a caller that requires calibrated phases never chooses the call

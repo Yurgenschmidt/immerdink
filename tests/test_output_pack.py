@@ -348,7 +348,7 @@ def fixed_cases(lib):
     if lib.imd_output_pack_layout(*call.args(), None, C.byref(rarg.d), C.byref(bg)) != 0 or \
             bg.later != 77 or bg.o.ws_bytes != 30976 or bg.o.struct_size != C.sizeof(Bigger):
         raise Fail("a larger struct: the library writes its own 56 bytes only")
-    if lib.imd_host_api_version() != 27:
+    if lib.imd_host_api_version() < 27:
         raise Fail(f"host API {lib.imd_host_api_version()}")
     return n + 5
 

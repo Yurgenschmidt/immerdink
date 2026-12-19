@@ -27,6 +27,10 @@ struct PerfPhase {
   int peak = 0;
   double in_bytes = 0;  // v1.10: the call's input bytes this phase reads first
   bool roofline = false;  // v16
+  // v28 (§6c.1 "DRAM floor"): the phase's DRAM bytes (K5, KL; a gathered KL operand's times
+  // dram.gather_ratio); with dram.stream_bytes_per_s > 0 the phase takes at least
+  // dram_floor / dram.stream_bytes_per_s. 0: no floor.
+  double dram_floor = 0;
 };
 struct PerfPhases {
   PerfPhase ph[IMD_PERF_MAX_PHASES];

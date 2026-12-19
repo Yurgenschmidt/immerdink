@@ -249,7 +249,9 @@ class _PerfCalib(C.Structure):
                 ("peak_fp64_tc_flops_per_s", C.c_double), ("hw_family", C.c_int32),
                 ("reserved16", C.c_int32),
                 # v27 (DESIGN §6c.13)
-                ("to_pack", C.c_double * _PERF_TO_PACK_CAPACITY)]
+                ("to_pack", C.c_double * _PERF_TO_PACK_CAPACITY),
+                # v28 (DESIGN §6c.1 "DRAM floor")
+                ("dram_stream_bytes_per_s", C.c_double), ("dram_gather_ratio", C.c_double)]
 
 
 # The string fields of a calibration and their capacities in bytes, NUL included (the
@@ -353,7 +355,7 @@ assert _Lowering.k_align.offset == 184 and _Lowering.table_id.offset == 192
 assert C.sizeof(_Options) == 48  # host API 16
 assert C.sizeof(_PackDesc) == 72 and C.sizeof(_PackLayout) == 136
 assert C.sizeof(_Piece) == 32 and C.sizeof(_PieceLayout) == 40
-assert C.sizeof(_PerfCalib) == 3888 and _PerfCalib.to_pack.offset == 3760 and _PerfCalib.hw_family.offset == 3752 and _PerfCalib.energy_byte_f_pj.offset == 3672 and \
+assert C.sizeof(_PerfCalib) == 3904 and _PerfCalib.dram_stream_bytes_per_s.offset == 3888 and _PerfCalib.to_pack.offset == 3760 and _PerfCalib.hw_family.offset == 3752 and _PerfCalib.energy_byte_f_pj.offset == 3672 and \
     _PerfCalib.pack_l2_hit_bytes.offset == 3680 and _PerfCalib.clock_boost_mhz.offset == 3688 and \
     _PerfCalib.pack_l2_planes.offset == 3736 and C.sizeof(_PerfPhase) == 96 and C.sizeof(_Perf) == 2000
 assert C.sizeof(_RankRequest) == 120 and C.sizeof(_Candidate) == 232
@@ -1035,7 +1037,15 @@ class Calibration:
         if self.has_sm90:
             out[f"{_SM90}.kernels"] = r.sm90_kernels
         out.update(self.to_pack)  # v27 (§6c.13), optional: kept when a tool rewrites a file
+        out.update(self.dram)  # v28 (§6c.1 "DRAM floor"), optional
         return out
+
+    @property
+    def dram(self):
+        """Host API 28 (DESIGN §6c.1 "DRAM floor"): {"dram.<name>": value} of the keys present."""
+        r = self._raw
+        return {k: v for k, v in (("dram.stream_bytes_per_s", r.dram_stream_bytes_per_s),
+                                  ("dram.gather_ratio", r.dram_gather_ratio)) if v != 0}
 
     @property
     def to_pack(self):
