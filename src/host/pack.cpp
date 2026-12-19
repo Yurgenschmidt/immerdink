@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 #include "analysis.hpp"  // kappa_at_least_T
 #include "checked.hpp"
@@ -369,6 +370,71 @@ int32_t output_pack_reason(const imd_options_t& options, int64_t k, const imd_te
   if (!same_modes()) return IMD_OUTPUT_PACK_MODES;
   if (pl.k > kToPackMaxRowLength) return IMD_OUTPUT_PACK_ROW_LENGTH;
   return IMD_OUTPUT_PACK_OK;
+}
+
+namespace {
+
+__extension__ typedef unsigned __int128 u128;  // gcc, clang and nvcc host compilers
+
+// r^2 <= k 2^120 for r < 2^74, k < 2^64: r^2 as three 64-bit words against (k >> 8, (k & 255) << 56, 0).
+bool square_at_most_k120(u128 r, uint64_t k) {
+  const uint64_t lo = static_cast<uint64_t>(r), hi = static_cast<uint64_t>(r >> 64);
+  const u128 ll = static_cast<u128>(lo) * lo, lh = static_cast<u128>(lo) * hi * 2, hh = static_cast<u128>(hi) * hi;
+  const u128 mid = (ll >> 64) + static_cast<uint64_t>(lh);
+  const uint64_t w[3] = {static_cast<uint64_t>(ll), static_cast<uint64_t>(mid),
+                         static_cast<uint64_t>((mid >> 64) + (lh >> 64) + hh)};
+  const uint64_t v[3] = {0, (k & 255u) << 56, k >> 8};
+  for (int i = 2; i >= 0; --i)
+    if (w[i] != v[i]) return w[i] < v[i];
+  return true;
+}
+
+// RN(n / d) for 0 < n < d, by long division: the first 53 bits after the leading one, the round
+// bit and the remainder (sticky); ties to even.
+double ratio_rn(u128 n, u128 d) {
+  u128 r = n;
+  int pos = 0;  // bits generated: the next bit has the value 2^-(pos + 1)
+  const auto next = [&] {
+    ++pos;
+    if (r >= d - r) { r -= d - r; return 1u; }
+    r += r;
+    return 0u;
+  };
+  while (next() == 0u) {}
+  uint64_t m = 1;
+  for (int i = 0; i < 52; ++i) m = 2 * m + next();
+  const int last = pos;  // m 2^-last
+  const unsigned round = next();
+  if (round != 0u && (r != 0 || (m & 1u) != 0)) ++m;
+  return std::ldexp(static_cast<double>(m), -last);
+}
+
+}  // namespace
+
+static_assert(kToPackMaxModuli == c::kToPackNMax && kToPackMaxRowLength == c::kToPackKMax,
+              "the reasons' limits are the certificate's (spec/params.py)");
+
+bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat) {
+  if (N < c::kNMin || N > c::kToPackNMax || k < 1 || k > c::kToPackKMax) return false;
+  const uint64_t P = uint64_t{c::kTables.P[N][0]} | (uint64_t{c::kTables.P[N][1]} << 32);
+  const uint64_t T = c::kTables.T[N][0];  // T < 2^32 for N <= 8
+  const uint64_t kappa = ceil_sqrt_u64(static_cast<uint64_t>(k));
+  if (kappa >= T) return false;  // §3.2 RN acceptance refuses such a plan (kappa_at_least_T)
+  const uint64_t a = 2 * T - kappa;
+  *rho = ratio_rn(static_cast<u128>(a) * a, static_cast<u128>(P) * P) * 0.25;  // the ratio < 1; / 4 is exact
+  u128 r = 0;  // isqrt(k 2^120) < 2^73
+  for (int b = 72; b >= 0; --b)
+    if (square_at_most_k120(r | (u128{1} << b), static_cast<uint64_t>(k))) r |= u128{1} << b;
+  const u128 num = static_cast<u128>(c::kToPack.b_num[N]) * (r + 1);  // < 2^40 2^73
+  const u128 q = num / c::kToPack.b_den[N];
+  const bool rem = num % c::kToPack.b_den[N] != 0;
+  int bl = 0;
+  while (bl < 128 && (q >> bl) != 0) ++bl;
+  const int sh = bl - 53;  // q >= 2^59: B >= 254/255 and r + 1 > 2^60
+  uint64_t m = static_cast<uint64_t>(q >> sh);
+  if (rem || (q & ((u128{1} << sh) - 1)) != 0) ++m;  // round up: the smallest double >= the bound
+  *ahat = std::ldexp(static_cast<double>(m), sh - 124);
+  return true;
 }
 
 }  // namespace imd::detail

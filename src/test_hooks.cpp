@@ -57,6 +57,11 @@
 //       small-problem launch variant anywhere). Applies to later imd_contract calls; results
 //       must not change. Returns 0, or 1 for a negative value other than -1.
 //
+//   imd_test_set_to_pack_mark_all(on) / imd_test_to_pack_doubles(N, k, out[2])
+//       v1.26 §6j: K6 marks every row for K6X (1) or decides (0, production); K6's two per-call
+//       doubles rho and Ahat as the host computes them (tests/test_contract_to_pack.py checks them
+//       against spec/to_pack.py plan_doubles).
+//
 //   imd_test_k4_align_check(mode)
 //       v1.13 §4b.5: mode 1 enables the check that every K4 operand pointer (call_of in
 //       gemm_k4.cu) is = 0 mod the plan's K alignment A, for plans whose K-chunk is a multiple
@@ -211,6 +216,20 @@ IMD_API int imd_test_set_k5_one_elem(int64_t per_sm) {
   static const int64_t production = imd::detail::k5_one_elem_per_sm();
   imd::detail::k5_one_elem_per_sm() = per_sm == -1 ? production : per_sm;
   return 0;
+}
+
+// v1.26 §6j: 1 makes K6 mark every row (K6X writes them all), 0 restores K6's own decision.
+IMD_API int imd_test_set_to_pack_mark_all(int on) {
+  if (on != 0 && on != 1) return 1;
+  imd::detail::to_pack_mark_all() = on;
+  return 0;
+}
+
+// v1.26 §6j: K6's per-call doubles (rho, Ahat) for N and the reader's row length k
+// (host/pack.hpp to_pack_doubles). Returns 0, or 1 outside N = 2..8, k = 1..2^24.
+IMD_API int imd_test_to_pack_doubles(int N, int64_t k, double* out) {
+  if (out == nullptr) return 1;
+  return imd::detail::to_pack_doubles(N, k, &out[0], &out[1]) ? 0 : 1;
 }
 
 // A5: K5 (j-bar fastest) with 1, 2 or 4 elements per thread; 0 restores the launch rule.

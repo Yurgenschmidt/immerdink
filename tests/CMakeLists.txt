@@ -579,8 +579,9 @@ if(Python3_FOUND)
                          ENVIRONMENT "LD_PRELOAD=${shim}")
   endforeach()
   # DESIGN v1.26 §6j (issue #135): imd_contract_to_pack, every byte of the reader's pack against
-  # imd_contract_packed + imd_pack and spec/oracle.py, with the allocation shim; refusals and statuses.
-  foreach(suite exact api)
+  # imd_contract_packed + imd_pack and spec/oracle.py, with the allocation shim; rows on a scale step
+  # (K6 leaves them to K6X); refusals and statuses.
+  foreach(suite steps exact api)
     add_test(NAME contract_to_pack_${suite}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract_to_pack.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
