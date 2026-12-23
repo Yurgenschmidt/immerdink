@@ -310,6 +310,7 @@ bool k4_wgmma_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_h
 
 imd_status_t k4_prepare(const ExecPlan& p, int cfg, std::shared_ptr<const K4Plan>* out, int32_t backend) {
   if (cfg < 0 || cfg >= kK4ConfigCount) return IMD_STATUS_INVALID_VALUE;
+  if (!k4_fits(cfg, p.smem_max)) return IMD_STATUS_NOT_SUPPORTED;  // DESIGN §6h.7: the rule's, a forced and a tuned choice pass here
   auto k = std::make_shared<K4Plan>();
   k->m = p.m, k->n_hat = p.n_hat, k->k_hat = p.k_hat, k->b = p.b;
   k->sms = static_cast<uint16_t>(p.sms > 0 && p.sms < 65536 ? p.sms : 0);
