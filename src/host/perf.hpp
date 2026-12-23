@@ -15,8 +15,10 @@ namespace imd::detail {
 // One phase of a call: phase / class ids, launches, the features x (the model is
 // sum_j param[cls * IMD_PERF_MAX_PARAMS + j] x[j], in ns, the clock-bound terms scaled by
 // f_ref / f; K4: max of j != 4 and j = 4), its MEMORY_MODEL §4 bound inputs: DRAM bytes and
-// ops (peak: 0 none, 1 int8 tensor-core ops, 2 FP64 flops), and (v1.10) the input bytes it
-// reads first (the COLD / WARM term).
+// ops (peak: 0 none, 1 int8 tensor-core ops, 2 FP64 flops, 3 v16 FP64 tensor-core flops), and
+// (v1.10) the input bytes it reads first (the COLD / WARM term). v16 (§6i.5): `roofline` marks
+// a phase of an uncalibrated class, timed max(bytes / peak DRAM, ops / peak) + launches x
+// direct.launch, a lower bound.
 struct PerfPhase {
   int32_t phase = 0, cls = 0;
   int64_t launches = 0;
@@ -24,6 +26,11 @@ struct PerfPhase {
   double bytes = 0, ops = 0;
   int peak = 0;
   double in_bytes = 0;  // v1.10: the call's input bytes this phase reads first
+  bool roofline = false;  // v16
+  // v28 (§6c.1 "DRAM floor"): the phase's DRAM bytes (K5, KL; a gathered KL operand's times
+  // dram.gather_ratio); with dram.stream_bytes_per_s > 0 the phase takes at least
+  // dram_floor / dram.stream_bytes_per_s. 0: no floor.
+  double dram_floor = 0;
 };
 struct PerfPhases {
   PerfPhase ph[IMD_PERF_MAX_PHASES];
@@ -33,6 +40,9 @@ struct PerfPhases {
   // v1.10 (COLD / WARM): the call's input bytes I and its footprint F (inputs + workspace /
   // pack buffers + the output), DESIGN §6c.1 "Cache state".
   double inputs = 0, footprint = 0;
+  // v16 (§6i.5): HWGEMM's tile (-1: not HWGEMM), slab length L and slab count S (0: not HWGEMM)
+  int32_t hw_tile = -1;
+  int64_t hw_slab = 0, hw_slabs = 0;
 };
 
 // The phases of one imd_contract of a SUCCESS plan (analysis `an`, plan data `e`), in launch
@@ -49,6 +59,21 @@ IMD_HOST_INTERNAL void perf_contract_phases(const Analysis& an, const ExecPlan& 
 // The phases of one imd_pack of a SUCCESS pack lowering (none for an empty pack).
 IMD_HOST_INTERNAL void perf_pack_phases(const PackLowered& pl, const imd_perf_calib_t& cal,
                                         PerfPhases* out);
+
+// The phases of imd_pack_begin, and of imd_pack_piece of a SUCCESS piece (none for an empty pack or piece).
+IMD_HOST_INTERNAL void perf_pack_begin_phases(const PackLowered& pl, const imd_perf_calib_t& cal,
+                                              PerfPhases* out);
+IMD_HOST_INTERNAL void perf_pack_piece_phases(const PieceLowered& pc, const imd_perf_calib_t& cal,
+                                              PerfPhases* out);
+
+// Host API 27 (DESIGN §6c.13): the phases of one imd_contract_to_pack. P holds the writer's
+// imd_contract phases (perf_contract_phases, alpha 1, beta 0, an emulated plan with k >= 2); its K5
+// phase and call term are replaced by K6P, K6 and K6X and a call term with 3 launches in K5's place
+// (no k5_nan). pl: the reader's lowering; load: IMD_OUTPUT_PACK_LOAD_*; ws_bytes, pack_bytes: the
+// query's. A K6 phase whose calibration rates are absent is a roofline (PerfPhase::roofline).
+IMD_HOST_INTERNAL void perf_to_pack_phases(const ExecPlan& e, const PackLowered& pl, int32_t load,
+                                           uint64_t ws_bytes, uint64_t writer_ws_bytes,
+                                           const imd_perf_calib_t& cal, PerfPhases* P);
 
 // log2 T(N), exactly from the §2 table (not floor(log2 T)).
 IMD_HOST_INTERNAL double perf_log2_T(int N);

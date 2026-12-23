@@ -2,8 +2,9 @@
 
 DESIGN.md's correctness rests on four lemmas that must hold **for every k, every N and
 every input**; L7 (v1.19) adds the bound of the K-segmentation caller recipe, L5 and L6 the
-lemmas NOTES-C1 reserved for its K-weights and device certificate, and R1–R6 the integer facts
-of the realization (DESIGN §2, §3.2, §3.4–§3.6). The other checks
+lemmas NOTES-C1 reserved for its K-weights and device certificate, R1–R6 the integer facts
+of the realization (DESIGN §2, §3.2, §3.4–§3.6), and L8 and R7 (v1.26) the conversion of a
+product's residues to a reader's pack (DESIGN §6j). The other checks
 only cover finitely many cases:
 - TLA+ checks them exhaustively at toy sizes;
 - `params.py` checks real-width instances;
@@ -366,6 +367,93 @@ is the recipe's bit-exact reference.
 
 ---
 
+## L8. Residues to a reader's pack (DESIGN §6j, v1.26)
+
+`imd_contract_to_pack` writes the pack of a product's output (§6b.4) from its residues, without the FP64 output. These
+claims show that its fast kernel K6 gives the bytes of K5 followed by `imd_pack`.
+
+**Setting.**
+- `2 ≤ N ≤ 8`; `p_l`, `P`, `T`, `q_l` as in L2; `P < 2^64` and `T < 2^32` (`cert_to_pack_fixed`). `u = 2^-53`; RN53 is
+  round-to-nearest-even to binary64; `fl(·)` is one binary64 operation, rounded to nearest.
+- One reader row of k elements, `k ≤ 2^24`. Element h has residues `W_l ∈ [0, p_l)` of an integer X with `|X| ≤ T²`
+  (L1c, L2c) and a shift `E = σ_i + τ_j ∈ [−960, 1022]`; no writer flag is set.
+- `D = RN53(X·2^{−E})` (K5, §3.7). The row's shift σ' is §3.2's RN rule over the D: `γ = ⌊log2 max|D|⌋`,
+  `S = Σ⌈D²·4^{−γ}·2^60⌉`, σ' = u − γ for the largest u with `4S·4^u ≤ (2T − κ)²·2^60`, κ = ⌈√k⌉.
+- `w_l = round(2^64 q_l/p_l)`, `e_l = w_l − 2^64 q_l/p_l`, and
+  `B = max(Σ_{e_l>0} e_l(p_l − 1), Σ_{e_l<0} |e_l|(p_l − 1))`.
+
+**Claim L8a (fixed point).** If `2^63 − 2^64 T²/P > B`, then `z := Σ_l w_l W_l mod 2^64`, read as a signed 64-bit
+word, is `2^64 X/P + e` with `|e| ≤ B`.
+
+*Proof.* By L2b, `X ≡ Σ_l M_l q_l W_l (mod P)`, so `X/P ≡ Σ_l q_l W_l/p_l (mod 1)`. Hence
+`Σ w_l W_l = 2^64 X/P + 2^64 n + e` for an integer n and `e = Σ e_l W_l`; e is largest with `W_l = p_l − 1` where
+`e_l > 0` and 0 elsewhere, smallest the other way, so `|e| ≤ B`. Then `|2^64 X/P + e| < 2^64 T²/P + B < 2^63`: the
+signed residue mod 2^64 is that number. ∎
+
+**Claim L8b (zero).** Under L8a, `z = 0` iff `X = 0`.
+
+*Proof.* X = 0 gives every W_l = 0, so z = 0. If `|X| > BP/2^64`, then `|z| ≥ 2^64|X|/P − B > 0`. The finitely many
+`0 < |X| ≤ BP/2^64` (none for N ≤ 7; the 420 values `0 < |X| ≤ 210` for N = 8) are checked one by one (`cert_to_pack_fixed`). ∎
+
+**Claim L8c (interval test).** Let `E_r` be any integer ≤ every E of the row, `d = min(E − E_r, 400)`, `x = fl(z)·2^{−64−d}`,
+s the binary64 sum of the `x²` (each `fma(x, x, ·)` or `x·x` then `+`) along any tree of depth δ, `d_m` the least d over
+`z ≠ 0`, Â a double ≥ `B√k·2^{−64}`, `A = Â·2^{−d_m}`, `ρ = (2T − κ)²/(4P²)`, `ρ_d = fl(ρ)`, η a double, and
+
+    r = fl(√s),  lo = fl(fl(fl(fl(r(1 − η)) − A)²)(1 − η)),  hi = fl(fl(fl(fl(r(1 + η)) + A)²)(1 + η)),  f(t) = ⌊log4 fl(ρ_d / t)⌋.
+
+If `s > 2^{−700}`, `fl(r(1 − η)) − A > 0`, `f(lo) = f(hi)`, and with `n = δ + 3`
+
+    (1 + η)(1 − u)² ≥ (1 − u)^{−n} + 2^{−37}         (1 + η)(1 − u)^4 ≥ (1 + u)^4 (1 + k·2^{−60})
+    (1 − η)(1 + u)² ≤ (1 + u)^{−n} − 2^{−37}         (1 − η)(1 + u)^4 ≤ (1 − u)^4
+
+then `σ' = f(hi) + E_r`. (`cert_to_pack_interval`: these hold for η = 2^-35, δ ≤ 2^16 + 64, k ≤ 2^24; they fail for
+η = 2^-37 or δ = 2^18.)
+
+*Proof.*
+1. *The rule in z's scale.* Let `S' = S·4^γ·2^{−60}`. As `ΣD² ≥ 4^γ`, `ΣD² ≤ S' ≤ ΣD²(1 + k·2^{−60})`. With
+   `Q* = S'·4^{E_r}/P²`: `4S·4^u ≤ (2T − κ)²2^60 ⟺ 4^{u−γ−E_r} ≤ ρ/Q*`, so `σ' − E_r = ⌊log4(ρ/Q*)⌋`.
+2. *Exact and kernel vectors.* Let `ξ_h = X_h·2^{E_r−E_h}/P` and `v_h = z_h·2^{−64−d_h}`. Each `D_h 2^{E_r}/P = ξ_h(1 + δ_h)`,
+   `|δ_h| ≤ u` (L8d: no overflow or underflow), so `Q := Σ(D_h 2^{E_r}/P)²` has `(1−u)‖ξ‖ ≤ √Q ≤ (1+u)‖ξ‖`, and `Q ≤ Q* ≤ Q(1 + k·2^{−60})`.
+3. *‖v − ξ‖ ≤ A + 2^{−388}.* Unclamped, `z_h ≠ 0`: `|v_h − ξ_h| = |e_h|·2^{−64−d_h} ≤ B·2^{−64−d_m}` (L8a). `z_h = 0`: X_h = 0 (L8b),
+   both are 0. Clamped (`E_h − E_r > 400`): `|v_h| < 2^{63−464}` and `|ξ_h| < 2^{−401}`, so `|v_h − ξ_h| < 2^{−400}`; at most k of
+   them add `√k·2^{−400} ≤ 2^{−388}`. By the triangle inequality the claim follows, and `2^{−388} < 2^{−38}√s` as `s > 2^{−700}`.
+4. *The sum.* `x_h = v_h(1 + δ'_h)`, `|δ'_h| ≤ u` (the conversion of z; the power of two is exact, x normal). Each sum
+   on the tree rounds once, so `(1 − u)^n ‖v‖² ≤ s ≤ (1 + u)^n ‖v‖²` (nonnegative terms).
+5. *Upper end.* `√Q* ≤ (1 + u)(1 + k·2^{−60})^{1/2} ‖ξ‖` and `‖ξ‖ ≤ ‖v‖ + A + 2^{−388} ≤ √s((1 − u)^{−n} + 2^{−37}) + A`. Each of the
+   five roundings of hi loses at most a factor `1 − u`, and `A ≥ B√k·2^{−64−d_m}`, so
+   `hi ≥ (√s(1 + η)(1 − u)² + A)²(1 + η)(1 − u)^4`. The two upper inequalities give `hi ≥ (1 + u)² Q*`.
+6. *Lower end.* Likewise `‖ξ‖ ≥ √s((1 + u)^{−n} − 2^{−37}) − A`, which is positive (it is at least
+   `fl(r(1 − η)) − A > 0` by the lower inner inequality), and `lo ≤ (√s(1 − η)(1 + u)² − A)²(1 − η)(1 + u)^4`, so
+   `lo ≤ (1 − u)² Q*`.
+7. *The two floors.* `c(t) := fl(ρ_d/t)` lies in `[ρ/t·(1 − u)², ρ/t·(1 + u)²]`. If `f(hi) = j`, then
+   `ρ/Q* ≥ (1 + u)² ρ/hi ≥ c(hi) ≥ 4^j`. If `f(lo) = j`, then `ρ/Q* ≤ (1 − u)² ρ/lo ≤ c(lo) < 4^{j+1}`. So
+   `⌊log4(ρ/Q*)⌋ = j`, and by step 1, `σ' = j + E_r`.
+8. *Range.* `hi > 2^{−701}`, so `f(hi) ≤ ⌊log4(ρ_max 2^702)⌋`; `lo < 2^{−1000}` (or `lo = 0`, `ρ_d/lo = +∞`, f = 512) would give
+   `f(lo) ≥ ⌊log4(ρ_min 2^999)⌋`, which is larger for every N and k (`cert_to_pack_interval`). So `f(lo) = f(hi)` implies
+   `lo ≥ 2^{−1000}`, and every quantity in steps 4–7 is a normal number, where the relative bounds hold. ∎
+
+If every z of the row is 0, every X is 0 (L8b), D = 0, and §3.2 step 1 gives σ' = 0.
+
+**Claim L8d (element).** Under L8c's setting, with σ' the row's shift and `t = max(−100, min(100, σ' − E))`,
+`y = fma(fl(X), 2^t, 1.5·2^52)` equals `1.5·2^52 + a'`, `a' = RN(D·2^{σ'})` (ties to even, §3.3). Then
+`a' = (y's significand mod 2^32) − 2^32·[bit 51 of y's significand is 0]`.
+
+*Proof.*
+- For `1 ≤ |X| < 2^63` and `E ∈ [−960, 1022]`, `|X|·2^{−E} ∈ [2^{−1022}, 2^{1023})`: normal, so RN53 commutes with the power of two and
+  `D·2^{σ'} = fl(X)·2^{σ'−E}` exactly.
+- `|a'| ≤ T` (L1b), so `|fl(X)·2^t| ≤ T + 1/2 < 2^{32}`. The fma's exact value lies in `[2^52, 2^53)`, where binary64 holds exactly
+  the integers. It rounds once, to even, and `1.5·2^52` is even, so `y − 1.5·2^52 = RN(fl(X)·2^t)`.
+- The clamp: if `σ' − E < −100`, `|X·2^{σ'−E}| < 2^{63−101}` and `|X·2^{−100}| < 2^{−37}`: both round to 0. If `σ' − E > 100` and
+  X ≠ 0, then `|fl(X)·2^{σ'−E}| ≥ 2^{100} > T + 1/2`, a contradiction; so X = 0 and both give 0.
+- y's significand field is `2^51 + a'`, which lies in `(2^51 − 2^32, 2^51 + 2^32)`: bit 51 is set iff `a' ≥ 0`. ∎
+
+**Corollary L8e.** K6 (L8a–d, with R7 for X) and the exact path K6X (K5's decode, §3.2's rule, the pack emitter) give
+the same σ', flag and residues for every row K6 decides. So which rows K6 decides, η within the inequalities, `E_r`,
+the summation tree and the thread count cannot be seen in the bytes, and a reader's product gets today's bits; its
+error bound is L3's.
+
+---
+
 ## R. Realization lemmas (DESIGN §2, §3.2, §3.4–§3.6)
 
 These are the integer facts between L1–L4 and the device. `spec/params.py` certifies them at
@@ -431,6 +519,20 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
     - It is tight at p = 256. Odd p have the narrower `±⌊p/2⌋²·K_c'`.
   - The multipliers `q_l = M_l⁻¹ mod p_l` satisfy `M_l q_l ≡ 1` for every N ≤ 20.
 
+**R7 (X from the fixed point, DESIGN §6j).** Let `z = 2^64 X/P + e`, `|e| ≤ B`, `|X| ≤ T²` (L8a), `W_0 = X mod 256`,
+`W_1 = X mod 255`, and `D = ⌈BP/2^64⌉` (1 for N ≤ 7, 211 for N = 8; `cert_to_pack_fixed`).
+- `X0 = ⌊zP/2^64⌋` is `umulhi64(z mod 2^64, P) − P·[z < 0]`, and `Δ = X − X0` satisfies `|Δ| ≤ D`: `X0 ≤ X + eP/2^64 < X0 + 1`.
+- `u = (W_0 − X0) mod 256` equals `Δ mod 256`, since `p_0 = 256`. Write `Δ = u + 256 j`. As `256 ≡ 1 (mod 255)`,
+  `j ≡ W_1 − X0 − u (mod 255)`.
+- If `D ≤ 257`, then `−2 ≤ j ≤ 1`: `j ≥ (−D − 255)/256 ≥ −2` and `j ≤ D/256`. The window `[−2, 252]` holds 255 consecutive
+  integers, so `j = ((W_1 − X0 − u + 2) mod 255) − 2`.
+- With `h = X0 mod 2^64`: `|X0| ≤ T² + D < 2^63`, so bit 63 of h is `[X0 < 0]`; the bytes of h sum to `h mod 255`, and
+  `2^64 ≡ 1 (mod 255)`, so `s = Σ bytes(h) − bit63(h) ≡ X0 (mod 255)`, with `0 ≤ s ≤ 2040`.
+- `v = W_1 + 2552 − s − u ∈ [257, 2806]`, and `2552 = 10·255 + 2`, so `v ≡ W_1 − X0 − u + 2 (mod 255)`. For `0 ≤ v < 65535`,
+  `v mod 255 = v − 255·⌊(257v + 257)/2^16⌋`: with `v = 255q + r`, `257(v + 1) = 65536q + (257(r + 1) − q)` and
+  `0 < 257(r + 1) − q < 65536` for `q ≤ 256`, `r ≤ 254`.
+- `X = X0 + u + 256 j` computed mod 2^64 is X read as a signed word, since `|X| < 2^63`. ∎
+
 ---
 
 ## Formalization status
@@ -471,6 +573,17 @@ Still taken as hypotheses:
   - the composition of the pack path (byte weights → reduction → SMod → sign) into a single
     "emitted byte = SMod(a', p)" statement.
 
+- **[v1.26] L8 and R7 (DESIGN §6j) are hand proofs only, not in Lean.** `params.py` checks their real-width
+  instances (`cert_to_pack_fixed`, `cert_to_pack_interval`: the margin, B, D, the zero values of L8b, the four
+  inequalities of L8c, the range facts of L8c step 8 and L8d), and `spec/to_pack.py` is tested against the oracle
+  (`spec/test_to_pack.py`, test (15)). L8c also takes as hypotheses the IEEE properties of one rounding (relative error
+  ≤ u for a normal result; a correctly rounded `sqrt` and int64-to-binary64 conversion) and the bound
+  `(1 ± u)^n` on a sum of nonnegative terms along a tree of depth n − 3; its exact-rational inequalities are what
+  the certificate evaluates. The tests also check L8c's conclusion row by row, in exact rationals: on every row K6
+  decides, and on sums s placed where `√s` is just above A, `[lo, hi]` must hold every Q* that steps 3 to 6 allow for
+  the computed s; each x must be `fl(z)·2^{−64−d}` with d ≤ 400 and x² normal; and s > 2^-700. So a weaker η or
+  absolute term fails a test, not only the certificate.
+
 The following are now proved instead of assumed (R4, R5, R6):
 - the residue map's int8 range;
 - the facts about the 20 concrete moduli;
@@ -485,6 +598,7 @@ The following are now proved instead of assumed (R4, R5, R6):
 | L2 | running-sum bounds, congruence, exact recovery | `Int.ModEq`, Chinese remainder for pairwise coprime moduli |
 | L3 | ℓ1 and normwise bounds, final rounding as a hypothesis `|fl x − x| ≤ u|fl x|` | `Finset.sum` algebra, `abs_sub` lemmas |
 | L4 | chunk sums, carry by induction | `Finset.sum_partition`/`sum_biUnion`, `Int.emod` lemmas |
+| L8, R7 (v1.26, not started) | `z = 2^64 X/P + e`, `|e| ≤ B`; X from z and two residues; the interval brackets Q*; the fma gives a' | `Int.ModEq`, `Int.emod`, the floating-point hypotheses of L3 for the steps of L8c |
 
 The floating-point rounding of the final result appears only as a stated hypothesis in L3.
 Everything else is exact arithmetic over ℤ, ℚ or ℝ.

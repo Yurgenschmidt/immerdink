@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <vector>
 
 #include <cuda_runtime_api.h>
@@ -18,6 +19,7 @@
 #include "immerdink/immerdink.h"
 #include "host/k4_wgmma.hpp"
 #include "host/k4_tc05.hpp"
+#include "hwgemm.hpp"
 #include "k4/k4_ops.hpp"
 #include "plan.hpp"
 #if defined(IMMERDINK_PROFILE) && IMMERDINK_PROFILE
@@ -84,6 +86,21 @@ ByteInterval bytes_at(const void* p, uint64_t n) {
   r.lo = static_cast<i128>(reinterpret_cast<uintptr_t>(p));
   r.hi = r.lo + static_cast<i128>(n);
   return r;
+}
+
+// §6b.5 step 1 of imd_contract_packed (and imd_contract_to_pack): the operands against the plan's
+// slots. role[x]: the post-swap role of the caller's operand x. An in-line slot takes no packed
+// operand; a packed slot needs a handle with the slot's key (a host-only compare of O(rank) words).
+imd_status_t slot_check(const imd_plan_st* plan, const imd_operand_t* const op[2], int role[2]) {
+  for (int x = 0; x < 2; ++x) {
+    role[x] = (x == 0) != plan->exec.swapped ? 0 : 1;
+    if (plan->slot_key[x].empty()) {
+      if (op[x]->packed != nullptr || op[x]->pack != nullptr) return IMD_STATUS_PACK_MISMATCH;
+    } else if (op[x]->pack == nullptr || op[x]->pack->pl.key != plan->slot_key[x]) {
+      return IMD_STATUS_PACK_MISMATCH;
+    }
+  }
+  return IMD_STATUS_SUCCESS;
 }
 
 }  // namespace
@@ -252,7 +269,17 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
         return st;
       p->info.k4_config = e.k4_config;
     }
-    if (e.path != imd::detail::Path::kNoop && an.options.vec_mode == IMD_VEC_RESIDENT) {
+    if (e.path == imd::detail::Path::kHwGemm) {
+      // v1.21 §6i.7: the tile, fixed for the plan's life (reproducibility, §6i.4): the
+      // provisional rule for this device's class and SM count, or the benchmark hook.
+      e.hw_tile = imd::detail::hw_tile_override() >= 0
+                      ? imd::detail::hw_tile_override()
+                      : imd::detail::hwgemm_tile(e.m, e.n, e.b, p->info.device.cc_major, e.sms);
+    }
+    // A fully affine HWGEMM call reads no vectors (§6i.2: plan_data gives it no vec_count).
+    const bool uses_vec = e.path != imd::detail::Path::kNoop &&
+                          !(e.path == imd::detail::Path::kHwGemm && e.hw.fully_affine());
+    if (uses_vec && an.options.vec_mode == IMD_VEC_RESIDENT) {
       // §4 K0 v1.2 IMD_VEC_RESIDENT: build the vectors once in plan-owned device memory
       // (freed by the plan), on this thread's default stream, and wait for them.
       e.vec_resident = true;
@@ -359,6 +386,53 @@ imd_status_t imd_pack(imd_pack_t pack, const double* X, void* packed, size_t pac
   }
 }
 
+imd_status_t imd_pack_begin(imd_pack_t pack, void* packed, size_t packed_bytes, cudaStream_t stream) {
+  // DESIGN §6b.12 order: null pointers and X's addresses; empty pack; MISALIGNED; the size.
+  if (pack == nullptr) return IMD_STATUS_INVALID_VALUE;
+  const uint64_t need = pack->pl.layout.total;
+  if ((need > 0 && packed == nullptr) || !pack->pl.one_address) return IMD_STATUS_INVALID_VALUE;
+  if (need == 0) return IMD_STATUS_SUCCESS;
+  if (!aligned(packed, c::kRegionAlign)) return IMD_STATUS_MISALIGNED;
+  if (packed_bytes < need) return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+  try {
+    return imd::detail::enqueue_pack_begin(pack->exec, pack->pl.layout, packed, stream);
+  } catch (...) {
+    return IMD_STATUS_CUDA_ERROR;
+  }
+}
+
+imd_status_t imd_pack_piece(imd_pack_t pack, const imd_piece_t* piece, const double* X, void* packed,
+                            size_t packed_bytes, void* ws, size_t ws_bytes, cudaStream_t stream) {
+  if (pack == nullptr) return IMD_STATUS_INVALID_VALUE;
+  try {
+    // DESIGN §6b.12 checks 1-4 (libimmerdink_host, as imd_pack_piece_layout), then pointers,
+    // ALIASING, MISALIGNED, sizes.
+    const TensorCopy& t = pack->tensor;
+    const imd_tensor_t Xd{static_cast<int32_t>(t.label.size()), t.extent.data(), t.stride.data(), t.label.data()};
+    imd::detail::PieceLowered pc;
+    if (const imd_status_t st = imd::detail::piece_lower(Xd, pack->pl, piece, &pc); st != IMD_STATUS_SUCCESS)
+      return st;
+    if (pc.rows == 0) return IMD_STATUS_SUCCESS;  // an empty piece or pack: nothing touched
+    if (X == nullptr || packed == nullptr || ws == nullptr) return IMD_STATUS_INVALID_VALUE;
+    const uint64_t need = pack->pl.layout.total, need_ws = pc.view.ws_bytes;
+    const ByteInterval iX = byte_interval(TensorCopy({Xd.rank, piece->extent, piece->stride, Xd.label}), X),
+                       iP = bytes_at(packed, need), iW = bytes_at(ws, need_ws);
+    if (overlap(iP, iX) || overlap(iW, iX) || overlap(iW, iP)) return IMD_STATUS_ALIASING;
+    if (!aligned(X, 8) || !aligned(packed, c::kRegionAlign) || !aligned(ws, c::kRegionAlign))
+      return IMD_STATUS_MISALIGNED;
+    if (packed_bytes < need || ws_bytes < need_ws) return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+    imd::detail::ExecPlan e;
+    imd::detail::pack_exec(pc.view, &e);
+    e.kl_lg_rows = imd::detail::pack_kl_lg_rows(e);
+    e.seq = pack->exec.seq;  // the handle's kernel set
+    return imd::detail::enqueue_pack_piece(pack->exec, pack->pl.layout, e, pc.first_row, X, packed, ws, stream);
+  } catch (const std::bad_alloc&) {
+    return IMD_STATUS_ALLOC_FAILED;
+  } catch (...) {
+    return IMD_STATUS_CUDA_ERROR;
+  }
+}
+
 imd_status_t imd_plan_destroy(imd_plan_t plan) {
   delete plan;
   return IMD_STATUS_SUCCESS;
@@ -424,21 +498,18 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
   const imd::detail::ExecPlan& e = plan->exec;
   const imd_operand_t* op[2] = {A, B};
   int role[2];  // post-swap role of the caller's operand x
-  for (int x = 0; x < 2; ++x) {
-    role[x] = (x == 0) != e.swapped ? 0 : 1;
-    if (plan->slot_key[x].empty()) {  // in-line slot: no packed operand may be passed
-      if (op[x]->packed != nullptr || op[x]->pack != nullptr) return IMD_STATUS_PACK_MISMATCH;
-    } else if (op[x]->pack == nullptr || op[x]->pack->pl.key != plan->slot_key[x]) {
-      return IMD_STATUS_PACK_MISMATCH;  // host-only compare of O(rank) words
-    }
-  }
-  // §6 null rule with `data`; a packed slot's buffer whenever it is read.
+  if (const imd_status_t st = slot_check(plan, op, role); st != IMD_STATUS_SUCCESS) return st;
+  // §6 null rule with `data`; a packed slot's buffer whenever it is read. §6b.12: a packed
+  // operand of an EMULATE plan may come without its FP64 data (flagged outputs are then NaN).
+  // Only the mode and the slot decide that. No such plan takes the native kernel: a pack has k != 1.
   const bool reads_ab = alpha != 0.0 && e.k != 0;
   const bool reads_pack = reads_ab && imd::detail::emulates(e);
   const uint64_t need = e.layout.total;
-  if (C == nullptr || (reads_ab && (A->data == nullptr || B->data == nullptr)) ||
-      (need > 0 && ws == nullptr))
-    return IMD_STATUS_INVALID_VALUE;
+  if (C == nullptr || (need > 0 && ws == nullptr)) return IMD_STATUS_INVALID_VALUE;
+  for (int x = 0; x < 2; ++x)
+    if (reads_ab && op[x]->data == nullptr &&
+        (plan->slot_key[x].empty() || plan->options.mode != IMD_EMULATE))
+      return IMD_STATUS_INVALID_VALUE;
   for (int x = 0; x < 2; ++x)
     if (!plan->slot_key[x].empty() && reads_pack && e.pack_bytes[role[x]] > 0 &&
         op[x]->packed == nullptr)
@@ -475,6 +546,76 @@ imd_status_t imd_contract_packed(imd_plan_t plan, double alpha, const imd_operan
   }
 }
 
+// DESIGN §6j: the plan's product written as the pack of `reader`, the bytes of imd_contract
+// (alpha = 1, beta = 0) followed by imd_pack(reader). Checks in §6j's order, then the front half
+// of imd_contract and K6P / K6X (contract.cu enqueue_contract_to_pack).
+imd_status_t imd_contract_to_pack(imd_plan_t plan, const imd_operand_t* A, const imd_operand_t* B,
+                                  imd_pack_t reader, void* packed, size_t packed_bytes, void* ws,
+                                  size_t ws_bytes, cudaStream_t stream) {
+  if (plan == nullptr || A == nullptr || B == nullptr || reader == nullptr)
+    return IMD_STATUS_INVALID_VALUE;
+  try {
+    const imd::detail::ExecPlan& e = plan->exec;
+    const imd_operand_t* op[2] = {A, B};
+    int role[2];
+    if (const imd_status_t st = slot_check(plan, op, role); st != IMD_STATUS_SUCCESS) return st;
+    // The reasons (libimmerdink_host, the query's rule).
+    const TensorCopy& rt = reader->tensor;
+    const imd_tensor_t Xd{static_cast<int32_t>(rt.label.size()), rt.extent.data(), rt.stride.data(), rt.label.data()};
+    const imd_tensor_t Cd{static_cast<int32_t>(plan->C.label.size()), plan->C.extent.data(),
+                          plan->C.stride.data(), plan->C.label.data()};
+    const imd::detail::PackLowered& pl = reader->pl;
+    if (imd::detail::output_pack_reason(plan->options, e.k, Cd, Xd, pl) != IMD_OUTPUT_PACK_OK)
+      return IMD_STATUS_NOT_SUPPORTED;
+    const int64_t rows = pl.b * pl.r;
+    const std::optional<imd::detail::ToPackLayout> tp =
+        imd::detail::to_pack_layout(e.layout, rows, pl.k);
+    if (!tp) return IMD_STATUS_INVALID_VALUE;
+    const uint64_t need = pl.layout.total, need_ws = tp->total;
+    // The null rule: an in-line operand's data (k >= 2: it is read), a packed one's buffer.
+    for (int x = 0; x < 2; ++x) {
+      if (plan->slot_key[x].empty() ? op[x]->data == nullptr
+                                    : e.pack_bytes[role[x]] > 0 && op[x]->packed == nullptr)
+        return IMD_STATUS_INVALID_VALUE;
+    }
+    if ((need > 0 && packed == nullptr) || (need_ws > 0 && ws == nullptr)) return IMD_STATUS_INVALID_VALUE;
+    if (need == 0) return IMD_STATUS_SUCCESS;  // an empty output: nothing touched
+    // ALIASING: the pack against every input byte range and the workspace; the workspace
+    // against the inputs. The inputs may overlap each other (all are only read).
+    const ByteInterval iP = bytes_at(packed, need), iW = bytes_at(ws, need_ws);
+    ByteInterval in[4] = {byte_interval(plan->A, A->data), byte_interval(plan->B, B->data), {}, {}};
+    for (int x = 0; x < 2; ++x)
+      if (!plan->slot_key[x].empty()) in[2 + x] = bytes_at(op[x]->packed, e.pack_bytes[role[x]]);
+    if (overlap(iP, iW)) return IMD_STATUS_ALIASING;
+    for (const ByteInterval& b : in)
+      if (overlap(iP, b) || overlap(iW, b)) return IMD_STATUS_ALIASING;
+    if (!aligned(A->data, 8) || !aligned(B->data, 8) || !aligned(A->packed, c::kRegionAlign) ||
+        !aligned(B->packed, c::kRegionAlign) || !aligned(packed, c::kRegionAlign) ||
+        !aligned(ws, c::kRegionAlign))
+      return IMD_STATUS_MISALIGNED;
+    if (packed_bytes < need || ws_bytes < need_ws) return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+    for (int x = 0; x < 2; ++x)
+      if (op[x]->packed != nullptr && op[x]->packed_bytes < e.pack_bytes[role[x]])
+        return IMD_STATUS_INSUFFICIENT_WORKSPACE;
+    // The index vectors' descriptor: the reader's rows (its R labels, then its L labels) and its
+    // k-bar (K labels), each label with the writer's units of the C mode at its position.
+    imd::detail::VecDesc tv;
+    if (!imd::detail::to_pack_vectors(plan->lowered, e, Cd, Xd, pl, &tv))
+      return IMD_STATUS_INVALID_VALUE;  // unreachable (MODES)
+    const double* gA = e.swapped ? B->data : A->data;
+    const double* gB = e.swapped ? A->data : B->data;
+    const void* pin[2] = {nullptr, nullptr};  // by post-swap role
+    for (int x = 0; x < 2; ++x)
+      if (!plan->slot_key[x].empty()) pin[role[x]] = op[x]->packed;
+    return imd::detail::enqueue_contract_to_pack(e, gA, gB, pin, reader->exec, pl.layout, tv, *tp,
+                                                 packed, ws, stream);
+  } catch (const std::bad_alloc&) {
+    return IMD_STATUS_ALLOC_FAILED;
+  } catch (...) {
+    return IMD_STATUS_CUDA_ERROR;
+  }
+}
+
 #if defined(IMMERDINK_PROFILE) && IMMERDINK_PROFILE
 // Benchmark-only (src/profile_hooks.h): the plan's post-swap GEMM view.
 IMD_API int imd_prof_plan_dims(imd_plan_t plan, int64_t* out) {
@@ -489,6 +630,18 @@ IMD_API int imd_prof_plan_dims(imd_plan_t plan, int64_t* out) {
 IMD_API int imd_prof_plan_k4(imd_plan_t plan, int32_t* config) {
   if (plan == nullptr || config == nullptr) return 1;
   *config = plan->exec.k4 ? plan->exec.k4_config : -1;
+  return 0;
+}
+// Benchmark / test hooks (v1.21 §6i.7): the HWGEMM tile a plan runs (hwgemm.hpp HwTile; -1
+// without the HWGEMM GEMM), and the tile every later HWGEMM plan runs (-1: the rule).
+IMD_API int imd_prof_plan_hw_tile(imd_plan_t plan, int32_t* tile) {
+  if (plan == nullptr || tile == nullptr) return 1;
+  *tile = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw_tile : -1;
+  return 0;
+}
+IMD_API int imd_prof_set_hw_tile(int32_t tile) {
+  if (tile < -1 || tile >= imd::detail::kHwTileCount) return 1;
+  imd::detail::hw_tile_override() = tile;
   return 0;
 }
 IMD_API int imd_prof_set_k4_config(int32_t config) {
