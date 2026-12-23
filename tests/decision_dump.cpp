@@ -22,6 +22,8 @@ using namespace imd::detail;
 
 namespace {
 
+int failures = 0;  // shapes without decisions: a dump that has any compares nothing there
+
 struct Device {
   int32_t major, minor, sms;
   const char* name;
@@ -30,6 +32,7 @@ struct Device {
 // table of their own. A PR that means to change one of them says so.
 constexpr Device kDevices[] = {
     {8, 9, 128, "NVIDIA GeForce RTX 4090"},
+    {8, 9, 142, "NVIDIA L40S"},
     {9, 0, 132, "NVIDIA H100 80GB HBM3"},
     {9, 0, 132, "NVIDIA H200"},
     {9, 0, 114, "NVIDIA H100 PCIe"},
@@ -84,12 +87,14 @@ void print_shape(const Device& d, int32_t table, const imd_perf_calib_t& cal, co
   const imd_tensor_t A{3, ea, s.a_kmajor ? sa_col : sa_row, la}, B{3, eb, sb, lb}, C{3, ec, sc, lc};
   imd_options_t o;
   std::memset(&o, 0, sizeof o);
+  o.struct_size = sizeof o;  // host API 16
   o.num_moduli = s.N;
   Analysis an;
   ExecPlan e;
   std::printf("  %s:", s.tag);
   if (analyze_with(&A, &B, &C, &o, k_align_sel(), nullptr, &an) != IMD_STATUS_SUCCESS || plan_data(an, &e) != IMD_STATUS_SUCCESS) {
     std::printf(" analysis failed\n");
+    ++failures;
     return;
   }
   if (!emulates(e)) {
@@ -143,5 +148,6 @@ int main() {
     print_device(d, &card, &sel, &cal, &table);
     for (const Shape& s : kShapes) print_shape(d, table, cal, s);
   }
-  return 0;
+  if (failures) std::fprintf(stderr, "decision_dump: %d shapes failed analysis, nothing was compared for them\n", failures);
+  return failures ? 1 : 0;
 }
