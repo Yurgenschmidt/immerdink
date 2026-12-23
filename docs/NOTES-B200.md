@@ -28,7 +28,7 @@ A library built for `sm_100` or `sm_100a` runs on it with these choices (host AP
 * **Multiply kernel (K4):** the `mma.sync` K4 that every card has. The faster `tcgen05` K4 described below exists,
   but it is off unless the build enables it and a test or benchmark asks for it.
 * **Pack and CRT kernels:** the variants tuned on Hopper (the sm_90 *instruction-sequence set*, 65471). The
-  model predicts 1.1 to 1.5 times the speed of the RTX 4090's variants, and the results are the same bits.
+  model predicts 1.1 to 1.7 times the speed of the RTX 4090's variants, and the results are the same bits.
 * **Other rules and constants:** the RTX 4090's table set, so the plan status is *approximate*
   ([NOTES-18.md](NOTES-18.md)).
 * **Time predictions:** a table derived from the H200's and the model below, marked `PREDICTED`
@@ -100,7 +100,7 @@ Two reference points:
   133 TFLOPS-eq (its current version, scaled from a GB200 measurement, about 142-146). EmuGEMM's
   Ozaki-II scheme: 156.
 
-Using the Hopper sequence set with the `mma.sync` K4, without the tcgen05 K4, is predicted to give 1.1 to 1.5
+Using the Hopper sequence set with the `mma.sync` K4, without the tcgen05 K4, is predicted to give 1.1 to 1.7
 times the speed of the RTX 4090's set. Its outputs are bit-identical on sm_89, sm_90 and sm_120 by test; on
 sm_100 only its compilation is checked. It is the B200 default (decided 2026-12-10): the choice affects speed only.
 
