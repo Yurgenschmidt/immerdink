@@ -1,6 +1,7 @@
 # Issue 109: B200 (sm_100a) support, designed without the hardware
 
-Status: design. No B200 is available to this project, and none is expected soon. Everything here is
+Status: supported by design, never run. immerdink builds for the B200, chooses settings for it and predicts
+its speed, but no B200 has been available to this project and none is expected soon. Everything here is
 derived from NVIDIA's published specifications, public papers and code, compile-only checks of our own
 objects, CPU models of data layouts, and TLA+ specifications. Every B200 performance number below is a
 **prediction**, not a measurement.
@@ -22,12 +23,20 @@ little.
 
 ## What a B200 gets today
 
-dev compiles for `sm_100a` without errors (checked with a compile-only build). A B200 would run correctly but
-untuned: it falls back to the RTX 4090's table set (the per-card constants and rules of
-[NOTES-18.md](NOTES-18.md), flagged *approximate*) and to the legacy `mma.sync` K4. The Hopper K4 backend
-([NOTES-22.md](NOTES-22.md)) cannot be reused: its `wgmma` instruction does not exist on sm_100a. B200's
-full-rate INT8 instruction is `tcgen05.mma kind::i8`; one thread issues a whole-tile product, operands
-come from shared memory, and the accumulator lives in a new 256 KiB per-SM *tensor memory* (TMEM).
+A library built for `sm_100` or `sm_100a` runs on it with these choices (host API 29):
+
+* **Multiply kernel (K4):** the `mma.sync` K4 that every card has. The faster `tcgen05` K4 described below exists,
+  but it is off unless the build enables it and a test or benchmark asks for it.
+* **Pack and CRT kernels:** the variants tuned on Hopper (the sm_90 *instruction-sequence set*, 65471). The
+  model predicts 1.1 to 1.5 times the speed of the RTX 4090's variants, and the results are the same bits.
+* **Other rules and constants:** the RTX 4090's table set, so the plan status is *approximate*
+  ([NOTES-18.md](NOTES-18.md)).
+* **Time predictions:** a table derived from the H200's and the model below, marked `PREDICTED`
+  (`IMD_PERF_MARK_PREDICTED`), because nothing in it was measured on a B200.
+
+The Hopper K4 backend ([NOTES-22.md](NOTES-22.md)) cannot be reused: its `wgmma` instruction does not exist on
+sm_100a. B200's full-rate INT8 instruction is `tcgen05.mma kind::i8`; one thread issues a whole-tile product,
+operands come from shared memory, and the accumulator lives in a new 256 KiB per-SM *tensor memory* (TMEM).
 
 Two hazards shape the work:
 
@@ -91,10 +100,9 @@ Two reference points:
   133 TFLOPS-eq (its current version, scaled from a GB200 measurement, about 142-146). EmuGEMM's
   Ozaki-II scheme: 156.
 
-Using the Hopper sequence set on today's `mma.sync` K4, without the tcgen05 K4, gives 1.1 to 1.5 times
-the current B200 default. Its outputs are bit-identical to the default on sm_89, sm_90 and sm_120 by test;
-sm_100 code generation has not been tested yet. Whether to make it the B200 default before any data
-exist is an open decision, because table-set rows normally arrive with measurements ([NOTES-18.md](NOTES-18.md)).
+Using the Hopper sequence set with the `mma.sync` K4, without the tcgen05 K4, is predicted to give 1.1 to 1.5
+times the speed of the RTX 4090's set. Its outputs are bit-identical on sm_89, sm_90 and sm_120 by test; on
+sm_100 only its compilation is checked. It is the B200 default (decided 2026-12-10): the choice affects speed only.
 
 ## Design checks done without hardware
 
