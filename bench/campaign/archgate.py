@@ -32,8 +32,9 @@ DEFAULT_TABLE = os.path.join(HERE, "arch_table.json")
 DEFAULT_ARCHS = ("sm_89", "sm_90a", "sm_100a", "sm_120a")
 # Issue 109: the Blackwell datacenter (sm_100a) tcgen05 families (UTC*MMA = tcgen05.mma; LDTM / STTM = tcgen05.ld / st of tensor
 # memory) and BPT, the trap: CUTLASS compiles an MMA atom that the target lacks into BPT.TRAP without a diagnostic (the S8 tcgen05
-# atom for sm_103a / sm_100f), so a trap in library code is an error on every architecture, with one reviewed exception
-# (trap_baseline below): every CUTLASS sm100 GEMM kernel has exactly 2 traps of its own, at the tensor-memory dealloc ownership check
+# atom for sm_103a / sm_100f), so a trap in library code is an error on every architecture, with two reviewed exceptions
+# (below): trap_stubs, kernels that are never launched on that architecture, and trap_baseline: every CUTLASS sm100 GEMM kernel has
+# exactly 2 traps of its own, at the tensor-memory dealloc ownership check
 # (plan-v2 Step 0b), so a tcgen05 K4 source must hold exactly that many traps AND a UTCIMMA (a missing atom compiles to a trap and
 # no UTCIMMA, which this still catches).
 FAMILIES = ("IMMA", "HMMA", "HGMMA", "IGMMA", "QGMMA", "UTMALDG", "UTMASTG", "UTMACMDFLUSH", "SYNCS", "LDGSTS", "LDSM",
@@ -180,6 +181,9 @@ DEFAULT_RULES = {
     # arch -> {source prefix: exact BPT count per source}; such a source must also contain UTCIMMA. One kernel per source: a
     # source with a second tcgen05 kernel needs a reviewed baseline of its own.
     "trap_baseline": {"sm_100a": {"src/k4/sm100/": 2}},
+    # arch -> sources that are built for every architecture but launched only on a Hopper: on sm_89 CUTLASS's Sm90 FP64 atoms are
+    # traps, and hwgemm.cu's sm90_here() (compute capability 9.x and sm_90 code) keeps every launch away from them.
+    "trap_stubs": {"sm_89": ["src/hwgemm/hw_sm90.cu", "src/hwgemm/hw_own_sm90.cu"]},
 }
 
 
@@ -228,7 +232,7 @@ def compare(new, old, rules):
         for rel, d in new.get(arch, {}).items():
             base = trap_baseline(rules, arch, rel)
             for fam in fams:
-                if fam == "BPT" and base is not None:
+                if fam == "BPT" and (base is not None or rel in rules.get("trap_stubs", {}).get(arch, [])):
                     continue
                 if d["sass"].get(fam):
                     diffs.append(f"rule: {arch} {rel} must not contain {fam} instructions")
