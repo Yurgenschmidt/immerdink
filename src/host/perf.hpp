@@ -39,7 +39,7 @@ struct PerfPhases {
   // v16 (§6i.5): HWGEMM's tile (-1: not HWGEMM), slab length L and slab count S (0: not HWGEMM)
   int32_t hw_tile = -1;
   int64_t hw_slab = 0, hw_slabs = 0;
-  // v22 (DESIGN §6c.13): the call's DRAM floor in seconds (0: none); every call time is at least it
+  // v30 (DESIGN §6c.14): the call's DRAM floor in seconds (0: none); every call time is at least it
   double floor_s = 0;
 };
 

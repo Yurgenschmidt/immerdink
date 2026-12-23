@@ -18,7 +18,7 @@ static double dabs(double x) { return x < 0 ? -x : x; }
 #endif
 
 static int failures = 0;
-/* host API 22 (DESIGN §6c.12): an on_skip that counts the reports and keeps the last reason */
+/* host API 30 (DESIGN §6c.12): an on_skip that counts the reports and keeps the last reason */
 static int skip_n = 0;
 static int32_t skip_last = 0;
 static void count_skip(void* ctx, const char* path, int32_t reason) {
@@ -441,11 +441,11 @@ int main(void) {
     /* v16 (DESIGN §6i.5): 3760, peak_fp64_tc_flops_per_s at 3744, hw_family at 3752 */
     CHECK(offsetof(imd_perf_calib_t, kernels) == 3760 && offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
           offsetof(imd_perf_calib_t, hw_family) == 3752);
-    /* v22 (DESIGN §6c.12, §6c.13): 3880, kernels, cc_major, cc_minor, source at 3760..3772, library at
+    /* v30 (DESIGN §6c.12, §6c.14): 3880, kernels, cc_major, cc_minor, source at 3760..3772, library at
      * 3776, scope at 3824, l2_physical_bytes at 3872 */
     CHECK(sizeof(imd_perf_calib_t) == 3880 && offsetof(imd_perf_calib_t, source) == 3772 && offsetof(imd_perf_calib_t, l2_physical_bytes) == 3872 &&
           offsetof(imd_perf_calib_t, library) == 3776 && offsetof(imd_perf_calib_t, scope) == 3824 &&
-          IMD_HOST_API_VERSION >= 22);
+          IMD_HOST_API_VERSION >= 30);
     CHECK(offsetof(imd_perf_calib_t, energy_byte_f_pj) == 3672 &&
           offsetof(imd_perf_calib_t, pack_l2_hit_bytes) == 3680 && IMD_HOST_API_VERSION >= 13);
     CHECK(offsetof(imd_perf_calib_t, clock_boost_mhz) == 3688 &&
@@ -895,7 +895,7 @@ int main(void) {
       CHECK(imd_perf_marks(NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
       CHECK(imd_perf_calib_for_device(NULL, &hc, &mk) == IMD_STATUS_INVALID_VALUE &&
             imd_perf_calib_for_device(&card, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
-      {  /* host API 22 (DESIGN §6c.12): kernel numbers, the lookup without a user table */
+      {  /* host API 30 (DESIGN §6c.12): kernel numbers, the lookup without a user table */
         imd_device_class_t c4;
         int32_t src = -1;
         skip_n = 0, skip_last = 0;

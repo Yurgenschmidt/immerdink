@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 22 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 30 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -87,11 +87,11 @@ extern "C" {
                                       does not mean that 18's functions exist;
                                   20, 21: not in this library: issue 75's free index as a batch
                                       index and staged C;
-                                  22: time tables made by users (§6c.12): calibration keys cc,
+                                  30: time tables made by users (§6c.12): calibration keys cc,
                                       kernels, library, scope (imd_perf_calib_t grows by a
-                                      version-22 tail), IMD_PERF_KERNELS, imd_perf_kernels_id,
+                                      version-30 tail), IMD_PERF_KERNELS, imd_perf_kernels_id,
                                       imd_perf_calib_for_device_ex, IMD_PERF_SOURCE_*,
-                                      IMD_PERF_SKIP_*, IMD_PERF_MARK_USER_TABLE. A version of 22
+                                      IMD_PERF_SKIP_*, IMD_PERF_MARK_USER_TABLE. A version of 30
                                       does not mean that 18's, 20's or 21's features exist */
 
 typedef enum {
@@ -692,7 +692,7 @@ typedef struct {
                                unknown, the HW GEMM phase is predicted with the Sm80 rule and
                                marked uncalibrated                                           */
   int32_t reserved16;       /* 0                                                             */
-  /* ---- v22 (DESIGN §6c.12, time tables made by users). Optional keys, 0 / "" when absent. A
+  /* ---- v30 (DESIGN §6c.12, time tables made by users). Optional keys, 0 / "" when absent. A
    *      caller with a smaller struct_size gets the calibration without them. ---- */
   int32_t kernels;          /* the kernel set's number the table was measured with (key kernels;
                                imd_perf_kernels_id of its cc); 0: not recorded                 */
@@ -702,7 +702,7 @@ typedef struct {
                                0 from every other function                                    */
   char library[48];         /* the commit that measured it (key library); information only     */
   char scope[48];           /* "full" (key scope) or "": every class fitted                    */
-  double l2_physical_bytes; /* the card's physical L2 (key l2_physical_bytes, DESIGN §6c.13): with
+  double l2_physical_bytes; /* the card's physical L2 (key l2_physical_bytes, DESIGN §6c.14): with
                                it every prediction is at least its DRAM floor (imd_perf_t.floor_s);
                                0: no floor. Not l2_bytes, which is a fitted effective size      */
 } imd_perf_calib_t;
@@ -723,7 +723,7 @@ enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wide
                                            or beta, whose rates come from another card (K0's few
                                            microseconds do not set it); with any table: a phase in
                                            imd_perf_t.uncalibrated_phases, which has no rates   */
-       IMD_PERF_MARK_USER_TABLE = 16    /* host API 22: a table made by a user (§6c.12), chosen
+       IMD_PERF_MARK_USER_TABLE = 16    /* host API 30: a table made by a user (§6c.12), chosen
                                            by imd_perf_calib_for_device_ex                      */ };
 /* The shipped table for a card: with compute capability 9.0 the H100 table for the card it was
  * measured on (name "NVIDIA H100 80GB HBM3"), the H200 table for every other one; with 12.0 the
@@ -733,7 +733,7 @@ enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wide
 struct imd_device_class_s;
 IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* device,
                                                imd_perf_calib_t* out, int32_t* marks);
-/* Host API 22 (DESIGN §6c.12). The number of the kernels of table set IMD_TABLE_SM89 (every card
+/* Host API 30 (DESIGN §6c.12). The number of the kernels of table set IMD_TABLE_SM89 (every card
  * imd_device_select does not give IMD_TABLE_SM90), the hardware GEMM kernels on those cards
  * included. Raised by every change to those kernels, or to a kernel the set shares with
  * another, that makes a measured table out of date; IMD_PERF_SM90_KERNELS is IMD_TABLE_SM90's.
@@ -765,7 +765,7 @@ typedef void (*imd_perf_skip_fn)(void* ctx, const char* path, int32_t reason);
  * ignored), and a directory that cannot be read, is
  * reported to on_skip (may be NULL) with an IMD_PERF_SKIP_* reason; neither is an error. Reads the
  * directory on every call: call it once per device. Statuses as imd_perf_calib_for_device, and
- * INVALID_VALUE for an out whose struct_size is below host API 22's. */
+ * INVALID_VALUE for an out whose struct_size is below host API 30's. */
 IMD_API imd_status_t imd_perf_calib_for_device_ex(const struct imd_device_class_s* device,
                                                   const char* user_dir, imd_perf_calib_t* out,
                                                   int32_t* marks, int32_t* source,
@@ -884,7 +884,7 @@ typedef struct {
   int32_t k4_config;     /* the K4 configuration predicted (IMD_K4_128x256 without K4)      */
   int32_t sm_count;      /* the calibration's                                               */
   int32_t num_phases;    /* entries of phase[] in launch order (the call term last)         */
-  double time_s;         /* predicted time: the sum of the phases (v22: at least floor_s)    */
+  double time_s;         /* predicted time: the sum of the phases (v30: at least floor_s)    */
   double bound_s;        /* sum of the phase bounds                                         */
   double flops_eq;       /* 2 b m n k (imd_pack: 0)                                         */
   double tflops_eq;      /* flops_eq / time_s / 1e12 (0 when time_s is 0)                   */
@@ -921,7 +921,7 @@ typedef struct {
   int32_t hw_tile;       /* HWGEMM: the tile predicted (0 128x128, 1 64x128, 2 64x64); else -1 */
   int64_t hw_slab;       /* HWGEMM: the slab length L (k without slabs); else 0             */
   int64_t hw_slabs;      /* HWGEMM: the number of slabs S; else 0                           */
-  /* ---- v22 (§6c.13) ---- */
+  /* ---- v30 (§6c.14) ---- */
   double floor_s;        /* the call's DRAM floor: (max(0, I - L2) + max(0, O - L2)) / peak_dram,
                             I its distinct input bytes, O its output (a pack: the pack buffer),
                             L2 the calibration's l2_physical_bytes. time_s and time_lo_s are at

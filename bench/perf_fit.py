@@ -498,7 +498,7 @@ def k4_round_monotone(cls_names, used):
 
 def k4_rate_grid(peak=0.0):
     """The candidate K4 DRAM rates (s per byte): none, or 61 bandwidths from 100 GB/s to
-    max(2 TB/s, peak), peak = the card's peak DRAM bandwidth (bytes/s; 0: unknown). v1.23
+    max(2 TB/s, peak), peak = the card's peak DRAM bandwidth (bytes/s; 0: unknown). v1.28
     (DESIGN §6c.12): the grid used to end at 2 TB/s on every card, so on an H100 / H200
     (3.35 / 4.8 TB/s) a sweep with DRAM-bound GEMMs fitted the cap, and streaming GEMMs that
     reach 2.5 TB/s were priced 1.3x. Cards with a peak at or below 2 TB/s keep the old grid."""
@@ -1225,7 +1225,7 @@ def hopper_records(ok):
 
 
 def user_table_keys(ok, gpu, sms, lib):
-    """Host API 22 (DESIGN §6c.12): the keys of a table made by a user, from the records: cc
+    """Host API 30 (DESIGN §6c.12): the keys of a table made by a user, from the records: cc
     (device_cc), kernels (this host library's number for that cc), library (the records'
     commit), scope full; and "_peaks", the peaks of the shipped table measured on this card
     ({} if there is none). Compute capability 9.0: the fit makes the sm90 class (main)."""
@@ -1263,7 +1263,7 @@ def main(argv=None):
                     help="notes string (default or \"\": the fit's sample counts, cut to fit)")
     ap.add_argument("--worst", type=int, default=0, help="print the N worst phases per class")
     ap.add_argument("--sm-count", type=int, default=None, help="override the records' sm_count")
-    # host API 22 (DESIGN §6c.12): a table made by a user
+    # host API 30 (DESIGN §6c.12): a table made by a user
     ap.add_argument("--user-table", action="store_true",
                     help="write the keys cc, kernels, library and scope (from the records' "
                          "device_cc and commit, the kernel number from --lib); peaks not "
@@ -1569,7 +1569,7 @@ def main(argv=None):
         sys.exit("calibration metadata cannot be written (DESIGN §6c.3):\n  " + "\n  ".join(probs))
     if user is not None:
         extra.update(user)
-    if not a.format1:  # DESIGN §6c.13: the device's L2 turns on the DRAM floor (output only: the
+    if not a.format1:  # DESIGN §6c.14: the device's L2 turns on the DRAM floor (output only: the
         extra["l2_physical_bytes"] = float(l2)  # fit above saw no floor)
     cal = host.Calibration.from_values(meta, params, a.lib, extra)
     text = cal.format()

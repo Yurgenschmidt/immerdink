@@ -40,7 +40,7 @@ __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "work
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
            "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "PERF_SOURCES", "PERF_SKIPS", "perf_kernels_id", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
 
-API_VERSION = 22  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
+API_VERSION = 30  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
                   # 16 changed imd_options_t's layout, DESIGN §6i.5)
 # Pack formats (DESIGN v1.13 §4b, host API 9): the format of a pack is that of its k (2 iff
 # k > 96); PACK_FORMAT is the newest format the library writes.
@@ -67,8 +67,8 @@ PERF_CLASS_SM90, _SM90 = 15, "sm90"
 _PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90}
 PERF_SM90_PARAMS = ("wave", "wave_k", "slot", "slot_mod", "reread")  # its sixth slot is warm.kl_drop's
 PERF_MARKS = {"APPROXIMATE": 1, "OTHER_CARD": 2, "OTHER_KERNELS": 4, "NOT_MEASURED": 8,
-              "USER_TABLE": 16}  # host API 22 (DESIGN §6c.12)
-# Host API 22 (DESIGN §6c.12): where the table of Calibration.for_device_ex came from, and why
+              "USER_TABLE": 16}  # host API 30 (DESIGN §6c.12)
+# Host API 30 (DESIGN §6c.12): where the table of Calibration.for_device_ex came from, and why
 # a file of the user directory was not chosen.
 PERF_SOURCES = {1: "USER", 2: "SHIPPED_CARD", 3: "DEFAULT"}
 PERF_SKIPS = {1: "UNREADABLE", 2: "INVALID", 3: "NO_KEYS", 4: "OTHER_CARD", 5: "OTHER_KERNELS",
@@ -234,10 +234,10 @@ class _PerfCalib(C.Structure):
                 # v16 (DESIGN §6i.5)
                 ("peak_fp64_tc_flops_per_s", C.c_double), ("hw_family", C.c_int32),
                 ("reserved16", C.c_int32),
-                # v22 (DESIGN §6c.12): time tables made by users
+                # v30 (DESIGN §6c.12): time tables made by users
                 ("kernels", C.c_int32), ("cc_major", C.c_int32), ("cc_minor", C.c_int32),
                 ("source", C.c_int32), ("library", C.c_char * 48), ("scope", C.c_char * 48),
-                ("l2_physical_bytes", C.c_double)]  # v22 (§6c.13)
+                ("l2_physical_bytes", C.c_double)]  # v30 (§6c.14)
 
 
 # The string fields of a calibration and their capacities in bytes, NUL included (the
@@ -246,7 +246,7 @@ CALIB_STRING_FIELDS = {n: getattr(_PerfCalib, n).size for n in ("gpu", "date", "
                                                                   "clocks", "notes")}
 
 
-_SkipFn = C.CFUNCTYPE(None, C.c_void_p, C.c_char_p, C.c_int32)  # host API 22 on_skip
+_SkipFn = C.CFUNCTYPE(None, C.c_void_p, C.c_char_p, C.c_int32)  # host API 30 on_skip
 
 
 class _PerfCalibError(C.Structure):  # host API 10 (DESIGN §6c.3)
@@ -303,7 +303,7 @@ class _Perf(C.Structure):
                 # v16 (DESIGN §6i.5)
                 ("uncalibrated_phases", C.c_uint32), ("hw_tile", C.c_int32),
                 ("hw_slab", C.c_int64), ("hw_slabs", C.c_int64),
-                ("floor_s", C.c_double)]  # v22 (§6c.13)
+                ("floor_s", C.c_double)]  # v30 (§6c.14)
 
 
 class _RankRequest(C.Structure):
@@ -418,7 +418,7 @@ class HostLibrary:
             "imd_perf_calib_for_device": (C.c_int, [C.POINTER(_DeviceClass), C.POINTER(_PerfCalib),
                                                     C.POINTER(C.c_int32)]),
             "imd_perf_marks": (C.c_int, [C.POINTER(_PerfCalib), C.POINTER(_Perf), C.POINTER(C.c_int32)]),
-            # host API 22 (DESIGN §6c.12)
+            # host API 30 (DESIGN §6c.12)
             "imd_perf_kernels_id": (C.c_int32, [C.c_int32, C.c_int32]),
             "imd_perf_calib_for_device_ex": (C.c_int, [C.POINTER(_DeviceClass), C.c_char_p,
                                                        C.POINTER(_PerfCalib), C.POINTER(C.c_int32),
@@ -904,7 +904,7 @@ class Calibration:
 
     @classmethod
     def for_device_ex(cls, cc, sm_count, name, user_dir=None, lib=None):
-        """Host API 22 (DESIGN §6c.12): (calibration, marks, source, skipped), the table for a card,
+        """Host API 30 (DESIGN §6c.12): (calibration, marks, source, skipped), the table for a card,
         a user's first (imd_perf_calib_for_device_ex, CUDA-free). user_dir: the directory of the
         user's tables; None: the environment variable IMMERDINK_CALIB_DIR if set and not empty;
         "": none (there is no default directory). The newest table there whose cc, gpu, sm_count
@@ -932,7 +932,7 @@ class Calibration:
 
     @property
     def source(self):
-        """Host API 22: "USER", "SHIPPED_CARD" or "DEFAULT" for a table of for_device_ex, else None."""
+        """Host API 30: "USER", "SHIPPED_CARD" or "DEFAULT" for a table of for_device_ex, else None."""
         return PERF_SOURCES.get(self._raw.source)
 
     @classmethod
@@ -998,14 +998,14 @@ class Calibration:
             out["peak_fp64_tc_flops_per_s"] = r.peak_fp64_tc_flops_per_s
         if self.has_sm90:
             out[f"{_SM90}.kernels"] = r.sm90_kernels
-        if r.kernels != 0:  # v22 (§6c.12), optional: kept when a tool rewrites a file
+        if r.kernels != 0:  # v30 (§6c.12), optional: kept when a tool rewrites a file
             out["cc"] = f"{r.cc_major}.{r.cc_minor}"
             out["kernels"] = r.kernels
         if r.library:
             out["library"] = r.library.decode()
         if r.scope:
             out["scope"] = r.scope.decode()
-        if r.l2_physical_bytes != 0:  # v22 (§6c.13), optional
+        if r.l2_physical_bytes != 0:  # v30 (§6c.14), optional
             out["l2_physical_bytes"] = r.l2_physical_bytes
         return out
 
@@ -1088,7 +1088,7 @@ class Calibration:
 
 
 def perf_kernels_id(cc, lib=None):
-    """Host API 22 (DESIGN §6c.12): the kernel set's number for compute capability cc (a pair):
+    """Host API 30 (DESIGN §6c.12): the kernel set's number for compute capability cc (a pair):
     the number a table made on such a card records as its kernels key (0 below 8.0)."""
     h = load(lib) if not isinstance(lib, HostLibrary) else lib
     return int(h.lib.imd_perf_kernels_id(int(cc[0]), int(cc[1])))
@@ -1278,7 +1278,7 @@ class Prediction:
     hw_tile: int = -1             # HWGEMM: tile (0 128x128, 1 64x128, 2 64x64), slab length L
     hw_slab: int = 0              # and slab count S
     hw_slabs: int = 0
-    floor_s: float = 0.0          # v22 (§6c.13): the DRAM floor; time_s >= it (0: no l2_physical_bytes)
+    floor_s: float = 0.0          # v30 (§6c.14): the DRAM floor; time_s >= it (0: no l2_physical_bytes)
 
     def phase(self, name):
         """The PhasePrediction with this name, or None. With an H100 / H200 table a call can

@@ -128,7 +128,7 @@ class Sm90Fit(unittest.TestCase):
         self.assertFalse(pf.hopper_records([{"device_cc": 89}]))
 
     def test_k4_rate_grid(self):
-        """v1.23: the K4 DRAM-rate grid ends at max(2 TB/s, the card's peak): unchanged at or below 2 TB/s."""
+        """v1.28: the K4 DRAM-rate grid ends at max(2 TB/s, the card's peak): unchanged at or below 2 TB/s."""
         old = [0.0] + [1.0 / bw for bw in np.geomspace(100e9, 2000e9, 61)]
         self.assertEqual(pf.k4_rate_grid(), old)
         self.assertEqual(pf.k4_rate_grid(1008e9), old)  # RTX 4090

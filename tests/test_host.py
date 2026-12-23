@@ -1388,7 +1388,7 @@ def suite_perf_v115(cal):
     # below cannot hold either (suite_perf_v117 checks that key).
     ship = cal
     if ship.power["power.byte_f_pj"] != 0.0 or ship.warm["warm.pack_l2_bytes"] != 0.0 or \
-            any(ship.extra[kk] != 0.0 for kk in PRE22_KEYS):
+            any(ship.extra[kk] != 0.0 for kk in PRE30_KEYS):
         ts = ship.format()
         if bytes(host.Calibration.parse(ts)._raw) != bytes(ship._raw):
             raise Fail("the shipped calibration does not round trip")
@@ -1397,7 +1397,7 @@ def suite_perf_v115(cal):
         e0 = dict(ship.extra)
         e0["power.byte_f_pj"] = 0.0
         e0["warm.pack_l2_bytes"] = 0.0
-        e0.update({kk: 0.0 for kk in PRE22_KEYS})  # v1.18: the v7..v10 view has none of them
+        e0.update({kk: 0.0 for kk in PRE30_KEYS})  # v1.18: the v7..v10 view has none of them
         cal = host.Calibration.from_values(ship.meta, ship.params, extra=e0)
         count += 1
     # (1) without byte_f the text has no key; an explicit 0 is the same calibration, bit for
@@ -1546,7 +1546,7 @@ def suite_perf_v117(cal):
     # (1) the base: the shipped calibration without the three (an API-11 calibration)
     params = dict(cal.params, **{"kf.elem": 0.0, "pack.dram": 0.0})
     extra = dict(cal.extra, **{"warm.pack_l2_bytes": 0.0})
-    extra.update({kk: 0.0 for kk in PRE22_KEYS})  # v1.18: the v11 view has none of them
+    extra.update({kk: 0.0 for kk in PRE30_KEYS})  # v1.18: the v11 view has none of them
     base = host.Calibration.from_values(cal.meta, params, extra=extra)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in keys):
@@ -1633,7 +1633,7 @@ def suite_perf_v117(cal):
     # v1.18 keys): its v11 view predicts as the full calibration
     if cal.params["pack.dram"] > 0:
         c117 = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-            {kk: 0.0 for kk in PRE22_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
+            {kk: 0.0 for kk in PRE30_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
         t117 = c117.format().encode()
         st, v11e, _ = _sized_calib("imd_perf_calib_parse_ex", V11_CALIB_SIZE, t117, len(t117))
         if st != 0 or preds(host.Calibration(v11e, host.load())) != preds(c117):
@@ -1645,7 +1645,7 @@ def suite_perf_v117(cal):
     if st != 0:
         raise Fail("v11 view (default)")
     deg = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-        {kk: 0.0 for kk in PRE22_KEYS},
+        {kk: 0.0 for kk in PRE30_KEYS},
         **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"] if cal.params["pack.dram"] > 0 else 0.0})))
     if preds(host.Calibration(v11d, host.load())) != preds(deg):
         raise Fail("the shipped calibration's v11 view is not the documented degraded view")
@@ -1655,9 +1655,9 @@ def suite_perf_v117(cal):
 
 V118_KEYS = ("power.clock_boost_mhz", "power.act_w", "power.act_gap_us", "power.dram_pj",
              "warm.call_ns", "warm.clean_byte", "warm.pack_l2_planes")
-# the keys a struct view from before host API 22 cannot hold: V118_KEYS and the v22 DRAM-floor key
-# (DESIGN §6c.13), so such a view predicts without the floor
-PRE22_KEYS = V118_KEYS + ("l2_physical_bytes",)
+# the keys a struct view from before host API 30 cannot hold: V118_KEYS and the v30 DRAM-floor key
+# (DESIGN §6c.14), so such a view predicts without the floor
+PRE30_KEYS = V118_KEYS + ("l2_physical_bytes",)
 V12_CALIB_SIZE = 3688  # sizeof(imd_perf_calib_t) of host API 12
 
 
@@ -1680,7 +1680,7 @@ def suite_perf_v118(cal):
                 for cc in caches]
 
     # (1) the base: the shipped calibration without the seven keys (an API-12 calibration)
-    extra0 = dict(cal.extra, **{kk: 0.0 for kk in PRE22_KEYS})  # v22: and no DRAM floor
+    extra0 = dict(cal.extra, **{kk: 0.0 for kk in PRE30_KEYS})  # v30: and no DRAM floor
     base = host.Calibration.from_values(cal.meta, cal.params, extra=extra0)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in V118_KEYS):
@@ -2073,7 +2073,7 @@ def suite_perf_v120(cal):
 
 
 def suite_perf_user_tables(cal):
-    """DESIGN §6c.12 (host API 22): time tables made by users. The keys cc / kernels / library /
+    """DESIGN §6c.12 (host API 30): time tables made by users. The keys cc / kernels / library /
     scope (grammar, the sm90 rule, round trip, marks), imd_perf_kernels_id and the lookup
     imd_perf_calib_for_device_ex on temporary directories. Returns the number of checks."""
     count = 0
@@ -2496,7 +2496,7 @@ def sm90_expect(th, descs, ext, N, g, pack_b=False, l2byte=0.0):
 
 
 def suite_perf_floor(cal):
-    """DESIGN §6c.13 (host API 22): the call-level DRAM floor. The key l2_physical_bytes (grammar,
+    """DESIGN §6c.14 (host API 30): the call-level DRAM floor. The key l2_physical_bytes (grammar,
     round trip, written only when set), no key = no floor (bit-identical predictions), the floor's
     formula on an outer product and a pack, time_s / time_lo_s at least it, a packed operand and a
     broadcast read count no bytes. Returns the number of checks."""
@@ -2578,7 +2578,7 @@ def suite_perf_floor(cal):
         if a.time_s != b.time_s or a.time_lo_s != b.time_lo_s or b.floor_s > b.time_s:
             raise Fail(f"floor changed a non-bound call {e}")
         count += 1
-    # a packed A: its bytes are read from the pack (§6c.13 counts the pack call's own floor)
+    # a packed A: its bytes are read from the pack (§6c.14 counts the pack call's own floor)
     e = {"i": 65536, "j": 64, "k": 16384}
     pa = host.pack_desc_for("ik,jk->ij", e, operand=0, N=8)
     pp = host.predict("ik,jk->ij", e, N=8, packing=(pa, None), calib=fl)
@@ -3189,10 +3189,10 @@ def suite_perf(args):
     n_sm90 = suite_perf_sm90(cal)  # DESIGN §6c.11 (host API 17, the H100 / H200 time model)
     if args.verbose:
         print(f"  ok  sm90 class and H200 table: {n_sm90} checks")
-    n_user = suite_perf_user_tables(cal)  # DESIGN §6c.12 (host API 22, tables made by users)
+    n_user = suite_perf_user_tables(cal)  # DESIGN §6c.12 (host API 30, tables made by users)
     if args.verbose:
         print(f"  ok  user tables: {n_user} checks")
-    n_floor = suite_perf_floor(cal)  # DESIGN §6c.13 (host API 22, the DRAM floor)
+    n_floor = suite_perf_floor(cal)  # DESIGN §6c.14 (host API 30, the DRAM floor)
     if args.verbose:
         print(f"  ok  DRAM floor: {n_floor} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
