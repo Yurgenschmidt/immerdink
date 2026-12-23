@@ -92,6 +92,28 @@ __device__ __forceinline__ u128 shfl_down_u128(u128 v, int d) {
   return (static_cast<u128>(hi) << 64) | lo;
 }
 
+// Reductions over a full warp: all 32 lanes call them and every lane gets the result. The toolkit has the
+// one-instruction form from sm_80 on (crt/sm_80_rt.h, the same condition); below it (the test build, DESIGN
+// §6h.7) five xor shuffles, as in the KF / KL kernels.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__device__ __forceinline__ int warp_max(int v) {
+  for (int d = 16; d > 0; d /= 2) v = max(v, __shfl_xor_sync(0xffffffffu, v, d));
+  return v;
+}
+__device__ __forceinline__ int warp_min(int v) {
+  for (int d = 16; d > 0; d /= 2) v = min(v, __shfl_xor_sync(0xffffffffu, v, d));
+  return v;
+}
+__device__ __forceinline__ unsigned warp_or(unsigned v) {
+  for (int d = 16; d > 0; d /= 2) v |= __shfl_xor_sync(0xffffffffu, v, d);
+  return v;
+}
+#else
+__device__ __forceinline__ int warp_max(int v) { return __reduce_max_sync(0xffffffffu, v); }
+__device__ __forceinline__ int warp_min(int v) { return __reduce_min_sync(0xffffffffu, v); }
+__device__ __forceinline__ unsigned warp_or(unsigned v) { return __reduce_or_sync(0xffffffffu, v); }
+#endif
+
 // One block of T threads per row (T = 1024 for long or few rows: more loads in flight per
 // row while few rows are resident, so the second pass re-reads from L2).
 template <int T>
@@ -113,8 +135,8 @@ __global__ void __launch_bounds__(T) k1_scale(ScaleArgs a) {
       if (non_finite(bits)) flag = 1;
       else if (finite_nonzero(bits)) gmax = max(gmax, ilogb_bits(bits));
     }
-    gmax = __reduce_max_sync(0xffffffffu, gmax);
-    flag = __reduce_or_sync(0xffffffffu, static_cast<unsigned>(flag));
+    gmax = warp_max(gmax);
+    flag = warp_or(static_cast<unsigned>(flag));
     if (lane == 0) {
       s_max[warp] = gmax;
       s_flag[warp] = flag;
@@ -3116,9 +3138,9 @@ __global__ void __launch_bounds__(kThreads)
     const int s = a.sB[i];
     lo_t = min(lo_t, s), hi_t = max(hi_t, s), fl |= a.fB[i];
   }
-  lo_s = __reduce_min_sync(0xffffffffu, lo_s), hi_s = __reduce_max_sync(0xffffffffu, hi_s);
-  lo_t = __reduce_min_sync(0xffffffffu, lo_t), hi_t = __reduce_max_sync(0xffffffffu, hi_t);
-  fl = __reduce_or_sync(0xffffffffu, fl);
+  lo_s = warp_min(lo_s), hi_s = warp_max(hi_s);
+  lo_t = warp_min(lo_t), hi_t = warp_max(hi_t);
+  fl = warp_or(fl);
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   __shared__ unsigned s_fl[kW];
   if (lane == 0) s_v[0][warp] = lo_s, s_v[1][warp] = hi_s, s_v[2][warp] = lo_t, s_v[3][warp] = hi_t, s_fl[warp] = fl;
@@ -3190,8 +3212,8 @@ __global__ void __launch_bounds__(kThreads) k6x(const K6xArgs a) {
       if (non_finite(bits)) flag = 1;
       else if (finite_nonzero(bits)) gmax = max(gmax, ilogb_bits(bits));
     }
-    gmax = __reduce_max_sync(0xffffffffu, gmax);
-    flag = __reduce_or_sync(0xffffffffu, static_cast<unsigned>(flag));
+    gmax = warp_max(gmax);
+    flag = warp_or(static_cast<unsigned>(flag));
     if (lane == 0) s_max[warp] = gmax, s_flag[warp] = flag;
     __syncthreads();
     gmax = INT_MIN, flag = 0;
@@ -3398,7 +3420,7 @@ __device__ __forceinline__ void k6_body(const K6Args& a) {
       }
     }
     s_sum[tid] = s;
-    dm = __reduce_min_sync(0xffffffffu, dm);
+    dm = warp_min(dm);
     if (lane == 0) s_dm[warp] = dm;
     __syncthreads();
     for (int o = kThreads / 2; o >= 32; o /= 2) {  // the model's halving tree
