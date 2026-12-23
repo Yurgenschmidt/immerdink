@@ -11,7 +11,7 @@ import threading
 
 from . import host
 
-API_VERSION = 25  # IMD_HOST_API_VERSION needed: packing in pieces (§6b.12)
+API_VERSION = 26  # IMD_HOST_API_VERSION needed: imd_contract_to_pack (§6j)
 
 
 class Tensor(C.Structure):          # imd_tensor_t
@@ -98,6 +98,8 @@ SIGNATURES = {
     "imd_plan_create_packed": (C.c_int, [_P, _T, _T, _T, _O, _P, _P, C.POINTER(C.c_void_p)]),
     "imd_contract_packed": (C.c_int, [_P, C.c_double, C.POINTER(Operand), C.POINTER(Operand),
                                       C.c_double, _P, _P, C.c_size_t, _P]),
+    "imd_contract_to_pack": (C.c_int, [_P, C.POINTER(Operand), C.POINTER(Operand), _P, _P,
+                                       C.c_size_t, _P, C.c_size_t, _P]),
     # immerdink_host.h
     "imd_host_api_version": (C.c_uint32, []),
     "imd_status_string": (C.c_char_p, [C.c_int]),
