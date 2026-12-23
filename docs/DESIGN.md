@@ -6371,7 +6371,7 @@ image, 222: PTX newer than the driver), and for a plan its K4 configuration.
 
 **6h.5 Table set in the planner.** `imd_lowering_t` v7 has an input `table_id` next to `sm_count`; `imd_plan_create`
 runs `k4_select` with the plan's table set and SM count, so `imd_lowering(sm_count, table_id)` from the plan's
-`imd_plan_info` is the plan's configuration. The performance model (§6c) keeps the SM count of its
+`imd_plan_info` is the plan's configuration (except on a device that cannot hold that tile, 6h.7). The performance model (§6c) keeps the SM count of its
 calibration, which is per card (issue 23); for a borrowed table set the plan is `APPROXIMATE`.
 
 **6h.6 Limits.** At most `IMD_K4_CONFIG_COUNT` = 4 K4 configurations, each with launch parameters within

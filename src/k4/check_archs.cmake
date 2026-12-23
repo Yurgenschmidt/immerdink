@@ -6,13 +6,13 @@
 if(IMMERDINK_SM75_TEST_BUILD)
   if(NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "75-real")
     message(FATAL_ERROR "IMMERDINK_SM75_TEST_BUILD=ON builds for 75-real alone (have ${CMAKE_CUDA_ARCHITECTURES}): "
-                        "add -DIMMERDINK_CUDA_ARCHS=75-real")
+                        "add -DCMAKE_CUDA_ARCHITECTURES=75-real")
   endif()
 else()
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     if(_a MATCHES "^([0-9]+)" AND CMAKE_MATCH_1 LESS 80)
       message(FATAL_ERROR "CUDA architecture ${_a}: K4's INT8 multiply needs sm_80. For the sm_75 test library (DESIGN "
-                          "6h.7) configure with -DIMMERDINK_SM75_TEST_BUILD=ON -DIMMERDINK_CUDA_ARCHS=75-real")
+                          "6h.7) configure with -DIMMERDINK_SM75_TEST_BUILD=ON -DCMAKE_CUDA_ARCHITECTURES=75-real")
     endif()
   endforeach()
 endif()
