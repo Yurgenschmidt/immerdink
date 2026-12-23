@@ -6436,8 +6436,19 @@ The device's own shared-memory limit is read at run time, not assumed.
 - `imd_lowering` has no shared-memory input, so it can name the 128×256 tile where the plan runs another one.
   `imd_plan_info` reports the tile that runs.
 - `imd_perf_calib_for_device` answers `NOT_SUPPORTED`, as for any card below 8.0.
+- Four tests are left out; ctest lists them as disabled (`tests/CMakeLists.txt`). `cutlass_int8_gemm` and
+  `cutlass_mod_epilogue` multiply with CUTLASS's own `m16n8k32`, which is empty here; `hwgemm_sizes` and
+  `hwgemm_vs_direct` need FP64 tensor cores. Tests that go through the K4 tiles use those that fit the card
+  (`k4_configs` in `tests/harness.py`).
 
-**Build.** `-DIMMERDINK_SM75_TEST_BUILD=ON -DIMMERDINK_CUDA_ARCHS=75-real`
+**Build and run**, from the repository root on a machine whose first visible GPU is the sm_75 card. The build
+directory is its own, so that `build/` keeps the supported architectures:
+
+```
+IMMERDINK_SM75_TEST_BUILD=ON IMMERDINK_CUDA_ARCH=75-real IMMERDINK_BUILD_DIR=build-sm75 tools/test.sh
+```
+
+`tools/test.sh` passes the first two to CMake as `-DIMMERDINK_SM75_TEST_BUILD=ON -DCMAKE_CUDA_ARCHITECTURES=75-real`.
 
 ### 6i. Hardware GEMM mode `IMD_HWGEMM` (FP64 tensor cores first) **[v1.21; issue #75: stages 1 and 2 implemented]**
 
