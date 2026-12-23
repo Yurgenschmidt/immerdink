@@ -953,6 +953,8 @@ Properties checked by **[spec: Pipeline]**:
       | 64×64 | 1333 | 944 | 1088 | 802 |
     - Choice: 128×256 unless another configuration's estimate is below 95 % of 128×256's
       (`kK4MarginPermille` = 50: model error); then the smallest estimate (ties: lower id).
+      A tile that needs more shared memory than the device gives one block is not run: the first
+      that fits is (6h.7; all four fit every supported card).
       On the 84 fitted cases the rule's K4 total is 4.1 % below always-128×256 and 0.4 %
       above the per-case best, and it never picks a configuration slower than 128×256
       (NOTES-A3 §3).
@@ -6332,7 +6334,7 @@ the K4 cost table and its margin (host/k4_config.hpp `K4Table`), later the perfo
 section fixes how a card is described, which table set it gets, and what is reported. It changes no result.
 
 **6h.1 Device class** `imd_device_class_t` (host API 14): compute capability, SM count, L2 bytes, the largest
-dynamic shared memory per block (informational), name (63 characters). The device API reads it with
+dynamic shared memory per block (limits the K4 tile, 6h.7), name (63 characters). The device API reads it with
 `cudaDeviceGetAttribute` for the *current* device at plan creation and caches it per device; the handle's
 own device is not used.
 
@@ -6374,6 +6376,68 @@ calibration, which is per card (issue 23); for a borrowed table set the plan is 
 
 **6h.6 Limits.** At most `IMD_K4_CONFIG_COUNT` = 4 K4 configurations, each with launch parameters within
 `kK4BlobBytes` = 256 bytes. **Build.** `IMMERDINK_CUDA_ARCHS`, `IMMERDINK_EMBED_PTX` (CMakeLists.txt).
+
+### 6h.7 Test build for compute capability 7.5 **[test only; no API, layout, format or decision change on supported cards]**
+
+**What and why.** immerdink supports NVIDIA GPUs from compute capability 8.0 on (architecture sm_80). A machine
+may also hold idle cards of the generation before, compute capability 7.5 (sm_75, "Turing", for example a Quadro
+RTX 6000). A build option lets the *correctness* tests run there while other cards are busy. It is not support:
+no time table, no tuning, no speed claim. The results are the same bits as on every other card, because the INT8
+sums are exact integers.
+
+**What sm_75 lacks.** K4 is the kernel that multiplies the INT8 residue matrices, on the GPU's tensor cores.
+
+| missing below sm_80 | what the test build does |
+|---|---|
+| `mma.sync m16n8k32` (INT8), K4's one multiply instruction | four `m8n8k16`, which sm_75 has (`src/k4/mma_m8n8k16.cuh`) |
+| `__reduce_{min,max,or}_sync` | five shuffle steps (`src/contract.cu`, `warp_min`, `warp_max`, `warp_or`) |
+| `cp.async` (background copy to shared memory) | CUTLASS substitutes a plain copy. A copy that finishes at once is one of the timings `cp.async` already allows, and every barrier stays, so the kernel's ordering argument is unchanged |
+| more than 64 KB of shared memory per block (K4's 128×256 tile needs 72 KB) | that tile is not chosen, and a forced one is refused |
+| FP64 tensor cores (`IMD_HWGEMM`) | plan creation returns `NOT_SUPPORTED` |
+
+The first row is the dangerous one. CUTLASS compiles its INT8 `m16n8k32` to *nothing* below sm_80 in a release
+build: the code builds, runs, and gives wrong results. So a build below sm_80 without the option is an error, at
+configure time (`src/k4/check_archs.cmake`) and again in the compiler (`src/k4/k4_cfg.cuh`).
+
+**Decides**
+1. *Which architectures K4 may be compiled for:* those at or above `IMD_ARCH_FLOOR`.
+2. *Whether a device is accepted:* the registry (6h.2) is unchanged and knows no card below 8.0. In a test build
+   `device_state.cpp` shows it a device between the floor and 8.0 as an 8.0 one. The device therefore gets the
+   sm89 table set, match `generation`, status `approximate`. `imd_device_info` still reports the true 7.5.
+3. *Which K4 tile runs:* the rule's choice (§4) if its shared memory fits the device, else the first tile in the
+   table that fits (`k4_fits`). `k4_prepare` refuses a tile that does not fit (`NOT_SUPPORTED`), so `k4_tune`
+   skips it.
+4. *Whether native FP64 runs:* only from compute capability 8.0 on (`hw_fp64_class`), checked at plan creation.
+
+**Reads.** The build's `IMD_ARCH_FLOOR`; the device's compute capability and its largest shared memory per block
+(`smem_optin_bytes`, 6h.1).
+
+**Why four multiplies equal one.** An `m16n8k32` adds A (16 × 32) times B (32 × 8) to C. Cut its 16 rows into two
+halves h and its 32 inner positions into two halves q. Each quarter is an `m8n8k16`, and the PTX ISA (9.7.16.5.3,
+9.7.16.5.10) places each quarter in the same registers of the same threads: `D_h = C_h + A[h] B[0] + A[h+2] B[1]`.
+No data moves, so K4's main loop and epilogue are the shipped ones. Both forms saturate at the int32 limits, and
+they could differ only if a partial sum saturated. None does: a launch adds at most `K_c' = 131008` products of
+size at most 128², so any partial sum is at most 2 146 435 072 < 2³¹ (§3.5; `proofs/Proofs/Chunk.lean`,
+`tree_chunk_eq_sum`, any order of additions).
+
+**Parameters**
+
+| name | value | source |
+|---|---|---|
+| `IMMERDINK_SM75_TEST_BUILD` | OFF | build option; ON accepts only the architecture list `75-real` |
+| `IMD_ARCH_FLOOR` | 80; 75 in the test build | PTX ISA: INT8 `m16n8k32` needs sm_80, `m8n8k16` needs sm_75 |
+| `kK4SmemSupported` | 99 KB | smallest per-block limit from 8.0 on (CUDA Programming Guide, "Compute Capabilities"). Compile-time only: it shows that every tile fits every supported card, so rule 3 changes nothing there |
+
+The device's own shared-memory limit is read at run time, not assumed.
+
+**Limits**
+- Correctness only. The library holds sm_75 machine code alone: it runs on no other card and is never combined
+  with another architecture.
+- `imd_lowering` has no shared-memory input, so it can name the 128×256 tile where the plan runs another one.
+  `imd_plan_info` reports the tile that runs.
+- `imd_perf_calib_for_device` answers `NOT_SUPPORTED`, as for any card below 8.0.
+
+**Build.** `-DIMMERDINK_SM75_TEST_BUILD=ON -DIMMERDINK_CUDA_ARCHS=75-real`
 
 ### 6i. Hardware GEMM mode `IMD_HWGEMM` (FP64 tensor cores first) **[v1.21; issue #75: stages 1 and 2 implemented]**
 

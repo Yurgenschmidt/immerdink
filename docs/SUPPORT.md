@@ -45,7 +45,7 @@ Ask for it in C with `imd_device_info(handle, &info)` and `imd_plan_info(plan, &
 | RTX PRO 6000 (Blackwell) | 12.0 | 188 | 128 MiB | as for Hopper | `approximate` (`default`) | `mma.sync`: ptxas 13.4.92 rejects integer `wgmma` / `tcgen05` for sm_120a (checked 2026-10-12) | `default` until issue 24 |
 | RTX 5090 (not measured; synthetic profile) | 12.0 | 170 | 96 MiB | not run | `approximate` (`default`; `arch` once an sm_120 row exists) | `mma.sync` | `default` |
 | A100, RTX 3090 and other sm_80 / sm_86 cards (not measured) | 8.x | varies | | `unsupported` (the default build's PTX is for architecture 89, which an older card cannot compile); `compatible` if sm_80 machine code is built (the release build), `recompiled` if PTX of architecture 80 is | `approximate` (`generation`: the sm89 row) | `mma.sync` | `generation` |
-| anything below compute capability 8.0 | | | | `unsupported` | `unsupported` | - | - |
+| anything below compute capability 8.0 (7.5: a test-only build exists for correctness tests, DESIGN 6h.7) | | | | `unsupported` | `unsupported` | - | - |
 
 "Release build" is `-DIMMERDINK_CUDA_ARCHS="80-real;89;90-real;120-real"`: machine code for each
 shipped architecture plus portable code of sm_89. Its build time and size are about three to four times
