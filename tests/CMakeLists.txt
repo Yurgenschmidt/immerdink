@@ -20,6 +20,19 @@ add_test(NAME calib_strings_too_long
 # a property value is a list.)
 set_tests_properties(calib_strings_too_long PROPERTIES PASS_REGULAR_EXPRESSION
   "too_long[.]calib:9:[ \n]+'notes'[ \n]+is[ \n]+128[ \n]+bytes.[ \n]+the[ \n]+calibration[ \n]+field[ \n]+holds[ \n]+127")
+# DESIGN §6h.7: the architecture check of the configure step, run as a script. A list below sm_80 stops and names the option;
+# the option takes 75-real alone; the release list passes.
+set(check_archs "${PROJECT_SOURCE_DIR}/src/k4/check_archs.cmake")
+add_test(NAME k4_archs_release
+         COMMAND "${CMAKE_COMMAND}" "-DCMAKE_CUDA_ARCHITECTURES=80-real;89;90a-real;100a-real;120-real" -P "${check_archs}")
+add_test(NAME k4_archs_below_80
+         COMMAND "${CMAKE_COMMAND}" "-DCMAKE_CUDA_ARCHITECTURES=89;75-real" -P "${check_archs}")
+add_test(NAME k4_archs_test_build
+         COMMAND "${CMAKE_COMMAND}" -DIMMERDINK_SM75_TEST_BUILD=ON -DCMAKE_CUDA_ARCHITECTURES=75-real -P "${check_archs}")
+add_test(NAME k4_archs_test_build_mixed
+         COMMAND "${CMAKE_COMMAND}" -DIMMERDINK_SM75_TEST_BUILD=ON "-DCMAKE_CUDA_ARCHITECTURES=75-real;89" -P "${check_archs}")
+set_tests_properties(k4_archs_below_80 PROPERTIES PASS_REGULAR_EXPRESSION "IMMERDINK_SM75_TEST_BUILD=ON")
+set_tests_properties(k4_archs_test_build_mixed PROPERTIES PASS_REGULAR_EXPRESSION "75-real[ \n]+alone")
 # Issue 22 (docs/NOTES-22.md "Library integration (design)"): the Hopper K4 backend's host rules (device-class table, legality, the R2 tile /
 # scheduler table, the profitability floor), CUDA-free: runs on every machine, with the backend built in or not.
 add_executable(test_k4_wgmma_select test_k4_wgmma_select.cpp)
@@ -733,6 +746,15 @@ if(Python3_FOUND)
                    --lib "$<TARGET_FILE:immerdink>" --host-lib "$<TARGET_FILE:immerdink_host>"
                    --quick)
   set_tests_properties(accuracy_err_api_quick PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+endif()
+
+# The sm_75 test build (DESIGN §6h.7) leaves out the tests of what the card lacks: CUTLASS's own m16n8k32 kernels (empty below
+# sm_80; K4 does not use them there) and the FP64 tensor cores.
+if(IMMERDINK_SM75_TEST_BUILD)
+  set_tests_properties(cutlass_int8_gemm cutlass_mod_epilogue hwgemm_sizes PROPERTIES DISABLED TRUE)
+  if(Python3_FOUND)
+    set_tests_properties(hwgemm_vs_direct PROPERTIES DISABLED TRUE)
+  endif()
 endif()
 
 # GPU tests share one device; run them one at a time.

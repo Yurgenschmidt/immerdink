@@ -7,7 +7,7 @@ Checks that hold on any card: the device class matches the CUDA runtime's; the s
 CUDA-free rule gives for that class; the code kind and status agree with the CUDA-free classification
 rules; every kernel was checked; the answer is cached (a second call is fast); a plan carries the same
 device, table set and status plus its K4 configuration, and imd_lowering for the plan's SM count and
-table set reports that configuration; invalid arguments are rejected. With --expect (or on a card
+table set reports that configuration (if the device can run it, DESIGN §6h.7); invalid arguments are rejected. With --expect (or on a card
 the built-in registry knows, an RTX 4090 with a native build: native) it also pins the status.
 Environment CUDA_MODULE_LOADING=EAGER runs the same checks (ctest device_status_eager).
 """
@@ -61,8 +61,8 @@ def main():
             raise Fail(f"sm_count {info.sm_count} != the runtime's {lib.sm_count(dev)}")
         if info.k4_config != -1:
             raise Fail("device_info.k4_config must be -1")
-        # the selection is the CUDA-free rule's
-        sel = host.device_select(info.cc, info.sm_count, info.name)
+        # the selection is the CUDA-free rule's; the test build shows it a card below 8.0 as an 8.0 one (DESIGN §6h.7)
+        sel = host.device_select(max(info.cc, (8, 0)), info.sm_count, info.name)
         if (sel.match, sel.table_id, sel.approximate) != (info.match, info.table_id, info.approximate) \
                 and info.match != "unsupported":
             raise Fail(f"selection {info.match}/{info.table_id} differs from the rule's {sel}")
@@ -95,6 +95,7 @@ def main():
                   f"({info.match} tables), first failing kernel {info.failing_kernel}")
             return 0
         # a plan
+        k4_configs = hz.k4_configs(info.cc, info.smem_optin_bytes)
         L_ = immerdink.Layout
         for spec, shapes, N in (("ik,kj->ij", ((64, 96), (96, 80), (64, 80)), 8),
                                 ("ik,kj->ij", ((300, 400), (400, 500), (300, 500)), 14),
@@ -110,8 +111,8 @@ def main():
             lw = p.lowering
             if lw.table_id != info.table_id or lw.sm_count != info.sm_count:
                 raise Fail("the plan's lowering was not made for the plan's device and table set")
-            if lw.dispatch == "EMULATE" and pi.k4_config != lw.k4_config:
-                raise Fail(f"plan K4 configuration {pi.k4_config} != the rule's {lw.k4_config}")
+            if lw.dispatch == "EMULATE" and pi.k4_config != hz.k4_plan_config(lw.k4_config, k4_configs):
+                raise Fail(f"plan K4 configuration {pi.k4_config}, the rule's {lw.k4_config}, the device runs {k4_configs}")
             if lw.dispatch == "EMULATE" and not 0 <= pi.k4_config < 4:
                 raise Fail(f"an emulated plan reports K4 configuration {pi.k4_config}")
             p.close()
