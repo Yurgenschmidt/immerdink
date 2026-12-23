@@ -5208,8 +5208,10 @@ calibration may carry the card's physical L2 size, and with it every prediction 
   bytes, the same way.
 - `imd_perf_predict_pack`: I = the packed operand's distinct bytes, O = the pack buffer (`pack_bytes`).
 - `imd_perf_predict_to_pack` (§6c.13): I as for the contraction with beta = 0, O = the reader's pack (`pack_bytes`).
-- `imd_perf_predict_pack_piece`, and `imd_pack_begin`'s prediction: no call floor yet, `floor_s` = 0. Their phase floors
-  (below) apply.
+- `imd_perf_predict_pack_piece`: I = the piece's distinct bytes (its own extents and strides), O = the rows it fills, each
+  N k-hat residue bytes, two of sigma and a flag. `imd_pack_begin`, which writes only flags and gaps, has none
+  (`floor_s` = 0). Each call has its own L2 allowance, so for pieces with the operand's own strides the floors
+  add up to no more than the floor of `imd_pack`.
 - L2 = `l2_physical_bytes`: what fits in the L2 may never reach DRAM, so only the excess on each side counts. This is
   the device's physical size, not `l2_bytes`, which is a fitted effective size (21.6 MiB on the 4090 against 72
   physical).
@@ -5253,7 +5255,7 @@ unchanged. It binds on T103: H200 0.336 ms becomes 0.690 ms.
 - Distinct bytes undercount a strided view that touches whole sectors for few elements; F stays a lower bound.
 
 **Tests.** `host_perf` (DRAM floor): the key's grammar and round trip; no key = bit-identical; the formula on the
-outer product, a packed operand, a pack call, a product written as a pack, no floor for a piece, beta != 0, alpha = 0 and a broadcast operand; time and band clamped; small and
+outer product, a packed operand, a pack call, a product written as a pack, a piece, beta != 0, alpha = 0 and a broadcast operand; time and band clamped; small and
 compute-bound calls unchanged. `host_c_api`: the sizes and offsets. The older-view checks zero the key with the
 v1.18 keys.
 

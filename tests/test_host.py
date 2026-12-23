@@ -2853,11 +2853,21 @@ def suite_perf_floor(cal):
     if tp1.status != "SUCCESS" or tp0.floor_s != 0 or abs(tp1.floor_s - wt) > 1e-12 * wt or \
             tp1.time_s != max(tp0.time_s, wt):
         raise Fail(f"to_pack floor {tp1.floor_s} != {wt} ({tp1.status})")
-    # a piece of a pack has no call floor yet
-    pc = host.predict_pack_piece(rd, (0, 0), (4096, 4096), calib=fls0)
-    if pc.status != "SUCCESS" or pc.floor_s != 0 or not pc.time_s > 0:
-        raise Fail(f"a piece: {pc.status} floor {pc.floor_s}")
-    count += 2
+    # a piece of a pack: its own elements in, its rows out; imd_pack_begin has no floor
+    lay = host.pack_layout(rd)
+    whole = host.predict_pack(rd, calib=fls0)
+    parts = 0.0
+    for start, n in ((0, 1024), (1024, 3072)):
+        pc = host.predict_pack_piece(rd, (start, 0), (n, 4096), calib=fls0)
+        wp = (max(0.0, 8.0 * n * 4096 - 2.0**20) + max(0.0, n * (3.0 + 8 * lay.k_hat) - 2.0**20)) / peak
+        if pc.status != "SUCCESS" or abs(pc.floor_s - wp) > 1e-12 * wp or not pc.time_s >= wp:
+            raise Fail(f"piece floor {pc.floor_s} != {wp} ({pc.status})")
+        parts += pc.floor_s
+    if not 0 < parts <= whole.floor_s:
+        raise Fail(f"the pieces' floors {parts} exceed the pack's {whole.floor_s}")
+    if host.predict_pack_begin(rd, calib=fls0).floor_s != 0:
+        raise Fail("imd_pack_begin has a call floor")
+    count += 5
     # beta != 0 reads C: its bytes join the inputs
     pb = host.predict("ia,jb->iajb", ext, N=8, beta=True, calib=fl)
     if abs(pb.floor_s - (max(0.0, inp + out - l2) + max(0.0, out - l2)) / peak) > 1e-12 * pb.floor_s:

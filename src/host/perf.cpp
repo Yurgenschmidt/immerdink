@@ -2583,6 +2583,10 @@ imd_status_t predict_pack_piece(const imd_pack_desc_t& d, const imd_piece_t* pie
     if (const imd_status_t st = piece_lower(*d.tensor, pl, piece, &pc); st != IMD_STATUS_SUCCESS) return st;
     if (pc.rows > 0) ws = pc.view.ws_bytes;
     perf_pack_piece_phases(pc, cal, &P);
+    // §6c.14: the piece's distinct elements in, its rows out (sigma, flag and the N residue planes)
+    if (pc.rows > 0)
+      P.floor_s = dram_floor(cal, distinct_bytes({d.tensor->rank, piece->extent, piece->stride, d.tensor->label}),
+                             static_cast<double>(pc.rows) * (3 + pl.N * static_cast<double>(pl.k_hat)));
   }
   r->dispatch = IMD_DISPATCH_EMULATE;
   r->pack_bytes = pl.layout.total;
