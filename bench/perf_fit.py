@@ -1227,8 +1227,9 @@ def hopper_records(ok):
 def user_table_keys(ok, gpu, sms, lib):
     """Host API 30 (DESIGN §6c.12): the keys of a table made by a user, from the records: cc
     (device_cc), kernels (this host library's number for that cc), library (the records'
-    commit), scope full; and "_peaks", the peaks of the shipped table measured on this card
-    ({} if there is none). Compute capability 9.0: the fit makes the sm90 class (main)."""
+    commit), scope full; the keys no sweep here fits (carried_keys), copied from the shipped table
+    of this very card; and "_peaks", that table's peaks ({} if there is none). Compute capability
+    9.0: the fit makes the sm90 class (main)."""
     ccs = {int(r["device_cc"]) for r in ok if r.get("device_cc")}
     if len(ccs) != 1:
         sys.exit(f"--user-table: the records need one device_cc, have {sorted(ccs)}")
@@ -1243,8 +1244,25 @@ def user_table_keys(ok, gpu, sms, lib):
     peaks = {} if "OTHER_CARD" in marks else {
         k: shipped.meta[k] for k in ("peak_dram_bytes_per_s", "peak_int8_ops_per_s",
                                      "peak_fp64_flops_per_s")}
-    return {"cc": f"{cc[0]}.{cc[1]}", "kernels": kern, "library": commits.pop()[:47],
+    kept = {} if "OTHER_CARD" in marks else carried_keys(shipped)
+    if cc == (9, 0):
+        kept.setdefault("hw_family", 90)  # the tile rule of the card's own FP64 GEMM kernels (§6i.5)
+    print("user table: not fitted here, " + (
+        f"copied from the shipped {shipped.meta['gpu']} table: {', '.join(sorted(kept))}" if kept else
+        "and no shipped table of this card has them: to_pack.*, dram.*, the FP64 tensor-core peak"))
+    if cc == (10, 0):
+        print("user table: compute capability 10.0 is fitted with the plain kl.* encode form, not the sm90 "
+              "form of the shipped predicted table; untested on a B200 (DESIGN §6c.12)")
+    return {**kept, "cc": f"{cc[0]}.{cc[1]}", "kernels": kern, "library": commits.pop()[:47],
             "scope": "full", "_peaks": peaks}
+
+
+def carried_keys(shipped):
+    """The optional keys of a shipped table that the user-table sweeps do not fit: the K6 rates
+    (to_pack.*), the stream rate of the K5 / KL floor (dram.*), and the FP64 tensor cores' peak and
+    tile rule. Without them a user's table would predict these calls worse than the shipped one."""
+    return {k: v for k, v in shipped.extra.items()
+            if k.startswith(("to_pack.", "dram.")) or k in ("peak_fp64_tc_flops_per_s", "hw_family")}
 
 
 def main(argv=None):

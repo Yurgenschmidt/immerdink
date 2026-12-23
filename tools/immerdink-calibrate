@@ -19,8 +19,9 @@ final name only when every step succeeded; a table never replaces another.
   SUSTAINED predicts as BURST.
 --lib: the host library that will load the table (default: this tree's bench build). Refused if
   its kernel number for this card is not the one this tree records.
---peak-*: the data sheet's peaks, needed only for a card without a shipped table of its own; they
-  enter only the lower bounds.
+--peak-*: the data sheet's peaks, needed only for a card without a shipped table of its own. The
+  DRAM peak must not be below the card's real one: it sets the least time a call can take (DESIGN
+  §6c.14) and the end of the K4 rate scan. Phases without rates are priced at the peaks.
 
 Needs: the CUDA toolkit and CUTLASS (the bench build, as tools/calibrate.sh), Python with numpy for
 the fit (IMMERDINK_PYTHON, default $IMMERDINK_ENV/bin/python3), and an idle GPU: the sweeps wait

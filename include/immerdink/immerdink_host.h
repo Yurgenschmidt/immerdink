@@ -882,7 +882,7 @@ typedef struct {
   char library[48];         /* the commit that measured it (key library); information only     */
   char scope[48];           /* "full" (key scope) or "": every class fitted                    */
   double l2_physical_bytes; /* the card's physical L2 (key l2_physical_bytes, DESIGN §6c.14): with
-                               it every prediction is at least its DRAM floor (imd_perf_t.floor_s);
+                               it every prediction but imd_pack_begin's is at least its DRAM floor (floor_s);
                                0: no floor. Not l2_bytes, which is a fitted effective size      */
 } imd_perf_calib_t;
 
@@ -900,7 +900,8 @@ enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wide
        IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
        IMD_PERF_MARK_NOT_MEASURED = 8,  /* with the sm90 class (host API 29: or its encode form alone): a phase of class pack, k4_*, direct
                                            or beta, whose rates come from another card (K0's few
-                                           microseconds do not set it); with any table: a phase in
+                                           microseconds do not set it), unless a user's full table (host API
+                                           30) has rates for the class (beta stays marked); with any table: a phase in
                                            imd_perf_t.uncalibrated_phases, which has no rates   */
        IMD_PERF_MARK_USER_TABLE = 16,   /* host API 30: a table made by a user (§6c.12), chosen
                                            by imd_perf_calib_for_device_ex                      */
@@ -920,6 +921,7 @@ IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* 
  * imd_device_select does not give IMD_TABLE_SM90), the hardware GEMM kernels on those cards
  * included. Raised by every change to those kernels, or to a kernel the set shares with
  * another, that makes a measured table out of date; IMD_PERF_SM90_KERNELS is IMD_TABLE_SM90's.
+ * A B200 (10.0) is in the first set but runs the sm_90 pack and CRT kernels: a change to those raises both.
  * A new table set gets its own number. */
 #define IMD_PERF_KERNELS 1
 /* The kernel number of the table set imd_device_select gives a compute capability
@@ -1159,7 +1161,7 @@ IMD_API imd_status_t imd_perf_predict_to_pack(const imd_tensor_t* A, const imd_t
                                               const imd_perf_calib_t* calib, imd_perf_t* out);
 
 /* Host API 17 (DESIGN §6c.11): the marks of a prediction made with `calib` (NULL: the default one):
- * APPROXIMATE, OTHER_KERNELS and NOT_MEASURED. prediction NULL: those of the calibration alone.
+ * APPROXIMATE, OTHER_KERNELS, NOT_MEASURED, PREDICTED (host API 29) and USER_TABLE (30). prediction NULL: those of the calibration alone.
  * OTHER_CARD comes from imd_perf_calib_for_device only. */
 IMD_API imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* prediction,
                                     int32_t* marks);

@@ -2422,6 +2422,26 @@ def suite_perf_user_tables(cal):
             c, m, src, sk = lookup(d, "NVIDIA B200", (10, 0), 148)
             if src != "USER" or m != {"USER_TABLE"} or c.format() != mine.format() or sk:
                 raise Fail(f"B200 with a user table: {src} {m} {sk}")
+            # its encode form alone: chosen only with the sm_90 kernels' number, and only for a 10.0 card
+            enc = host.Calibration.from_values(dict(b200.meta, version="mine", date="2026-12-24"), b200.params, None,
+                                               dict(b200.extra, cc="10.0", kernels=1, scope="full")).format()
+            for num, want in ((1, "USER"), (7, "OTHER_KERNELS")):
+                with open(os.path.join(d, "enc.calib"), "w") as f:
+                    f.write(enc.replace("\nsm90.kernels = 1\n", f"\nsm90.kernels = {num}\n"))
+                c, m, src, sk = lookup(d, "NVIDIA B200", (10, 0), 148)
+                if (sk.get("enc.calib", "USER") != want or src != "USER" or "OTHER_KERNELS" in m or
+                        (c.meta["version"] == "mine") != (num == 1)):
+                    raise Fail(f"B200 encode form with sm90.kernels {num}: {src} {m} {sk}")
+            for cc in ("8.9", "10.3", "12.0"):
+                refused(enc.replace("\ncc = 10.0\n", f"\ncc = {cc}\n"), "INCONSISTENT")
+            count += 5
+        # NOT_MEASURED: not for a class the user's full table has rates for, except beta; the shipped table keeps it
+        sq = {"i": 4096, "j": 4096, "k": 512}
+        for cal_, beta_only, want in ((h100, False, True), (hu, False, False), (hu, True, True)):
+            p = host.predict("ik,jk->ij", sq, N=8, mode="DIRECT", calib=cal_, alpha_zero=beta_only, beta=beta_only)
+            if ("NOT_MEASURED" in host.perf_marks(p, calib=cal_)) != want:
+                raise Fail(f"NOT_MEASURED of {[q.cls for q in p.phases]}: {host.perf_marks(p, calib=cal_)}")
+            count += 1
         # the user keys next to the to_pack.* and dram.* keys (host API 27, 28): all survive
         both = user(cal, cc="8.9", kernels=1, scope="full")
         if not both.to_pack or both.to_pack != cal.to_pack or not both.dram or both.dram != cal.dram or \

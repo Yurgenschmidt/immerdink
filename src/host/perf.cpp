@@ -31,6 +31,7 @@
 #include "immerdink/immerdink_host.h"
 #include "k4_launches.hpp"
 #include "k4_wgmma.hpp"
+#include "seq_config.hpp"
 
 namespace imd::detail {
 namespace {
@@ -1285,11 +1286,14 @@ int32_t kernels_id(int32_t cc_major, int32_t cc_minor) {
   return t < 0 ? 0 : kIds[t];
 }
 // v30 (§6c.12): a table that records its kernel set describes the kernels of that set: the sm90
-// class exactly when the set is IMD_TABLE_SM90, with the same number in sm90.kernels.
+// class exactly when the set is IMD_TABLE_SM90, with the same number in sm90.kernels. The encode form
+// alone (host API 29) only for a card outside that set that runs its instruction-sequence kernels (B200).
 bool user_keys_consistent(const imd_perf_calib_t& c) {
   if (c.kernels == 0) return true;
   const int32_t t = table_set(c.cc_major, c.cc_minor);
   if (t < 0 || has_sm90(c) != (t == IMD_TABLE_SM90)) return false;
+  if (has_sm90_encode(c) && !has_sm90(c) && seq_default_for(c.cc_major, c.cc_minor) != seq_default_for(9, 0))
+    return false;
   return !has_sm90(c) || c.sm90_kernels == c.kernels;
 }
 
@@ -1785,7 +1789,8 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
     if (!user_keys_consistent(r))  // v30 (§6c.12)
       return calib_fail(err, seen[kUserSlot + 1], IMD_PERF_CALIB_ERR_INCONSISTENT, "kernels",
                         "a table for compute capability 9.0 needs the sm90 class with sm90.kernels "
-                        "equal to kernels; any other card's table must not have it");
+                        "equal to kernels; any other card's table must not have it (10.0 may have "
+                        "its encode form alone)");
   } else {
     migrate_v7_fields(&r);
   }
@@ -2196,7 +2201,9 @@ imd_status_t calib_for_device_ex(const imd_device_class_t* d, const char* user_d
       else if (c.cc_major != d->cc_major || c.cc_minor != d->cc_minor ||
                std::strcmp(c.gpu, d->name) != 0 || c.sm_count != d->sm_count)
         why = IMD_PERF_SKIP_OTHER_CARD;
-      else if (c.kernels != want_kernels) why = IMD_PERF_SKIP_OTHER_KERNELS;
+      else if (c.kernels != want_kernels ||  // the encode rates have the sm_90 kernels' own number
+               (has_sm90_encode(c) && c.sm90_kernels != IMD_PERF_SM90_KERNELS))
+        why = IMD_PERF_SKIP_OTHER_KERNELS;
       else if (c.scope[0] != '\0' && std::strcmp(c.scope, kScopeFull) != 0) why = IMD_PERF_SKIP_SCOPE;
       if (why != 0) {
         skip(f, why);
@@ -2742,6 +2749,11 @@ imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* pre
     if (prediction != nullptr && imd::detail::has_sm90_encode(*cal))  // host API 29: the encode form alone too
       for (int i = 0; i < prediction->num_phases; ++i) {
         const int32_t c = prediction->phase[i].cls;
+        // v30 (§6c.12): a user's full table fitted this class on the card itself (rates present); beta stays
+        // marked, its rates are K5's
+        if (c != IMD_PERF_CLASS_BETA && cal->kernels != 0 && std::strcmp(cal->scope, imd::detail::kScopeFull) == 0 &&
+            imd::detail::class_calibrated(*cal, c))
+          continue;
         if (c == IMD_PERF_CLASS_PACK || c == IMD_PERF_CLASS_DIRECT || c == IMD_PERF_CLASS_BETA ||
             (c >= IMD_PERF_CLASS_K4_128x256 && c <= IMD_PERF_CLASS_K4_64x64))
           m |= IMD_PERF_MARK_NOT_MEASURED;

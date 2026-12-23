@@ -127,6 +127,22 @@ class Sm90Fit(unittest.TestCase):
         self.assertFalse(pf.hopper_records([{"device_cc": 90}, {"device_cc": 89}]))
         self.assertFalse(pf.hopper_records([{"device_cc": 89}]))
 
+    def test_user_table_keeps_the_unfitted_keys(self):
+        """Keys no sweep fits are copied from the shipped table of the same card, and of no other."""
+        def keys(cc, gpu, sms):
+            return pf.user_table_keys([{"device_cc": cc, "commit": "abc1234"}], gpu, sms, LIB)
+        for cc, gpu, sms in ((89, "NVIDIA GeForce RTX 4090", 128), (90, "NVIDIA H200", 132)):
+            ship, marks = host.Calibration.for_device(divmod(cc, 10), sms, gpu, LIB)
+            self.assertNotIn("OTHER_CARD", marks)
+            want = {k: v for k, v in ship.extra.items() if k.startswith(("to_pack.", "dram.", "hw_family", "peak_fp64_tc"))}
+            got = keys(cc, gpu, sms)
+            self.assertGreater(len(want), 13)
+            self.assertEqual({k: got.get(k) for k in want}, want)
+        other = keys(89, "NVIDIA L40S", 142)
+        self.assertEqual(set(other), {"cc", "kernels", "library", "scope", "_peaks"})
+        self.assertEqual(other["_peaks"], {})
+        self.assertEqual(keys(90, H100, 132)["hw_family"], 90)
+
     def test_k4_rate_grid(self):
         """v1.28: the K4 DRAM-rate grid ends at max(2 TB/s, the card's peak): unchanged at or below 2 TB/s."""
         old = [0.0] + [1.0 / bw for bw in np.geomspace(100e9, 2000e9, 61)]
