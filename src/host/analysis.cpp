@@ -444,8 +444,9 @@ int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large, bool r
                                : ((fused_large & kFusedLargeA) ? 0 : pack_a) +
                                      ((fused_large & kFusedLargeB) ? 0 : pack_b);
   const int64_t packs = (groups - 1) * per_group + group1;
-  if (k4_launches > INT64_MAX - head - packs - 1) return INT64_MAX;  // saturate like k4_counts
-  return head + packs + k4_launches + 1;
+  const int64_t out = e.packed != 0 ? 2 : 1;  // K5; with a packed operand also k5_nan (§6b.12)
+  if (k4_launches > INT64_MAX - head - packs - out) return INT64_MAX;  // saturate like k4_counts
+  return head + packs + k4_launches + out;
 }
 
 K4Counts plan_k4_counts(const ExecPlan& e, const LaunchLimits& lim) {

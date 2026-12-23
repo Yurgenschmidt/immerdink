@@ -26,6 +26,7 @@ Suites:
 import argparse
 import itertools
 import ctypes as C
+import dataclasses
 import math
 import os
 import random
@@ -538,6 +539,95 @@ def check_pack_layout(p, what):
     return want_st, pv
 
 
+def check_piece(p, start, extent, strides, what, seen):
+    """host.pack_piece_layout == the oracle (piece_layout, and pack_piece's overflow rule)."""
+    od = oracle_pack(p)
+    merged = {}
+    for l, s in zip(od.tensor.label, strides):
+        merged[l] = merged.get(l, 0) + s
+    big = 2**63 - 1
+    try:
+        first, rows, ws = oracle.piece_layout(od, start, extent)
+        if rows and (any(abs(s) > big for s in merged.values()) or
+                     sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big):
+            raise oracle.InvalidValue("row 5")
+        want = ("SUCCESS", "OK", -1, first, rows, ws, None, None)
+    except oracle.PieceRefused as x:
+        want = ("NOT_SUPPORTED", x.reason, x.mode, 0, 0, 0, tuple(x.start), tuple(x.extent))
+        if any(abs(s) > big for s in merged.values()) or \
+                sum(abs(s) * (e - 1) for s, e in zip(strides, extent)) > big:
+            want = ("INVALID_VALUE",)
+    except oracle.InvalidValue:
+        want = ("INVALID_VALUE",)
+    except oracle.NotSupported:
+        want = ("NOT_SUPPORTED", "PACK", -1, 0, 0, 0, None, None)
+    bad_pack = False
+    try:
+        oracle._piece_parent(od, None)
+    except (oracle.InvalidValue, oracle.NotSupported):
+        bad_pack = True
+    # The C call itself: every output field, and the legal box written only for a refused piece.
+    n, arg = len(extent), host._PackArg(p)
+    V = C.c_int64 * n
+    r, ls, le = host._PieceLayout(C.sizeof(host._PieceLayout)), V(*[-9] * n), V(*[-9] * n)
+    pc = host._Piece(C.sizeof(host._Piece), n, V(*start), V(*extent), V(*strides))
+    st = host.load().lib.imd_pack_piece_layout(C.byref(arg.d), C.byref(pc), C.byref(r), ls, le)
+    full = want if len(want) > 1 else (want[0], "PACK" if bad_pack else "INVALID", -1, 0, 0, 0, None, None)
+    raw = (host.STATUS[st], host.PIECE_REASONS[r.reason], r.mode, r.first_row, r.rows, r.ws_bytes) + \
+        tuple(None if list(x) == [-9] * n else tuple(x) for x in (ls, le))
+    if raw != full or r.status != st:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: C call {raw}, oracle {full}")
+    try:
+        r = host.pack_piece_layout(p, start, extent, strides)
+        got = (r.status, r.reason, r.mode, r.first_row, r.rows, r.ws_bytes, r.legal_start, r.legal_extent)
+    except host.ImmerdinkError as e:
+        got = (e.status,)
+    if got != want:
+        raise Fail(f"{what}: piece {start} {extent} {strides} of {p}: {got}, oracle {want}")
+    kind = got[0] if len(got) == 1 else got[1] if got[1] != "OK" else "OK" if got[4] else "empty"
+    seen[kind] = seen.get(kind, 0) + 1
+
+
+def check_pieces(rng, cases):
+    """DESIGN §6b.12, imd_pack_piece_layout: every box of small packs, then random ones (repeated
+    labels, batches, both orders, empty pieces, ranges outside X, strides near the int64 limit)."""
+    seen = {}
+    for t in range(cases):
+        n = rng.randint(1, 5)
+        labels = [rng.choice(range(1, n + 1)) if rng.random() < 0.15 else d + 1 for d in range(n)]
+        ext = {l: rng.choice((1, 2, 3, 4) if t % 9 else (0, 1, 2, 5)) for l in labels}
+        extent = [ext[l] for l in labels]
+        order, stride, acc = rng.sample(range(n), n), [0] * n, 1
+        for d in order:
+            stride[d] = acc * rng.choice((1, 1, -1))
+            acc = acc * max(extent[d], 1) + rng.choice((0, 0, 2))
+        if rng.random() < 0.1:
+            stride[rng.randrange(n)] = rng.choice((0, 1))        # two elements may share an address
+        distinct = rng.sample(sorted(ext), len(ext))
+        K = distinct[:rng.randint(1, max(1, len(distinct) // 2))]
+        L = [l for l in distinct[len(K):] if rng.random() < 0.3]
+        R = [l for l in distinct if l not in K + L]
+        given = rng.random() < 0.5
+        p = host.PackSpec(host.Desc(tuple(extent), tuple(stride), tuple(labels)), rng.randint(2, 20),
+                          rng.choice(("RN", "TRUNC")), "GIVEN" if given else "AUTO", tuple(K), tuple(L),
+                          tuple(R) if given else ())
+        spans = [[(a, e) for a in range(x + 1) for e in range(x - a + 1)] for x in extent]
+        boxes = list(itertools.product(*spans)) if math.prod(map(len, spans)) <= 200 else \
+            [tuple(rng.choice(s) for s in spans) for _ in range(60)]
+        for bx in boxes:
+            at = dict(zip(labels, bx))
+            bx = [at[l] for l in labels] if rng.random() < 0.9 else list(bx)
+            if rng.random() < 0.02:
+                bx[rng.randrange(n)] = rng.choice(((-1, 1), (0, 6), (2**63 - 1, 1), (1, 2**63 - 1), (0, -1)))
+            st = [rng.choice((1, 3, -7, 0)) for _ in range(n)]
+            if rng.random() < 0.05:
+                st[rng.randrange(n)] = rng.choice((2**63 - 1, -2**63, 2**62, -2**62))
+            check_piece(p, [a for a, _ in bx], [e for _, e in bx], st, f"pieces[{t}]", seen)
+    missing = {"OK", "empty", "CUTS_K", "NOT_A_RUN", "PACK", "INVALID_VALUE"} - set(seen)
+    if missing:
+        raise Fail(f"pieces: no case of {missing}")
+
+
 def spec_packed_expect(descs, opts, packing):
     """(status, reason, roles, view) of a packed plan from the oracle (lower_packed, Plan)."""
     N, g, rnd, mode, vec = opts
@@ -662,7 +752,8 @@ def check_packed(direct, descs, opts, rng, what):
             pa, pb = (0 if pbits & 1 else 1), (0 if pbits & 2 else 1 + zr)
             head = 1 if fused else k0 + (0 if pbits & 1 else 1) + (0 if pbits & 2 else 1)
             group1 = 0 if fused else (0 if fl & 1 else pa) + (0 if fl & 2 else pb)
-            want_l = head + (low["num_groups"] - 1) * (pa + pb) + group1 + low["gemm_launches"] + 1
+            want_l = head + (low["num_groups"] - 1) * (pa + pb) + group1 + low["gemm_launches"] + 1 \
+                + (1 if pbits else 0)          # K5; §6b.12: and k5_nan
             if low["kernel_launches"] != want_l or low["fused"] != int(fused) or \
                     low["fused_large"] != fl:
                 raise Fail(f"{what}: packed launches {low['kernel_launches']} fused "
@@ -758,6 +849,7 @@ def suite_host(args):
     check_kl_strided(direct)
     check_kl_starved(direct)
     # Random descriptors and options; every 4th also with packed operands (DESIGN §6b).
+    check_pieces(random.Random(82), args.cases // 10)
     packed_seen = {}
     for t in range(args.cases):
         descs, opts = random_descs(rng), random_opts(rng)
@@ -1462,7 +1554,9 @@ def suite_perf_v115(cal):
         raise Fail("v10 view of the shipped calibration differs from its folded view")
     # its predictions = the unscaled form with e_byte = byte + byte_f (a file without the key);
     # read with byte_f = 0 although the poisoned tail is beyond its size
-    ex_fold = dict(ex)
+    # (a v10-sized struct has no v27 tail: none of the to_pack.* keys, DESIGN §6c.13; nor the
+    # v28 one: none of the dram.* keys, §6c.1 "DRAM floor")
+    ex_fold = {k: v for k, v in ex.items() if not k.startswith(("to_pack.", "dram."))}
     ex_fold.update({"power.byte_pj": 100.0 + 235.5, "power.byte_f_pj": 0.0})
     # v1.17 review (§6c.3): a v7..v11-sized struct reads L_hit = warm.l2_bytes when pack.dram > 0
     if cal.params["pack.dram"] > 0:
@@ -1547,6 +1641,7 @@ def suite_perf_v117(cal):
     params = dict(cal.params, **{"kf.elem": 0.0, "pack.dram": 0.0})
     extra = dict(cal.extra, **{"warm.pack_l2_bytes": 0.0})
     extra.update({kk: 0.0 for kk in PRE30_KEYS})  # v1.18: the v11 view has none of them
+    extra = {k: v for k, v in extra.items() if not k.startswith(("to_pack.", "dram."))}  # nor v27 or v28 keys
     base = host.Calibration.from_values(cal.meta, params, extra=extra)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in keys):
@@ -1633,7 +1728,7 @@ def suite_perf_v117(cal):
     # v1.18 keys): its v11 view predicts as the full calibration
     if cal.params["pack.dram"] > 0:
         c117 = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-            {kk: 0.0 for kk in PRE30_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
+            {kk: 0.0 for kk in PRE30_KEYS + V28_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
         t117 = c117.format().encode()
         st, v11e, _ = _sized_calib("imd_perf_calib_parse_ex", V11_CALIB_SIZE, t117, len(t117))
         if st != 0 or preds(host.Calibration(v11e, host.load())) != preds(c117):
@@ -1645,7 +1740,7 @@ def suite_perf_v117(cal):
     if st != 0:
         raise Fail("v11 view (default)")
     deg = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-        {kk: 0.0 for kk in PRE30_KEYS},
+        {kk: 0.0 for kk in PRE30_KEYS + V28_KEYS},
         **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"] if cal.params["pack.dram"] > 0 else 0.0})))
     if preds(host.Calibration(v11d, host.load())) != preds(deg):
         raise Fail("the shipped calibration's v11 view is not the documented degraded view")
@@ -1659,6 +1754,7 @@ V118_KEYS = ("power.clock_boost_mhz", "power.act_w", "power.act_gap_us", "power.
 # (DESIGN §6c.14), so such a view predicts without the floor
 PRE30_KEYS = V118_KEYS + ("l2_physical_bytes",)
 V12_CALIB_SIZE = 3688  # sizeof(imd_perf_calib_t) of host API 12
+V28_KEYS = ("dram.stream_bytes_per_s", "dram.gather_ratio")  # host API 28 (§6c.1 "DRAM floor")
 
 
 def suite_perf_v118(cal):
@@ -1680,7 +1776,8 @@ def suite_perf_v118(cal):
                 for cc in caches]
 
     # (1) the base: the shipped calibration without the seven keys (an API-12 calibration)
-    extra0 = dict(cal.extra, **{kk: 0.0 for kk in PRE30_KEYS})  # v30: and no DRAM floor
+    extra0 = dict({k: v for k, v in cal.extra.items() if not k.startswith(("to_pack.", "dram."))},  # nor v27 or v28
+                  **{kk: 0.0 for kk in PRE30_KEYS})  # v30: and no DRAM floor of the call
     base = host.Calibration.from_values(cal.meta, cal.params, extra=extra0)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in V118_KEYS):
@@ -2071,6 +2168,93 @@ def suite_perf_v120(cal):
     return count
 
 
+def suite_perf_v28(cal):
+    """Host API 28 (DESIGN §6c.1 "DRAM floor"): dram.stream_bytes_per_s and dram.gather_ratio.
+    Optional keys (absent: the v27 predictions bit for bit); a K5 or KL phase takes the max of its
+    linear time and its DRAM bytes at the stream rate (at a fixed clock, BURST: in SUSTAINED a
+    longer phase lowers the power and so moves the clock of the others); a gathered KL operand's floor x the ratio;
+    a v27-sized struct has no floor; grammar."""
+    n = 0
+    text = cal.format()
+    ship_dram = cal.extra
+    if ship_dram.get("dram.stream_bytes_per_s") != 9e11 or ship_dram.get("dram.gather_ratio") != 1.34:
+        raise Fail(f"shipped dram.* keys: {cal.dram}")
+    lines = text.splitlines(True)
+    nofloor = host.Calibration.parse("".join(l for l in lines if not l.startswith("dram.")))
+    noratio = host.Calibration.parse("".join(l for l in lines if not l.startswith("dram.gather_ratio")))
+    if nofloor.dram or host.Calibration.parse(nofloor.format()).format() != nofloor.format():
+        raise Fail("a calibration without dram.* keys")
+    stream = 9e11
+    l2 = cal.meta["l2_bytes"]
+    L = cal.extra["warm.l2_bytes"]
+    res4 = cal.extra["kernel.kl4"][0]
+    sms = cal.meta["sm_count"]
+    # the ladder tile's writer and its reader's pack (bench/sweep_to_pack_calib.txt): Shift and Byte
+    ext = dict(a=256, b=8, c=64, d=1470, Q=2976, i=48, j=48)
+    for reader, gathered in (("ijcd,abcd->ijab", False), ("ijdc,abcd->ijab", True)):
+        rd = host.pack_desc_for(reader, ext, operand=1, N=8)
+        p, p0, pr = (host.predict_pack(rd, calib=c, regime="BURST") for c in (None, nofloor, noratio))
+        kl, kl0, klr = (q.phase("pack KL") for q in (p, p0, pr))
+        if kl.x != kl0.x:
+            raise Fail("dram.* keys changed the pack KL features")
+        # spec: KL4 rows of one tile each (k_hat > 4096), resident res4 per SM
+        rows, k_hat = 256 * 8, 64 * 1470
+        F = min(rows, sms * res4) * k_hat * (8 + 8)
+        h = min(1.0, L / F)
+        floor = (kl.x[1] + (1 - h) * kl.x[3]) / stream
+        want = max(kl0.time_s, floor * (1.34 if gathered else 1.0))
+        if not close(kl.time_s, want) or not close(klr.time_s, max(kl0.time_s, floor)):
+            raise Fail(f"pack KL ({reader}): {kl.time_s} / {klr.time_s}, want {want} / {max(kl0.time_s, floor)}")
+        if not kl.time_s > kl0.time_s:
+            raise Fail(f"pack KL ({reader}): the floor does not bind on the ladder tile")
+        for q, q0 in zip(p.phases, p0.phases):
+            if q.name != "pack KL" and q.name != "call" and q != q0:
+                raise Fail(f"dram.* keys changed the pack phase {q.name}")
+        n += 3
+    # K5 of the writer: x1 minus the planes left in L2 (here x4 > 0: min(planes, l2) = l2)
+    w, w0 = (host.predict("acQ,bdQ->abcd", ext, N=8, calib=c, regime="BURST") for c in (None, nofloor))
+    k5, k50 = w.phase("K5 crt"), w0.phase("K5 crt")
+    if not (k5.x[4] > 0) or not close(k5.time_s, max(k50.time_s, (k5.x[1] - l2) / stream)) or \
+            not k5.time_s > k50.time_s:
+        raise Fail(f"K5 floor: {k5.time_s}, without {k50.time_s}, x {k5.x}")
+    for q, q0 in zip(w.phases, w0.phases):
+        if q.name not in ("K5 crt", "KL A", "KL B", "call") and q != q0:
+            raise Fail(f"dram.* keys changed the phase {q.name}")
+        if q.name in ("K5 crt", "KL A", "KL B") and not q.time_s >= q0.time_s:
+            raise Fail(f"the floor lowered {q.name}")
+    n += 2
+    # a small call is not DRAM-bound: no phase moves
+    for spec, e2 in (("ik,jk->ij", dict(i=256, j=256, k=256)), ("kjbc,kiac->abij", dict(a=24, b=20, c=16, i=12, j=10, k=8))):
+        if host.predict(spec, e2, N=8).phases != host.predict(spec, e2, N=8, calib=nofloor).phases:
+            raise Fail(f"the floor moved the small call {spec}")
+        n += 1
+    # a v27-sized struct (3888 bytes) has no floor: it predicts as the file without the keys
+    small = host._PerfCalib.from_buffer_copy(bytes(cal._raw))
+    small.struct_size = 3888
+    c27 = host.Calibration(small, host.load())
+    if host.predict("acQ,bdQ->abcd", ext, N=8, calib=c27, regime="BURST").phases != w0.phases:
+        raise Fail("a v27-sized calibration has a floor")
+    n += 1
+    # grammar: >= 0; the ratio 0 or >= 1; format 2 only; once
+    v6 = host.Calibration.load(os.path.join(ROOT, "tests/data/perf_calib_v6_format1.calib"))
+    base = nofloor.format()
+    for t, key in ((base + "dram.stream_bytes_per_s = -1\n", "dram.stream_bytes_per_s"),
+                   (base + "dram.stream_bytes_per_s = x\n", "dram.stream_bytes_per_s"),
+                   (base + "dram.gather_ratio = 0.5\n", "dram.gather_ratio"),
+                   (base + "dram.gather_ratio = -1\n", "dram.gather_ratio"),
+                   (text + "dram.gather_ratio = 2\n", "dram.gather_ratio"),
+                   (v6.format() + "dram.stream_bytes_per_s = 9e11\n", "dram.stream_bytes_per_s")):
+        try:
+            host.Calibration.parse(t)
+            raise Fail(f"accepted {key}: {t.splitlines()[-1]}")
+        except host.CalibrationError as e:
+            if e.key != key:
+                raise Fail(f"{key}: error on {e.key} ({e.reason})")
+        n += 1
+    if host.Calibration.parse(base + "dram.gather_ratio = 0\n").dram:
+        raise Fail("dram.gather_ratio = 0 is not absent")
+    return n + 1
+
 
 def suite_perf_user_tables(cal):
     """DESIGN §6c.12 (host API 30): time tables made by users. The keys cc / kernels / library /
@@ -2224,7 +2408,26 @@ def suite_perf_user_tables(cal):
             _, _, src, sk = lookup(d, "NVIDIA H200", (9, 0), 132)
             if src != "SHIPPED_CARD" or sk != {"h100.calib": "OTHER_CARD"}:
                 raise Fail(f"H200 with an H100 user table: {src} {sk}")
-        count += 3
+        # B200 (host API 29): its predicted table until a user's own is there; the bits do not mix
+        b200, _ = host.Calibration.for_device((10, 0), 148, "NVIDIA B200")
+        with tempfile.TemporaryDirectory() as d:
+            c, m, src, _ = lookup(d, "NVIDIA B200", (10, 0), 148)
+            if src != "SHIPPED_CARD" or m != {"APPROXIMATE", "PREDICTED"} or c.format() != b200.format():
+                raise Fail(f"B200 without a user table: {src} {m}")
+            mine = host.Calibration.from_values(
+                dict(cal.meta, gpu="NVIDIA B200", sm_count=148, date="2026-12-23"), cal.params, None,
+                dict(cal.extra, cc="10.0", kernels=1, scope="full"))
+            with open(os.path.join(d, "b200.calib"), "w") as f:
+                f.write(mine.format())
+            c, m, src, sk = lookup(d, "NVIDIA B200", (10, 0), 148)
+            if src != "USER" or m != {"USER_TABLE"} or c.format() != mine.format() or sk:
+                raise Fail(f"B200 with a user table: {src} {m} {sk}")
+        # the user keys next to the to_pack.* and dram.* keys (host API 27, 28): all survive
+        both = user(cal, cc="8.9", kernels=1, scope="full")
+        if not both.to_pack or both.to_pack != cal.to_pack or not both.dram or both.dram != cal.dram or \
+                bytes(host.Calibration.parse(both.format())._raw) != bytes(both._raw):
+            raise Fail("a user table with to_pack.* and dram.* keys")
+        count += 6
     finally:
         if old_env is None:
             os.environ.pop("IMMERDINK_CALIB_DIR", None)
@@ -2495,6 +2698,55 @@ def sm90_expect(th, descs, ext, N, g, pack_b=False, l2byte=0.0):
     return out, mma
 
 
+def suite_perf_b200(cal):
+    """Issue 109 (DESIGN §6c.11, host API 29): the predicted B200 table. Its canonical text and round trip,
+    its marks, the encode form alone (sm90.wave = sm90.wave_k = 0: KL priced by the sm90 encode terms, K4 by
+    the mma.sync k4_* classes and the reference rules), and PREDICTED from the version text only."""
+    count = 0
+    b200, marks = host.Calibration.for_device((10, 0), 148, "NVIDIA B200")
+    with open(os.path.join(ROOT, "src/host/calib/b200_sm100_predicted.calib")) as f:
+        text = f.read()
+    if b200.format() != text or bytes(host.Calibration.parse(text)._raw) != bytes(b200._raw):
+        raise Fail("the B200 table is not its canonical text, or does not round trip")
+    if host.Calibration.from_values(b200.meta, b200.params, extra=b200.extra).format() != text:
+        raise Fail("from_values of the B200 table")
+    if marks != {"APPROXIMATE", "PREDICTED"} or b200.meta["gpu"] != "NVIDIA B200" or b200.meta["sm_count"] != 148:
+        raise Fail(f"for_device(B200): {b200.meta['gpu']} {marks}")
+    if b200.has_sm90 or not b200.has_sm90_encode or b200.params["sm90.wave"] != 0:
+        raise Fail("the B200 table must have the encode form alone")
+    if host.perf_marks(calib=b200) != {"APPROXIMATE", "PREDICTED"}:
+        raise Fail("perf_marks of the B200 table")
+    count += 5
+    # the encode form alone: KL phases of class sm90, K4 of an mma.sync class, the reference table set's K4 rule
+    h200, _ = host.Calibration.for_device((9, 0), 132, "NVIDIA H200")
+    for spec, ext in (("ik,jk->ij", {"i": 4096, "j": 4096, "k": 4096}), ("ik,jk->ij", {"i": 2048, "j": 2048, "k": 32768}),
+                      ("ik,jk->ij", {"i": 1000, "j": 64, "k": 50000})):
+        p = host.predict(spec, ext, N=14, calib=b200)
+        cls = {q.name: q.cls for q in p.phases}
+        if cls.get("KL A") != "sm90" or not cls.get("K4 gemm", "").startswith("k4_"):
+            raise Fail(f"B200 phases {ext}: {cls}")
+        if host.perf_marks(p, calib=b200) != {"APPROXIMATE", "PREDICTED", "NOT_MEASURED"}:  # a k4_* phase
+            raise Fail(f"B200 prediction marks {ext}")
+        # same K4 configuration as the default (reference) table at the same SM count
+        ref = host.Calibration.from_values({**cal.meta, "sm_count": 148}, cal.params, extra=cal.extra)
+        if p.k4_config != host.predict(spec, ext, N=14, calib=ref).k4_config:
+            raise Fail(f"B200 K4 configuration {ext}: not the reference rule")
+        # the encode phase is the H200 form: the same features as with the H200 table at 148 SMs
+        h148 = host.Calibration.from_values({**h200.meta, "sm_count": 148}, h200.params, extra=h200.extra)
+        q = host.predict(spec, ext, N=14, calib=h148)
+        if [x.x for x in p.phases if x.name == "KL A"] != [x.x for x in q.phases if x.name == "KL A"]:
+            raise Fail(f"B200 encode features {ext}")
+        count += 3
+    # PREDICTED comes from the version text alone; a measured H200 table renamed is not predicted
+    pv = host.Calibration.from_values({**h200.meta, "version": "predicted, a test"}, h200.params, extra=h200.extra)
+    if host.perf_marks(calib=pv) != {"APPROXIMATE", "PREDICTED"} or host.perf_marks(calib=h200) != {"APPROXIMATE"}:
+        raise Fail("PREDICTED from the version text")
+    d4 = host.Calibration.from_values({**cal.meta, "version": "predicted 4090"}, cal.params, extra=cal.extra)
+    if host.perf_marks(calib=d4) != {"PREDICTED"}:
+        raise Fail("PREDICTED on a table without the sm90 class")
+    return count + 2
+
+
 def suite_perf_floor(cal):
     """DESIGN §6c.14 (host API 30): the call-level DRAM floor. The key l2_physical_bytes (grammar,
     round trip, written only when set), no key = no floor (bit-identical predictions), the floor's
@@ -2578,6 +2830,7 @@ def suite_perf_floor(cal):
         if a.time_s != b.time_s or a.time_lo_s != b.time_lo_s or b.floor_s > b.time_s:
             raise Fail(f"floor changed a non-bound call {e}")
         count += 1
+    fls0 = host.Calibration.from_values(cal.meta, cal.params, extra=dict(ex, l2_physical_bytes=2.0**20))
     # a packed A: its bytes are read from the pack (§6c.14 counts the pack call's own floor)
     e = {"i": 65536, "j": 64, "k": 16384}
     pa = host.pack_desc_for("ik,jk->ij", e, operand=0, N=8)
@@ -2590,6 +2843,20 @@ def suite_perf_floor(cal):
     a_bytes = 8.0 * 65536 * 16384
     if abs(pk.floor_s - (max(0, a_bytes - l2) + max(0, pk.pack_bytes - l2)) / peak) > 1e-15:
         raise Fail("the pack floor is not (operand, pack buffer)")
+    count += 2
+    # a product written as a reader's pack: the output is the pack, not C (host API 27's prediction)
+    e3 = {"i": 4096, "j": 4096, "k": 64, "l": 8}
+    rd = host.pack_desc_for("ij,lj->il", e3, operand=0, N=8)
+    tp0 = host.predict_to_pack("ik,jk->ij", e3, reader=rd, N=8, calib=nofl)
+    tp1 = host.predict_to_pack("ik,jk->ij", e3, reader=rd, N=8, calib=fls0)
+    wt = (max(0.0, 2 * 8.0 * 4096 * 64 - 2.0**20) + max(0.0, tp1.pack_bytes - 2.0**20)) / peak
+    if tp1.status != "SUCCESS" or tp0.floor_s != 0 or abs(tp1.floor_s - wt) > 1e-12 * wt or \
+            tp1.time_s != max(tp0.time_s, wt):
+        raise Fail(f"to_pack floor {tp1.floor_s} != {wt} ({tp1.status})")
+    # a piece of a pack has no call floor yet
+    pc = host.predict_pack_piece(rd, (0, 0), (4096, 4096), calib=fls0)
+    if pc.status != "SUCCESS" or pc.floor_s != 0 or not pc.time_s > 0:
+        raise Fail(f"a piece: {pc.status} floor {pc.floor_s}")
     count += 2
     # beta != 0 reads C: its bytes join the inputs
     pb = host.predict("ia,jb->iajb", ext, N=8, beta=True, calib=fl)
@@ -2646,6 +2913,8 @@ def suite_perf_sm90(cal):
         raise Fail(f"for_device(H100): {marks}")
     if text100 == text:
         raise Fail("the H100 and H200 tables are the same text")
+    with open(os.path.join(ROOT, "src/host/calib/b200_sm100_predicted.calib")) as f:
+        b200_text = f.read()
     # the RTX PRO 6000 Blackwell table: canonical text, round trip, no sm90 class, no marks on its own card
     bw, marks = host.Calibration.for_device((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition")
     with open(os.path.join(ROOT, "src/host/calib/rtxpro6000_sm120.calib")) as f:
@@ -2670,7 +2939,11 @@ def suite_perf_sm90(cal):
             ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition", textbw, set()),
             ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", textbw, {"OTHER_CARD"}),
             ((12, 0), 170, "NVIDIA GeForce RTX 5090", textbw, {"OTHER_CARD"}),
-            ((8, 9), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition", cal.format(), {"OTHER_CARD"})):
+            ((8, 9), 188, "NVIDIA RTX PRO 6000 Blackwell Server Edition", cal.format(), {"OTHER_CARD"}),
+            # issue 109 (host API 29): B200 the predicted table (another 10.0 name: OTHER_CARD); B300 none
+            ((10, 0), 148, "NVIDIA B200", b200_text, {"APPROXIMATE", "PREDICTED"}),
+            ((10, 0), 152, "NVIDIA GB200", b200_text, {"APPROXIMATE", "PREDICTED", "OTHER_CARD"}),
+            ((10, 3), 148, "NVIDIA B300", cal.format(), {"OTHER_CARD"})):
         c, mk = host.Calibration.for_device(cc, sms, name)
         if mk != want or c.format() != table:
             raise Fail(f"for_device({cc}, {sms}, {name}): {mk}")
@@ -2685,7 +2958,7 @@ def suite_perf_sm90(cal):
     keys = [f"sm90.{n}" for n in host.PERF_SM90_PARAMS] + ["sm90.kernels", "band.sm90"]
     if [L.imd_perf_param_name(15, j) for j in range(6)] != \
             [n.encode() for n in host.PERF_SM90_PARAMS] + [None] or \
-            [L.imd_perf_class_name(i) for i in range(12, 17)] != [b"hw_pack", b"hw_gemm", None, b"sm90", None]:
+            [L.imd_perf_class_name(i) for i in range(12, 18)] != [b"hw_pack", b"hw_gemm", None, b"sm90", b"to_pack", None]:
         raise Fail("names of the sm90 class")
     lines = text.splitlines(keepends=True)
     for key in keys:
@@ -2693,8 +2966,10 @@ def suite_perf_sm90(cal):
         wrong = [("".join(ln for ln in lines if ln != line), "MISSING_KEY"), (text + line, "REPEATED_KEY"),
                  (text.replace(line, f"{key} = -1\n"), "VALUE"),
                  (cal.format() + line, "MISSING_KEY")]
-        if key in ("sm90.wave_k", "sm90.slot"):
+        if key == "sm90.slot":
             wrong.append((text.replace(line, f"{key} = 0\n"), "VALUE"))
+        if key == "sm90.wave_k":  # host API 29: 0 is the encode form alone, with sm90.wave = 0 only
+            wrong.append((text.replace(line, f"{key} = 0\n"), "INCONSISTENT"))
         for t, reason in wrong:
             try:
                 host.Calibration.parse(t)
@@ -2870,6 +3145,62 @@ def suite_perf_sm90(cal):
         if accepted(change):
             raise Fail(f"sm90: accepted a struct with a wrong {what}")
     return count + 15
+
+
+def check_piece_predictions(cal):
+    """DESIGN §6b.12, imd_perf_predict_pack_piece: a piece costs what KL costs on its rows alone,
+    partly filled waves included; begin is one launch."""
+    h200, h100 = (host.Calibration.load(os.path.join(ROOT, f"src/host/calib/{n}_sm90.calib")) for n in ("h200", "h100"))
+    # X(l, i, j, c, k): rows i, j, batch l, contracted c, k; contiguous, across rows, split
+    ext = (3, 40, 12, 8, 500)
+    for st in ((1920000, 48000, 4000, 500, 1), (240000, 6000, 1, 12, 480000 * 3), (1, 1500, 60000, 720000, 3)):
+        for N, (cname, c) in itertools.product((8, 14), (("4090", cal), ("h200", h200), ("h100", h100))):
+            what = f"piece prediction {st} N={N} {cname}"
+            X = host.Desc(ext, st, (9, 1, 2, 3, 4))
+            ps = host.PackSpec(X, N, "RN", "GIVEN", (4, 3), (9,), (2, 1))   # j fastest, then i, then l
+            whole, pack = host.predict_pack_piece(ps, (0,) * 5, ext, st, calib=c), host.predict_pack(ps, calib=c)
+            if whole.phase("pack KL") != pack.phase("pack KL") or whole.phase("call") != pack.phase("call") or \
+                    not whole.phase("pack prep").time_s <= pack.phase("pack prep").time_s or \
+                    (whole.pack_bytes, whole.pack_ws_bytes) != (pack.pack_bytes, pack.pack_ws_bytes):
+                raise Fail(f"{what}: one whole piece {whole}, imd_pack {pack}")
+            for start, e in (((1, 8, 0, 0, 0), (1, 16, 12, 8, 500)), ((2, 5, 3, 0, 0), (1, 1, 7, 8, 500)),
+                             ((1, 0, 0, 0, 0), (2, 40, 12, 8, 500))):
+                got = host.predict_pack_piece(ps, start, e, st, calib=c)
+                alone = host.predict_pack(dataclasses.replace(ps, tensor=host.Desc(e, st, X.label)), calib=c)
+                lay = host.pack_piece_layout(ps, start, e, st)
+                if [q.name for q in got.phases] != ["pack prep", "pack KL", "call"] or \
+                        got.phase("pack KL") != alone.phase("pack KL") or got.pack_bytes != pack.pack_bytes or \
+                        got.pack_ws_bytes != lay.ws_bytes or not 0 < got.time_s < pack.time_s:
+                    raise Fail(f"{what}: {start} {e}: {got}, alone {alone}")
+            b = host.predict_pack_begin(ps, calib=c)
+            if [q.name for q in b.phases] != ["pack prep", "call"] or b.kernel_launches != 1 or \
+                    b.pack_ws_bytes != 0 or b.pack_bytes != pack.pack_bytes or not 0 < b.time_s < whole.time_s:
+                raise Fail(f"{what}: begin {b}")
+    # The piece's own strides count, not the tensor's: a split tensor from a contiguous buffer, and back
+    e, split, dense = (300, 64, 200), (64, 1, 64 * 300), (12800, 1, 64)
+    t = {}
+    for tensor, buffer in itertools.product((split, dense), repeat=2):
+        p = host.PackSpec(host.Desc(e, tensor, (1, 3, 4)), 8, contracted=(3, 4))
+        t[tensor, buffer] = host.predict_pack_piece(p, (0, 0, 0), e, buffer, calib=h200).phase("pack KL").time_s
+    if not (t[split, dense] == t[dense, dense] and t[split, split] == t[dense, split] > 1.2 * t[dense, dense]):
+        raise Fail(f"piece prediction: strides {t}")
+    # H200, 132 SMs, rows of 3 x 4096 values: one block per SM and row, so 132 rows fill a wave
+    ps = host.PackSpec(host.Desc((1320, 12288), (12288, 1), (1, 3)), 8, contracted=(3,))
+    kl = {r: sum(host.predict_pack_piece(ps, (i, 0), (min(r, 1320 - i), 12288), calib=h200).phase("pack KL").time_s
+                 for i in range(0, 1320, r)) for r in (1320, 264, 132, 110)}
+    if not (close(kl[264], kl[1320], 1e-12) and close(kl[132], kl[1320], 1e-12) and
+            close(kl[110], 1.2 * kl[1320], 1e-12)):
+        raise Fail(f"piece prediction: waves {kl}")
+    empty = host.predict_pack_piece(ps, (5, 0), (0, 12288))
+    if empty.status != "SUCCESS" or empty.phases or empty.time_s != 0 or empty.pack_ws_bytes != 0:
+        raise Fail(f"piece prediction: empty {empty}")
+    shared = host.PackSpec(host.Desc((4, 5), (1, 1), (1, 3)), 8, contracted=(3,))
+    for got, want in ((host.predict_pack_piece(ps, (0, 0), (8, 100)), "NOT_SUPPORTED"),
+                      (host.predict_pack_piece(ps, (1319, 0), (2, 12288)), "INVALID_VALUE"),
+                      (host.predict_pack_piece(shared, (0, 0), (4, 5)), "INVALID_VALUE"),
+                      (host.predict_pack_begin(shared), "INVALID_VALUE"), (host.predict_pack(shared), "SUCCESS")):
+        if got.status != want:
+            raise Fail(f"piece prediction: {got.status}, want {want}")
 
 
 def suite_perf(args):
@@ -3120,11 +3451,17 @@ def suite_perf(args):
     p = host.predict(spec, ext, N=14, packing=(pa, None))
     if p.phase("KL A") is not None or p.phase("KL B") is None or p.phase("K2 pack A"):
         raise Fail(f"packed A: {[q.name for q in p.phases]}")
+    if p.phase("call").x[1] != p.kernel_launches - 1:  # §6b.12: k5_nan is not in the call term
+        raise Fail(f"packed A: call {p.phase('call').x}, {p.kernel_launches} launches")
+    p0 = host.predict(spec, ext, N=14, packing=(pa, None), alpha_zero=True)  # K0 and beta only
+    if p0.phase("call").x[1] != p0.kernel_launches:
+        raise Fail(f"packed A, alpha = 0: call {p0.phase('call').x}, {p0.kernel_launches} launches")
     pp = host.predict_pack(pa)
     lay = host.pack_layout(pa)
     if [q.name for q in pp.phases] != ["pack prep", "pack KL", "call"] or \
             pp.pack_bytes != lay.pack_bytes or pp.pack_ws_bytes != lay.pack_ws_bytes:
         raise Fail(f"predict_pack: {pp}")
+    check_piece_predictions(cal)
     # --- rank: exact footprints, budget, order --------------------------------------------
     n_rank = 0
     for spec, ext in (("ik,jk->ij", dict(i=2048, j=1000, k=3000)),
@@ -3189,6 +3526,9 @@ def suite_perf(args):
     n_sm90 = suite_perf_sm90(cal)  # DESIGN §6c.11 (host API 17, the H100 / H200 time model)
     if args.verbose:
         print(f"  ok  sm90 class and H200 table: {n_sm90} checks")
+    n_b200 = suite_perf_b200(cal)  # DESIGN §6c.11 (host API 29, issue 109: the predicted B200 table)
+    if args.verbose:
+        print(f"  ok  predicted B200 table: {n_b200} checks")
     n_user = suite_perf_user_tables(cal)  # DESIGN §6c.12 (host API 30, tables made by users)
     if args.verbose:
         print(f"  ok  user tables: {n_user} checks")
@@ -3197,6 +3537,10 @@ def suite_perf(args):
         print(f"  ok  DRAM floor: {n_floor} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
     n_v120 = suite_perf_v120(cal)  # DESIGN v1.20 §6c.10 (kl.chain)
+    n_v28 = suite_perf_v28(cal)  # host API 28, DESIGN §6c.1 "DRAM floor"
+    if args.verbose:
+        print(f"  ok  host API 28: {n_v28} checks (dram.* optional, K5 / KL floor vs spec, gathered "
+              f"ratio, v27-sized struct, grammar)")
     if args.verbose:
         print(f"  ok  v1.20: {n_v120} checks (kl.chain optional, grammar, bit-identical at 0, "
               f"max form vs spec, only chain-bound KL phases change, monotone scans)")

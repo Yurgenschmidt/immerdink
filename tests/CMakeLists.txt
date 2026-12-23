@@ -22,9 +22,21 @@ set_tests_properties(calib_strings_too_long PROPERTIES PASS_REGULAR_EXPRESSION
   "too_long[.]calib:9:[ \n]+'notes'[ \n]+is[ \n]+128[ \n]+bytes.[ \n]+the[ \n]+calibration[ \n]+field[ \n]+holds[ \n]+127")
 # Issue 22 (docs/NOTES-22.md "Library integration (design)"): the Hopper K4 backend's host rules (device-class table, legality, the R2 tile /
 # scheduler table, the profitability floor), CUDA-free: runs on every machine, with the backend built in or not.
+# Issue 109 (gate G0): every per-card plan-time decision, printed for tools/decision_ident.sh; run here as a smoke test.
+add_executable(decision_dump decision_dump.cpp)
+target_link_libraries(decision_dump PRIVATE imd_host_internal imd_warnings)
+add_test(NAME decision_dump COMMAND decision_dump)
 add_executable(test_k4_wgmma_select test_k4_wgmma_select.cpp)
 target_link_libraries(test_k4_wgmma_select PRIVATE imd_host_internal imd_warnings)
 add_test(NAME k4_wgmma_select COMMAND test_k4_wgmma_select)
+# Issue 109 (Step 5): the B200 tcgen05 backend's device gate, resolution, legality and forced-only pick. CPU only.
+add_executable(test_k4_tc05_select test_k4_tc05_select.cpp)
+target_link_libraries(test_k4_tc05_select PRIVATE imd_host_internal imd_warnings)
+add_test(NAME k4_tc05_select COMMAND test_k4_tc05_select)
+# The machine-code gate of the tcgen05 kernel in the library's sm_100a image (tools/check_k4_tcgen05_sass.sh; CPU only, needs cuobjdump).
+if(IMMERDINK_K4_TCGEN05 AND NOT IMMERDINK_HOST_ONLY)
+  add_test(NAME k4_tc05_sass COMMAND "${PROJECT_SOURCE_DIR}/tools/check_k4_tcgen05_sass.sh" "$<TARGET_FILE:immerdink>")
+endif()
 # Issue 23 (DESIGN §6c.11): the H100 / H200 time model's phases against a walk through every launch. CPU only.
 add_executable(test_perf_sm90 test_perf_sm90.cpp)
 target_link_libraries(test_perf_sm90 PRIVATE imd_host_internal imd_warnings)
@@ -61,6 +73,12 @@ if(Python3_FOUND)
   target_link_libraries(test_k_align PRIVATE imd_host_internal imd_warnings)
   add_test(NAME host_k_align COMMAND test_k_align)
 
+  # DESIGN v1.26 §6j: K6's index layout rule (to_pack_group_records_fit) at the int32 limit and
+  # against brute-force maxima. CPU only.
+  add_executable(test_to_pack_index test_to_pack_index.cpp)
+  target_link_libraries(test_to_pack_index PRIVATE imd_host_internal imd_warnings)
+  add_test(NAME host_to_pack_index COMMAND test_to_pack_index)
+
   # Issue 21: K1's L2 budgets as fractions of the card's L2 (the 4090's values exactly). CPU only.
   add_executable(test_l2_knobs test_l2_knobs.cpp)
   target_link_libraries(test_l2_knobs PRIVATE imd_host_internal imd_warnings)
@@ -79,6 +97,17 @@ if(Python3_FOUND)
   add_test(NAME host_python
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_host.py"
                    --host-lib "$<TARGET_FILE:immerdink_host>" --suite host -v)
+  # DESIGN v1.26 §6j (issue #135): imd_output_pack_layout == spec/oracle.py output_pack_layout (statuses and
+  # reasons in their order), imd_pack_layout and spec/params.py to_pack_workspace. CPU only, under a second.
+  add_test(NAME host_output_pack
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_output_pack.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
+  # DESIGN §6c.13 (host API 27): imd_perf_predict_to_pack against imd_output_pack_layout and
+  # imd_perf_predict, its calibration keys, and the shipped table against bench/sweep_to_pack_calib.txt.
+  # CPU only.
+  add_test(NAME host_to_pack_perf
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_to_pack_perf.py"
+                   --host-lib "$<TARGET_FILE:immerdink_host>")
   # DESIGN v1.21 §6i.2 (issue #75 stage 2): the exact IMD_HWGEMM workspace (vec, PA, PB). CPU only.
   add_test(NAME hwgemm_workspace
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hw_workspace.py"
@@ -154,6 +183,8 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/bench/campaign/test_${t}.py")
   endforeach()
   add_test(NAME params_check COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/spec/params.py" --check)
+  # Issue 109 step 3: static occupancy per kernel and architecture from ptxas -v (tools/ptxas_occupancy.py). CPU only.
+  add_test(NAME ptxas_occupancy_selftest COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/tools/ptxas_occupancy.py" --selftest)
   # Issue 21 (docs/NOTES-21.md): the analysis of the bandwidth microbenchmark (names the limiter of the pack / CRT phases). CPU only.
   add_test(NAME bench_membw_selftest
            COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/bench/membw/test_analyze.py")
@@ -249,6 +280,13 @@ target_include_directories(test_hopper_epilogue PRIVATE "${PROJECT_SOURCE_DIR}/s
 target_link_libraries(test_hopper_epilogue PRIVATE imd_constants imd_cutlass)
 add_test(NAME hopper_epilogue COMMAND test_hopper_epilogue)
 set_tests_properties(hopper_epilogue PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+# Issue 109 (Step 4): the B200 tcgen05 K4 epilogue arithmetic on accumulators placed in tcgen05.ld order (one row per thread,
+# 32 consecutive columns per load), against K4's own epilogue and a host reference. Runs on any sm_80+ GPU.
+add_executable(test_tc05_epilogue test_tc05_epilogue.cu)
+target_include_directories(test_tc05_epilogue PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_tc05_epilogue PRIVATE imd_constants imd_cutlass)
+add_test(NAME tc05_epilogue COMMAND test_tc05_epilogue)
+set_tests_properties(tc05_epilogue PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
 # The register order the Hopper fast epilogue assumes, against CuTe's partition_C of the real TiledMma of every variant. Host code only
 # (no GPU), but built for sm_90a because the variants are.
@@ -260,6 +298,27 @@ if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)   # sm_90a needs nvcc
   target_compile_options(test_hopper_partition PRIVATE --expt-relaxed-constexpr)
   add_test(NAME hopper_partition COMMAND test_hopper_partition)
 endif()
+# Issue 109 (Step 5): the tcgen05 K4 epilogue's per-thread partition (one row, 32 consecutive columns per chunk, from the TMEM lanes and
+# columns the MMA wrote), with the kernel's own TiledMma and accumulator tensor. Host code only (no GPU); CuTe's sm100 headers need nvcc 12.8+.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+  add_executable(test_tc05_epi_partition test_tc05_epi_partition.cu)
+  target_include_directories(test_tc05_epi_partition PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  target_link_libraries(test_tc05_epi_partition PRIVATE imd_constants imd_cutlass)
+  target_compile_options(test_tc05_epi_partition PRIVATE --expt-relaxed-constexpr)
+  add_test(NAME tc05_epi_partition COMMAND test_tc05_epi_partition)
+endif()
+
+# Issue 109 (docs/NOTES-B200.md): CuTe's tcgen05.mma .kind::i8 instruction descriptors against an encoder written from the PTX ISA's
+# Table 51, for every legal INT8 shape. Host code only (no GPU, no sm_100a build needed).
+add_executable(test_tc05_desc test_tc05_desc.cu)
+target_link_libraries(test_tc05_desc PRIVATE imd_cutlass)
+target_compile_options(test_tc05_desc PRIVATE --expt-relaxed-constexpr)
+add_test(NAME tc05_desc COMMAND test_tc05_desc)
+# Issue 109 step 4: the tcgen05 accumulator's TMEM layout and the .32x32b load (CuTe vs PTX figures). CPU only.
+add_executable(test_tc05_tmem test_tc05_tmem.cu)
+target_link_libraries(test_tc05_tmem PRIVATE imd_cutlass)
+target_compile_options(test_tc05_tmem PRIVATE --expt-relaxed-constexpr)
+add_test(NAME tc05_tmem COMMAND test_tc05_tmem)
 
 # PLAN M1: exhaustive CPU check of the §3.5 / §3.6 modular reductions (the kernels' code).
 find_package(Threads REQUIRED)
@@ -281,6 +340,19 @@ add_executable(test_graph test_graph.cpp)
 target_link_libraries(test_graph PRIVATE immerdink CUDA::cudart imd_warnings)
 add_test(NAME graph_capture COMMAND test_graph)
 set_tests_properties(graph_capture PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+
+# Issue 82, docs/NOTES-82.md "Streaming guide": encode an operand while it is streamed from the host, then contract from
+# the pack alone; bit-identical to the ordinary call. With --time it prints timings instead (not run by ctest).
+add_executable(stream_encode_example stream_encode_example.c)
+target_link_libraries(stream_encode_example PRIVATE immerdink CUDA::cudart imd_warnings)
+add_test(NAME stream_encode_example COMMAND stream_encode_example)
+set_tests_properties(stream_encode_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+# The same with chunks that cut a contracted index: permuted into complete rows, then encoded ("Chunks that are not
+# complete rows"); and complete rows in another index order, encoded directly. --time as above.
+add_executable(stream_permute_example stream_permute_example.c)
+target_link_libraries(stream_permute_example PRIVATE immerdink CUDA::cudart imd_warnings)
+add_test(NAME stream_permute_example COMMAND stream_permute_example)
+set_tests_properties(stream_permute_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
 # DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers. A case that does not fit the
 # card's free memory is skipped and counted (all of them fit 80 GB; two shapes fit 24 GB); skipped as a test only when no large case fits.
@@ -415,6 +487,11 @@ if(Python3_FOUND)
   add_test(NAME k4_wgmma_exact
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_k4_wgmma.py" --lib "$<TARGET_FILE:immerdink>")
   set_tests_properties(k4_wgmma_exact PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
+  # Issue 109 (Step 5): the B200 tcgen05 K4 backend, the same way: registered on every build and device and passing on all of them; on a
+  # cc 10.0 device the tcgen05 request must be served by the tcgen05 kernel and equal the mma.sync K4 bit for bit (the run kit's first check).
+  add_test(NAME k4_tc05_exact
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_k4_tc05.py" --lib "$<TARGET_FILE:immerdink>")
+  set_tests_properties(k4_tc05_exact PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
   foreach(suite e2e every_n bigk)
     add_test(NAME contract_${suite}_k4wgmma
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract.py"
@@ -558,13 +635,30 @@ if(Python3_FOUND)
   endif()
   # DESIGN v1.7 §6b packed operands: imd_pack (every byte) and imd_contract_packed vs
   # spec/oracle.py, bit for bit, with the allocation shim; reuse; statuses.
-  foreach(suite packed reuse api k_align)
+  foreach(suite packed reuse nodata pieces api k_align)
     add_test(NAME packed_${suite}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
                      --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
     set_tests_properties(packed_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim}")
   endforeach()
+  # DESIGN v1.26 §6j (issue #135): imd_contract_to_pack, every byte of the reader's pack against
+  # imd_contract_packed + imd_pack and spec/oracle.py, with the allocation shim; rows on a scale step
+  # (K6 leaves them to K6X); refusals and statuses.
+  foreach(suite steps exact api)
+    add_test(NAME contract_to_pack_${suite}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract_to_pack.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite ${suite} -v)
+    set_tests_properties(contract_to_pack_${suite} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                         ENVIRONMENT "LD_PRELOAD=${shim}")
+  endforeach()
+  # Packed operands through the Hopper (wgmma) K4, forced, with its launch counters. Registered on every device, as
+  # k4_wgmma_exact: off sm_90 the ordinary K4 runs and the counters stay 0.
+  add_test(NAME packed_wgmma
+           COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                   --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite wgmma -v)
+  set_tests_properties(packed_wgmma PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                       ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_K4=wgmma")
   # imd_pack runs the device class's instruction sequences, as plans do: every packed byte again under the baseline (0), E1 (1, the sm_89
   # default) and the pack bits of the sm_90 default (57271), whatever GPU runs the tests.
   foreach(seq 0 1 57271)
@@ -577,6 +671,29 @@ if(Python3_FOUND)
     set_tests_properties(packed_packed_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
                          ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
   endforeach()
+  # Pieces also under 33 (direct loads without klwarp: a piece adds klwarp) and 113 (16 values per thread).
+  foreach(seq 0 1 33 113 57271)
+    if(seq GREATER 1 AND NOT IMMERDINK_SEQ_TWINS)
+      continue()
+    endif()
+    add_test(NAME packed_pieces_seq${seq}
+             COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                     --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite pieces -v)
+    set_tests_properties(packed_pieces_seq${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                         ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq}")
+  endforeach()
+
+  # §6b.12 (NaN for flagged outputs without the FP64 data, and for rows never packed) in the K5 kernels of H100 / H200: the k5fin kernels (set 133 with the limb CRT, as
+  # contract_*_k5fin) and their FP64-finish twins k5ro (133 + 8192).
+  if(IMMERDINK_SEQ_TWINS)
+    foreach(seq 133 8325)
+      add_test(NAME packed_nodata_k5set${seq}
+               COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_packed.py"
+                       --lib "$<TARGET_FILE:immerdink>" --shim "${shim}" --suite nodata -v)
+      set_tests_properties(packed_nodata_k5set${seq} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1800
+                           ENVIRONMENT "LD_PRELOAD=${shim};IMD_TEST_SEQ=${seq};IMD_TEST_K5_CRT=1")
+    endforeach()
+  endif()
 
   # DESIGN v1.19 §6g (NOTES-C1 §4.1, stage 0): precision phases on the GPU vs spec/oracle.py,
   # one fresh process per suite (graph_phases captures phases whose N never ran in its
@@ -612,6 +729,14 @@ if(Python3_FOUND)
            COMMAND Python3::Interpreter -m pytest -q -p no:cacheprovider
                    "${CMAKE_CURRENT_SOURCE_DIR}/test_python_device.py")
   set_tests_properties(python_device PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                       ENVIRONMENT "IMMERDINK_LIB=$<TARGET_FILE:immerdink>;IMMERDINK_SHIM=${shim};LD_PRELOAD=${shim}")
+
+  # EXPERIMENTAL imd_permute_chunk (docs/NOTES-PERMUTE.md): bit for bit vs NumPy over random ranks,
+  # orders, strides and chunkings, and a streamed fill through two buffers.
+  add_test(NAME permute_chunk
+           COMMAND Python3::Interpreter -m pytest -q -p no:cacheprovider
+                   "${CMAKE_CURRENT_SOURCE_DIR}/test_permute.py")
+  set_tests_properties(permute_chunk PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300
                        ENVIRONMENT "IMMERDINK_LIB=$<TARGET_FILE:immerdink>;IMMERDINK_SHIM=${shim};LD_PRELOAD=${shim}")
 
   # libimmerdink's real plans vs libimmerdink_host's queries (DESIGN §6a): the plan's GEMM

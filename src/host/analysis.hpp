@@ -300,16 +300,19 @@ inline KlLaunch kl_launch(bool along_rows, int32_t lg_rows, int64_t k_hat, int64
 // depend on it. `table`: an IMD_TABLE_* (out of range: neither rule's class); `sms` <= 0: the
 // reference kK4ReferenceSms. KL's grid is 1-D (each block loops over the group's moduli), so the
 // tile count of kl_launch is its block count.
-constexpr bool kKlStridedTable[IMD_TABLE_COUNT] = {
+constexpr bool kKlStridedTable[] = {
     false,  // IMD_TABLE_SM89: RTX 4090 (and sm_120)
     true,   // IMD_TABLE_SM90: H100, H200
 };
 constexpr int64_t kKlStridedNcMin = 64;  // H200 evidence at nc 64 and 98; H100 thresholds pending
-constexpr bool kKlStarvedTable[IMD_TABLE_COUNT] = {
+constexpr bool kKlStarvedTable[] = {
     true,  // IMD_TABLE_SM89: RTX 4090 (and sm_120, no evidence of its own)
     true,  // IMD_TABLE_SM90: H100, H200
 };
 constexpr int64_t kKlStarvedNcMin = 4;  // smallest measured nc (4090: +3% at nc 4)
+// Issue 109: sized by their initialisers, one row per table set (a missing row fails here instead of reading as false)
+static_assert(sizeof kKlStridedTable / sizeof kKlStridedTable[0] == IMD_TABLE_COUNT, "kKlStridedTable needs one row per IMD_TABLE_*");
+static_assert(sizeof kKlStarvedTable / sizeof kKlStarvedTable[0] == IMD_TABLE_COUNT, "kKlStarvedTable needs one row per IMD_TABLE_*");
 inline bool kl_strided_rule(int32_t table) {
   return table >= 0 && table < IMD_TABLE_COUNT && kKlStridedTable[table];
 }
@@ -384,7 +387,8 @@ inline K5Launch k5_launch(bool batch_fast, int64_t b, int64_t m, int64_t n, int 
 // scale launch per operand (K1 of it, or v1.6 KL), then per residue group two packs (+ one
 // launch zeroing the B rows n..n_hat-1 if n_hat > n), except group 1's packs of KF (both
 // operands) or of the KL operands (KL_B zeroes those rows itself), the K4 launches, and K5.
-// v1.7: a packed operand (e.packed) has no scale and no pack launch.
+// v1.7: a packed operand (e.packed) has no scale and no pack launch; v1.24 (§6b.12): a call with
+// one has one more launch after K5 (k5_nan).
 // `fused`, `fused_large` and `resident` are the plan's choices (fused_path, fused_large,
 // vec_mode = IMD_VEC_RESIDENT); `k4_launches` is plan_k4_counts.
 IMD_HOST_INTERNAL int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large,
@@ -428,6 +432,23 @@ IMD_HOST_INTERNAL void pack_exec(const PackLowered& pl, ExecPlan* e);
 IMD_HOST_INTERNAL uint64_t plan_host_bytes(const imd_tensor_t& A, const imd_tensor_t& B,
                                            const imd_tensor_t& C, const Analysis& an,
                                            const ExecPlan& e);
+
+// DESIGN §6j (host API 26 / 27): imd_output_pack_layout's work. The writer's checks (analysis and
+// plan data, the §3.2 RN acceptance), the reader's (pack_lower), the reasons in their order, then
+// on SUCCESS the fields of *r (status and reason are left to the caller: the return value and
+// r->reason). keep receives the writer's analysis and plan data and the reader's lowering (valid on
+// SUCCESS), for imd_perf_predict_to_pack. One K-alignment snapshot `sel` for all. May throw
+// std::bad_alloc.
+struct OutputPackPlan {
+  Analysis an;
+  ExecPlan e;
+  PackLowered pl;
+};
+IMD_HOST_INTERNAL imd_status_t output_pack_query(const imd_tensor_t* A, const imd_tensor_t* B,
+                                                 const imd_tensor_t* C, const imd_options_t* options,
+                                                 const imd_packing_t* packing,
+                                                 const imd_pack_desc_t& reader, const KAlignSel& sel,
+                                                 imd_output_pack_t* r, OutputPackPlan* keep);
 
 // sizeof(K4Plan) and of one std::map entry of its store-mod / add-mod kernel parameter
 // maps, for this build (gemm_k4.cu static_asserts these against the real types).

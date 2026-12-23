@@ -177,6 +177,7 @@ power.alu_pj = 0
 power.byte_pj = 0
 power.gamma = 2
 warm.l2_bytes = 0
+dram.stream_bytes_per_s = 3.886e+12
 warm.l2byte = 0
 rank.tie_ratio = 1.0590624496685184
 # Prediction bands (§6c.1): lo hi quantiles of measured / predicted on the hold-out set
@@ -197,3 +198,17 @@ band.direct = 0.5 2
 band.beta = 0.5 2
 band.call = 1 1
 band.sm90 = 0.868 1.253
+# imd_contract_to_pack (§6c.13): K6P, K6 and K6X in ns per call, row or element.
+to_pack.k6p_launch = 26300
+to_pack.k6p_row = 0.458
+to_pack.k6p_elem = 0.000146
+to_pack.k6_row = 8.25
+to_pack.k6_p = 2.86
+to_pack.k6_byte = 0.046
+to_pack.k6_word = 0.011
+to_pack.k6_shift = 0.0123
+to_pack.k6_hit = 0.01
+to_pack.k6_block = 2.29
+to_pack.k6x_launch = 5310
+to_pack.k6x_row = 1.85
+to_pack.k6x_marked = 0.091

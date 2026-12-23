@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "immerdink/immerdink_experimental.h"   /* CUDA-free too, and valid C */
 #include "immerdink/immerdink_host.h"
 
 /* libimmerdink_host's test-only K-alignment hook (DESIGN v1.13 §4b.5; not in a header). */
@@ -293,6 +294,81 @@ int main(void) {
     CHECK(imd_pack_layout(&d, &pl) == IMD_STATUS_SUCCESS);
     CHECK(pl.format == IMD_PACK_FORMAT_A64 && pl.k_hat == 1024 && pl.res.offset == 512 &&
           pl.res.bytes == 29696 && pl.pack_bytes == 30208);
+    { /* §6b.12: the size rules of the piece structs (host API 25) */
+      const int64_t start[1] = {0}, stride[1] = {-2};
+      struct {
+        imd_piece_t p;
+        uint64_t later;
+      } in;
+      struct {
+        imd_piece_layout_t l;
+        uint64_t later;
+      } out;
+      CHECK(IMD_HOST_API_VERSION >= 25 && sizeof(imd_piece_t) == 32 && sizeof(imd_piece_layout_t) == 40);
+      memset(&in, 0, sizeof in);
+      memset(&out, 0xA5, sizeof out);
+      in.p.struct_size = sizeof in, in.p.rank = 1;
+      in.p.start = start, in.p.extent = ex, in.p.stride = stride;
+      out.l.struct_size = sizeof out; /* a later caller: the fields this library knows, no more */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_SUCCESS);
+      CHECK(out.l.status == 0 && out.l.reason == IMD_PIECE_OK && out.l.mode == -1 && out.l.first_row == 0 &&
+            out.l.rows == 1 && out.l.ws_bytes == pl.pack_ws_bytes && out.later == 0xA5A5A5A5A5A5A5A5u);
+      in.later = 1; /* a field this library does not know is set */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_NOT_SUPPORTED &&
+            out.l.reason == IMD_PIECE_INVALID && out.l.rows == 0);
+      in.p.struct_size = sizeof in.p; /* not part of the struct */
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_SUCCESS);
+      in.p.struct_size = sizeof in.p - 1;
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      in.p.struct_size = sizeof in.p;
+      CHECK(imd_pack_piece_layout(&d, NULL, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_pack_piece_layout(NULL, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      CHECK(imd_pack_piece_layout(&d, &in.p, NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+      out.l.struct_size = sizeof out.l - 1, out.l.rows = 7;
+      CHECK(imd_pack_piece_layout(&d, &in.p, &out.l, NULL, NULL) == IMD_STATUS_INVALID_VALUE && out.l.rows == 7);
+    }
+  }
+  { /* §6j (host API 26): imd_output_pack_layout on the §4a example at N = 8: 51 reader rows of 33
+     * (K = j). Writer 28160 (W 19584 at 8448), wg 4 at 28032 (W's gap), tv 2016 at 28160, tg 144
+     * at 30208, tm 51 at 30464, ts at 30720: 30976 (spec/params.py cert_workspace, §6j part). */
+    const int32_t kj[1] = {2};
+    imd_options_t o8 = opt;
+    imd_pack_desc_t rd;
+    imd_pack_layout_t rl;
+    struct {
+      imd_output_pack_t o;
+      uint64_t later;
+    } op;
+    o8.num_moduli = 8;
+    memset(&rd, 0, sizeof rd);
+    rd.struct_size = sizeof rd, rd.num_moduli = 8, rd.rounding = IMD_RN;
+    rd.order = IMD_PACK_ORDER_AUTO, rd.tensor = &C, rd.num_contracted = 1, rd.contracted = kj;
+    memset(&rl, 0, sizeof rl);
+    rl.struct_size = sizeof rl;
+    CHECK(imd_pack_layout(&rd, &rl) == IMD_STATUS_SUCCESS);
+    CHECK(sizeof(imd_output_pack_t) == 56 && offsetof(imd_output_pack_t, load) == 48 &&
+          IMD_HOST_API_VERSION >= 27);
+    memset(&op, 0xA5, sizeof op);
+    op.o.struct_size = sizeof op; /* a later caller: the fields this library knows, no more */
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_SUCCESS);
+    CHECK(op.o.status == 0 && op.o.reason == IMD_OUTPUT_PACK_OK && op.o.ws_bytes == 30976 &&
+          op.o.pack_bytes == rl.pack_bytes && op.o.rows == 51 && op.o.row_length == 33 &&
+          op.o.kernel_launches > 0 && op.later == 0xA5A5A5A5A5A5A5A5u);
+    /* host API 27: K = j, the writer's fastest output mode, of 33 (not a multiple of 4): the
+     * shifted load, with the group records */
+    CHECK(op.o.load == IMD_OUTPUT_PACK_LOAD_SHIFT && op.o.records == 1);
+    op.o.struct_size = 48, op.o.load = -7, op.o.records = -9; /* an API-26 caller: 48 bytes */
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_SUCCESS &&
+          op.o.ws_bytes == 30976 && op.o.load == -7 && op.o.records == -9);
+    op.o.struct_size = sizeof op;
+    CHECK(imd_output_pack_layout(&A, &B, &C, &opt, NULL, &rd, &op.o) == IMD_STATUS_NOT_SUPPORTED &&
+          op.o.reason == IMD_OUTPUT_PACK_MODULI && op.o.ws_bytes == 0); /* N = 9 */
+    op.o.struct_size = 47, op.o.rows = 7;
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, &op.o) == IMD_STATUS_INVALID_VALUE &&
+          op.o.rows == 7);
+    op.o.struct_size = sizeof op.o;
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, NULL, &op.o) == IMD_STATUS_INVALID_VALUE);
+    CHECK(imd_output_pack_layout(&A, &B, &C, &o8, NULL, &rd, NULL) == IMD_STATUS_INVALID_VALUE);
   }
   /* The test hook forces A (16 or 64; 0 = AUTO; anything else: 1, nothing changed). */
   CHECK(imd_test_set_k_align(32) == 1 && imd_test_set_k_align(64) == 0);
@@ -399,7 +475,8 @@ int main(void) {
     CHECK(reg[IMD_REGION_SA].bytes == 0 && reg[IMD_REGION_FA].bytes == 0 &&
           reg[IMD_REGION_RA].bytes == 0 && reg[IMD_REGION_SB].offset == 0 &&
           reg[IMD_REGION_W].offset == 6144);
-    /* the packed plan: no pack launches for A in the 4 later groups (KF packs B only) */
+    /* the packed plan: no pack launches for A in the 4 later groups (KF packs B only), and one
+     * launch after K5 (k5_nan, DESIGN §6b.12) */
     imd_lowering_t lp, lu;
     memset(&lp, 0, sizeof lp);
     memset(&lu, 0, sizeof lu);
@@ -407,10 +484,10 @@ int main(void) {
     CHECK(imd_lowering(&A, &B, &C, &opt, &lu) == IMD_STATUS_SUCCESS && lu.packed == 0);
     CHECK(imd_lowering_packed(&A, &B, &C, &opt, &pkA, &lp) == IMD_STATUS_SUCCESS);
     CHECK(lp.packed == 1 && lp.pack_mismatch == 0 && lp.workspace_bytes == 28416 && lp.fused == 1);
-    CHECK(lp.kernel_launches == lu.kernel_launches - 4 && lp.plan_host_bytes > lu.plan_host_bytes);
+    CHECK(lp.kernel_launches == lu.kernel_launches - 4 + 1 && lp.plan_host_bytes > lu.plan_host_bytes);
     CHECK(imd_lowering_packed(&A, &B, &C, &opt, &pkAB, &lp) == IMD_STATUS_SUCCESS);
     CHECK(lp.packed == 3 && lp.fused == 0 && lp.fused_large == 0 &&
-          lp.kernel_launches == 1 + lp.gemm_launches + 1); /* K0, K4, K5 */
+          lp.kernel_launches == 1 + lp.gemm_launches + 2); /* K0, K4, K5, k5_nan */
     /* PACK_MISMATCH reasons: N, rounding (the summary stays valid, lowered = 1) */
     {
       imd_pack_desc_t bad = pa;
@@ -438,13 +515,19 @@ int main(void) {
      * prefixes are unchanged); v11: imd_perf_calib_t 3680 (energy_byte_f_pj at 3672); v12:
      * 3688 (pack_l2_hit_bytes at 3680); v13 (DESIGN v1.18 §6c.8): 3744, seven doubles from
      * clock_boost_mhz at 3688 to pack_l2_planes at 3736 */
-    /* v16 (DESIGN §6i.5): 3760, peak_fp64_tc_flops_per_s at 3744, hw_family at 3752 */
-    CHECK(offsetof(imd_perf_calib_t, kernels) == 3760 && offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
+    /* v16 (DESIGN §6i.5): 3760, peak_fp64_tc_flops_per_s at 3744, hw_family at 3752; v27 (DESIGN
+     * §6c.13): 3888, to_pack[16] at 3760; v28 (§6c.1 "DRAM floor"): 3904, dram_stream_bytes_per_s
+     * at 3888, dram_gather_ratio at 3896 */
+    CHECK(offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
           offsetof(imd_perf_calib_t, hw_family) == 3752);
-    /* v30 (DESIGN §6c.12, §6c.14): 3880, kernels, cc_major, cc_minor, source at 3760..3772, library at
-     * 3776, scope at 3824, l2_physical_bytes at 3872 */
-    CHECK(sizeof(imd_perf_calib_t) == 3880 && offsetof(imd_perf_calib_t, source) == 3772 && offsetof(imd_perf_calib_t, l2_physical_bytes) == 3872 &&
-          offsetof(imd_perf_calib_t, library) == 3776 && offsetof(imd_perf_calib_t, scope) == 3824 &&
+    CHECK(offsetof(imd_perf_calib_t, kernels) == 3904 && offsetof(imd_perf_calib_t, dram_stream_bytes_per_s) == 3888 &&
+          offsetof(imd_perf_calib_t, dram_gather_ratio) == 3896 && IMD_HOST_API_VERSION >= 28);
+    CHECK(offsetof(imd_perf_calib_t, to_pack) == 3760 &&
+          IMD_PERF_TO_PACK_CAPACITY == 16 && IMD_PERF_TO_PACK_COUNT == 13);
+    /* v30 (DESIGN §6c.12, §6c.14): 4024, kernels, cc_major, cc_minor, source at 3904..3916, library at
+     * 3920, scope at 3968, l2_physical_bytes at 4016 */
+    CHECK(sizeof(imd_perf_calib_t) == 4024 && offsetof(imd_perf_calib_t, source) == 3916 && offsetof(imd_perf_calib_t, l2_physical_bytes) == 4016 &&
+          offsetof(imd_perf_calib_t, library) == 3920 && offsetof(imd_perf_calib_t, scope) == 3968 &&
           IMD_HOST_API_VERSION >= 30);
     CHECK(offsetof(imd_perf_calib_t, energy_byte_f_pj) == 3672 &&
           offsetof(imd_perf_calib_t, pack_l2_hit_bytes) == 3680 && IMD_HOST_API_VERSION >= 13);
@@ -892,6 +975,23 @@ int main(void) {
       }
       CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
       CHECK(imd_perf_marks(NULL, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+      /* host API 29 (issue 109): compute capability 10.0 takes the predicted B200 table: the encode form alone */
+      CHECK(IMD_PERF_MARK_PREDICTED == 32 && IMD_HOST_API_VERSION >= 29);
+      card.cc_major = 10, card.sm_count = 148;
+      strcpy(card.name, "NVIDIA B200");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
+            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_PREDICTED) && strcmp(hc.gpu, "NVIDIA B200") == 0 &&
+            hc.sm_count == 148 && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] == 0 &&
+            hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 2] > 0);
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS &&
+            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_PREDICTED));
+      card.cc_minor = 3;  /* B300: no table of its own */
+      strcpy(card.name, "NVIDIA B300");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_OTHER_CARD &&
+            strcmp(hc.gpu, "NVIDIA GeForce RTX 4090") == 0);
+      card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
+      strcpy(card.name, "NVIDIA H200");
+      CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
       CHECK(imd_perf_marks(NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
       CHECK(imd_perf_calib_for_device(NULL, &hc, &mk) == IMD_STATUS_INVALID_VALUE &&
             imd_perf_calib_for_device(&card, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
@@ -975,6 +1075,14 @@ int main(void) {
     CHECK(imd_perf_param_name(IMD_PERF_CLASS_K4_128x256, 2) == NULL);
     CHECK(strcmp(imd_perf_phase_name(IMD_PERF_PHASE_PACK_B), "K3 pack B") == 0);
     CHECK(imd_perf_phase_name(IMD_PERF_PHASE_COUNT) == NULL && imd_perf_class_name(-1) == NULL);
+    /* v27 (DESIGN §6c.13): the to_pack phases, class and keys */
+    CHECK(IMD_PERF_PHASE_COUNT == 19 && strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6P), "K6 prep") == 0 &&
+          strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6), "K6") == 0 &&
+          strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6X), "K6X") == 0);
+    CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_TO_PACK), "to_pack") == 0 &&
+          strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6_SHIFT), "k6_shift") == 0 &&
+          strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6X_MARKED), "k6x_marked") == 0 &&
+          imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_COUNT) == NULL);
 
     /* predict: KF, the later groups' packs, K4, K5, the call term */
     static imd_perf_t pr;
@@ -1085,6 +1193,18 @@ int main(void) {
     CHECK(pr.num_phases == 3 && pr.phase[0].phase == IMD_PERF_PHASE_PACK_PREP &&
           pr.phase[1].phase == IMD_PERF_PHASE_PACK_KL && pr.pack_bytes == pl.pack_bytes &&
           pr.pack_ws_bytes == pl.pack_ws_bytes && pr.time_s > 0);
+    /* predict_pack_piece: the whole tensor as one piece, and begin (no piece) */
+    {
+      const double whole = pr.phase[1].time_s;
+      int64_t zero[8] = {0};
+      const imd_piece_t pc = {sizeof pc, pa2.tensor->rank, zero, pa2.tensor->extent, pa2.tensor->stride};
+      CHECK(imd_perf_predict_pack_piece(&pa2, &pc, NULL, NULL, &pr) == IMD_STATUS_SUCCESS);
+      CHECK(pr.num_phases == 3 && pr.phase[1].time_s == whole && pr.pack_ws_bytes == pl.pack_ws_bytes);
+      CHECK(imd_perf_predict_pack_piece(&pa2, NULL, NULL, NULL, &pr) == IMD_STATUS_SUCCESS);
+      CHECK(pr.num_phases == 2 && pr.phase[0].phase == IMD_PERF_PHASE_PACK_PREP && pr.pack_ws_bytes == 0);
+      CHECK(imd_perf_predict_pack_piece(NULL, &pc, NULL, NULL, &pr) == IMD_STATUS_INVALID_VALUE &&
+            imd_perf_predict_pack_piece(&pa2, &pc, NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+    }
 
     /* rank: N = 9, every g, both vec modes, A packed or not: 36 candidates, all SUCCESS */
     const int32_t Ns[1] = {9};

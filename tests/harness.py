@@ -68,6 +68,17 @@ class Operand(C.Structure):
 ORDER_AUTO, ORDER_GIVEN = 0, 1
 
 
+class Piece(C.Structure):
+    """imd_piece_t (DESIGN §6b.12)."""
+    _fields_ = [("struct_size", C.c_uint32), ("rank", C.c_int32), ("start", C.POINTER(C.c_int64)),
+                ("extent", C.POINTER(C.c_int64)), ("stride", C.POINTER(C.c_int64))]
+
+
+def make_piece(start, extent, stride):
+    V = C.c_int64 * max(len(extent), 1)
+    return Piece(C.sizeof(Piece), len(extent), V(*start), V(*extent), V(*stride))
+
+
 def make_pack_desc(od):
     """An imd_pack_desc_t of an oracle.PackDesc (arrays kept alive on the struct)."""
     t = make_tensor(od.tensor.extent, od.tensor.stride, od.tensor.label)
@@ -125,7 +136,11 @@ class Library:
                                           C.c_size_t, C.c_void_p]
         L.imd_workspace_size_packed.argtypes = [C.POINTER(Tensor)] * 3 + \
             [C.POINTER(Options), C.c_void_p, C.POINTER(C.c_size_t)]
+        L.imd_pack_begin.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p]
+        L.imd_pack_piece.argtypes = [C.c_void_p, C.POINTER(Piece), C.c_void_p, C.c_void_p, C.c_size_t,
+                                     C.c_void_p, C.c_size_t, C.c_void_p]
         for f in ("imd_pack_create", "imd_pack_destroy", "imd_pack_bytes", "imd_pack",
+                  "imd_pack_begin", "imd_pack_piece",
                   "imd_plan_create_packed", "imd_contract_packed", "imd_workspace_size_packed"):
             getattr(L, f).restype = C.c_int
         self._handle = None
@@ -224,16 +239,16 @@ class Library:
                 raise RuntimeError("IMD_TEST_K5_CRT is set but the library has no test hooks (imd_test_set_k5_crt)")
             if self.lib.imd_test_set_k5_crt(int(env_crt)) != 0 or self.lib.imd_test_get_k5_crt() != int(env_crt):
                 raise RuntimeError(f"IMD_TEST_K5_CRT={env_crt}: the library did not take that CRT variant")
-        # Issue 22: IMD_TEST_K4=mma|wgmma|auto runs the whole process with the K4 backend forced (wgmma: every legal launch, the profitability
+        # Issue 22 / 109: IMD_TEST_K4=mma|wgmma|tcgen05|auto runs the whole process with the K4 backend forced (wgmma: every legal launch, the profitability
         # floor lifted) instead of the device class's rule. On a device or build without the backend a forced wgmma is mma.sync (the plan
         # reports it: plan_k4_backend); the override itself must read back, or the run fails.
         env_k4 = os.environ.get("IMD_TEST_K4")
         if env_k4 not in (None, ""):
             if not self.has_test_hooks:
                 raise RuntimeError("IMD_TEST_K4 is set but the library has no test hooks (imd_test_set_k4_backend)")
-            want = {"auto": -1, "mma": 0, "wgmma": 1}.get(env_k4)
+            want = {"auto": -1, "mma": 0, "wgmma": 1, "tcgen05": 3}.get(env_k4)
             if want is None:
-                raise RuntimeError(f"IMD_TEST_K4={env_k4}: expected mma, wgmma or auto")
+                raise RuntimeError(f"IMD_TEST_K4={env_k4}: expected mma, wgmma, tcgen05 or auto")
             if self.lib.imd_test_set_k4_backend(want) != 0 or self.lib.imd_test_get_k4_backend() != want:
                 raise RuntimeError(f"IMD_TEST_K4={env_k4}: the library did not take that backend")
         self.shim = None
@@ -537,6 +552,14 @@ class Library:
 
     def pack(self, pack, X, packed, packed_bytes, ws, ws_bytes, stream=None):
         return STATUS[self.lib.imd_pack(pack, X, packed, packed_bytes, ws, ws_bytes, stream)]
+
+    def pack_begin(self, pack, packed, packed_bytes, stream=None):
+        return STATUS[self.lib.imd_pack_begin(pack, packed, packed_bytes, stream)]
+
+    def pack_piece(self, pack, piece, X, packed, packed_bytes, ws, ws_bytes, stream=None):
+        """piece: make_piece(...) or None."""
+        return STATUS[self.lib.imd_pack_piece(pack, C.byref(piece) if piece is not None else None, X,
+                                              packed, packed_bytes, ws, ws_bytes, stream)]
 
     def plan_create_packed(self, A, B, Cc, N, packA, packB, g=0, rounding=RN, mode=EMULATE,
                            vec=VEC_GENERATE, k4_tune=0):

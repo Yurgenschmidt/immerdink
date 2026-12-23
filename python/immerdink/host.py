@@ -34,11 +34,12 @@ from dataclasses import dataclass, replace
 
 __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "workspace_size",
            "workspace_layout", "plan_bytes", "lowering", "g_tradeoff", "PackSpec", "pack_layout",
+           "PieceLayout", "pack_piece_layout",
            "pack_desc_for", "REGIONS", "STATUS", "PACK_MISMATCH", "Calibration", "predict",
-           "predict_pack", "rank", "param_names", "PERF_CLASSES", "PERF_PHASES", "Accuracy",
+           "predict_pack", "predict_pack_begin", "predict_pack_piece", "rank", "param_names", "PERF_CLASSES", "PERF_PHASES", "Accuracy",
            "ErrEstimate", "err_estimate", "min_moduli", "ERR_METRICS", "ERR_BASES",
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
-           "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "PERF_SOURCES", "PERF_SKIPS", "perf_kernels_id", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
+           "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "PERF_SOURCES", "PERF_SKIPS", "perf_kernels_id", "predict_to_pack", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
 
 API_VERSION = 30  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
                   # 16 changed imd_options_t's layout, DESIGN §6i.5)
@@ -64,10 +65,18 @@ PERF_CLASSES = ["k0", "kf", "kl", "pack", "k4_128x256", "k4_128x128", "k4_64x128
 # Host API 17 (DESIGN §6c.11): the optional class of the H100 / H200 kernels, past the classes every
 # calibration has (14 is kept for FP32), its index and its keys; IMD_PERF_MARK_* bits
 PERF_CLASS_SM90, _SM90 = 15, "sm90"
-_PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90}
+# Host API 27 (DESIGN §6c.13): the class of imd_contract_to_pack's phases (no param slots, no band;
+# its rates are imd_perf_calib_t.to_pack, keys to_pack.<name>, by IMD_PERF_TO_PACK_* index)
+PERF_CLASS_TO_PACK, _TO_PACK = 16, "to_pack"
+PERF_TO_PACK_KEYS = ("k6p_launch", "k6p_row", "k6p_elem", "k6_row", "k6_p", "k6_byte", "k6_word",
+                     "k6_shift", "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked")
+_PERF_TO_PACK_CAPACITY = 16
+_PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90,
+                     PERF_CLASS_TO_PACK: _TO_PACK}
 PERF_SM90_PARAMS = ("wave", "wave_k", "slot", "slot_mod", "reread")  # its sixth slot is warm.kl_drop's
 PERF_MARKS = {"APPROXIMATE": 1, "OTHER_CARD": 2, "OTHER_KERNELS": 4, "NOT_MEASURED": 8,
-              "USER_TABLE": 16}  # host API 30 (DESIGN §6c.12)
+              "USER_TABLE": 16,  # host API 30 (DESIGN §6c.12)
+              "PREDICTED": 32}  # PREDICTED: host API 29 (issue 109)
 # Host API 30 (DESIGN §6c.12): where the table of Calibration.for_device_ex came from, and why
 # a file of the user directory was not chosen.
 PERF_SOURCES = {1: "USER", 2: "SHIPPED_CARD", 3: "DEFAULT"}
@@ -75,7 +84,8 @@ PERF_SKIPS = {1: "UNREADABLE", 2: "INVALID", 3: "NO_KEYS", 4: "OTHER_CARD", 5: "
               6: "SCOPE", 7: "SUPERSEDED"}
 PERF_PHASES = ["K0 vec", "KF fused", "KL A", "KL B", "K2 pack A", "K3 pack B", "K4 gemm",
                "K5 crt", "DIRECT", "K5 beta-only", "call", "pack prep", "pack KL",
-               "HWGEMM pack A", "HWGEMM pack B", "HWGEMM gemm"]  # v16
+               "HWGEMM pack A", "HWGEMM pack B", "HWGEMM gemm",  # v16
+               "K6 prep", "K6", "K6X"]  # v27 (§6c.13): imd_perf_predict_to_pack
 _PERF_MAX_PARAMS, _PERF_PARAM_CAPACITY, _PERF_MAX_PHASES = 6, 96, 16
 _PERF_PARAM_KL_DROP_SLOT = _PERF_PARAM_CAPACITY - 1  # IMD_PERF_PARAM_KL_DROP_SLOT (v1.19, 95)
 _PERF_BETA_NONZERO, _PERF_ALPHA_ZERO = 1, 2
@@ -201,6 +211,17 @@ class _PackLayout(C.Structure):
                 ("key_digest", C.c_uint64)]
 
 
+class _Piece(C.Structure):
+    _fields_ = [("struct_size", C.c_uint32), ("rank", C.c_int32), ("start", C.POINTER(C.c_int64)),
+                ("extent", C.POINTER(C.c_int64)), ("stride", C.POINTER(C.c_int64))]
+
+
+class _PieceLayout(C.Structure):
+    _fields_ = [("struct_size", C.c_uint32), ("status", C.c_int32), ("reason", C.c_int32),
+                ("mode", C.c_int32), ("first_row", C.c_int64), ("rows", C.c_int64),
+                ("ws_bytes", C.c_uint64)]
+
+
 class _Packing(C.Structure):
     _fields_ = [("A", C.POINTER(_PackDesc)), ("B", C.POINTER(_PackDesc))]
 
@@ -234,6 +255,10 @@ class _PerfCalib(C.Structure):
                 # v16 (DESIGN §6i.5)
                 ("peak_fp64_tc_flops_per_s", C.c_double), ("hw_family", C.c_int32),
                 ("reserved16", C.c_int32),
+                # v27 (DESIGN §6c.13)
+                ("to_pack", C.c_double * _PERF_TO_PACK_CAPACITY),
+                # v28 (DESIGN §6c.1 "DRAM floor")
+                ("dram_stream_bytes_per_s", C.c_double), ("dram_gather_ratio", C.c_double),
                 # v30 (DESIGN §6c.12): time tables made by users
                 ("kernels", C.c_int32), ("cc_major", C.c_int32), ("cc_minor", C.c_int32),
                 ("source", C.c_int32), ("library", C.c_char * 48), ("scope", C.c_char * 48),
@@ -344,8 +369,9 @@ assert C.sizeof(_Lowering) == 200  # version 7 (issue 18; v6 = 192, DESIGN v1.13
 assert _Lowering.k_align.offset == 184 and _Lowering.table_id.offset == 192
 assert C.sizeof(_Options) == 48  # host API 16
 assert C.sizeof(_PackDesc) == 72 and C.sizeof(_PackLayout) == 136
-assert C.sizeof(_PerfCalib) == 3880 and _PerfCalib.kernels.offset == 3760 and \
-    _PerfCalib.library.offset == 3776 and _PerfCalib.hw_family.offset == 3752 and _PerfCalib.energy_byte_f_pj.offset == 3672 and \
+assert C.sizeof(_Piece) == 32 and C.sizeof(_PieceLayout) == 40
+assert C.sizeof(_PerfCalib) == 4024 and _PerfCalib.kernels.offset == 3904 and \
+    _PerfCalib.library.offset == 3920 and _PerfCalib.l2_physical_bytes.offset == 4016 and _PerfCalib.dram_stream_bytes_per_s.offset == 3888 and _PerfCalib.to_pack.offset == 3760 and _PerfCalib.hw_family.offset == 3752 and _PerfCalib.energy_byte_f_pj.offset == 3672 and \
     _PerfCalib.pack_l2_hit_bytes.offset == 3680 and _PerfCalib.clock_boost_mhz.offset == 3688 and \
     _PerfCalib.pack_l2_planes.offset == 3736 and C.sizeof(_PerfPhase) == 96 and C.sizeof(_Perf) == 2008 and _Perf.floor_s.offset == 2000
 assert C.sizeof(_RankRequest) == 120 and C.sizeof(_Candidate) == 232
@@ -403,6 +429,9 @@ class HostLibrary:
             "imd_match_name": (C.c_char_p, [C.c_int32]),
             # v5 (DESIGN §6b): packed operands
             "imd_pack_layout": (C.c_int, [C.POINTER(_PackDesc), C.POINTER(_PackLayout)]),
+            "imd_pack_piece_layout": (C.c_int, [C.POINTER(_PackDesc), C.POINTER(_Piece),
+                                                C.POINTER(_PieceLayout), C.POINTER(C.c_int64),
+                                                C.POINTER(C.c_int64)]),
             "imd_pack_desc_for": (C.c_int, [T, T, T, O, C.c_int32, C.POINTER(_PackDesc),
                                             C.POINTER(C.c_int32), C.c_int32]),
             "imd_workspace_size_packed": (C.c_int, [T, T, T, O, C.POINTER(_Packing),
@@ -446,6 +475,9 @@ class HostLibrary:
                                            C.POINTER(_Perf)]),
             "imd_perf_predict_pack": (C.c_int, [C.POINTER(_PackDesc), C.POINTER(_PerfRequest),
                                                 C.POINTER(_PerfCalib), C.POINTER(_Perf)]),
+            "imd_perf_predict_pack_piece": (C.c_int, [C.POINTER(_PackDesc), C.POINTER(_Piece),
+                                                      C.POINTER(_PerfRequest),
+                                                      C.POINTER(_PerfCalib), C.POINTER(_Perf)]),
             "imd_perf_rank": (C.c_int, [T, T, T, O, C.POINTER(_RankRequest),
                                         C.POINTER(_PerfCalib), C.POINTER(_Candidate), C.c_int32,
                                         C.POINTER(C.c_int32)]),
@@ -458,6 +490,12 @@ class HostLibrary:
         for name, (res, args) in sig.items():
             f = getattr(lib, name)
             f.restype, f.argtypes = res, args
+        # Host API 27 (DESIGN §6c.13), bound when the library has it (this wrapper needs 25)
+        if hasattr(lib, "imd_perf_predict_to_pack"):
+            f = lib.imd_perf_predict_to_pack
+            f.restype = C.c_int
+            f.argtypes = [T, T, T, O, C.POINTER(_Packing), C.POINTER(_PackDesc), C.POINTER(_PerfRequest),
+                          C.POINTER(_PerfCalib), C.POINTER(_Perf)]
         self.version = lib.imd_host_api_version()
         if self.version < API_VERSION:
             raise OSError(f"{path}: host API version {self.version} < {API_VERSION}")
@@ -814,6 +852,60 @@ def pack_layout(pack, *, lib=None):
                       r.pack_bytes, r.pack_ws_bytes, r.key_digest)
 
 
+PIECE_REASONS = ("OK", "INVALID", "CUTS_K", "NOT_A_RUN", "PACK")
+
+
+@dataclass(frozen=True)
+class PieceLayout:
+    """imd_piece_layout_t (DESIGN §6b.12): the rows of the pack that a piece fills and the workspace
+    of imd_pack_piece; for a refused piece the reason, a mode of X that must be complete, and the
+    smallest legal piece around the request."""
+    status: str
+    reason: str            # PIECE_REASONS
+    mode: int              # -1 unless CUTS_K / NOT_A_RUN
+    first_row: int
+    rows: int
+    ws_bytes: int
+    legal_start: tuple = None   # CUTS_K / NOT_A_RUN only
+    legal_extent: tuple = None
+
+
+class _PieceArg:
+    """imd_piece_t of a box; strides None: dense, the last mode fastest. Keeps its arrays alive."""
+
+    def __init__(self, start, extent, strides):
+        n = len(extent)
+        if strides is None:
+            strides, acc = [0] * n, 1
+            for d in reversed(range(n)):
+                strides[d], acc = acc, acc * max(int(extent[d]), 1)
+        if not len(start) == n == len(strides):
+            raise ValueError("start, extent and strides need one entry per mode of X")
+        V = C.c_int64 * max(n, 1)
+        self.arrays = V(*start), V(*extent), V(*strides)
+        self.p = _Piece(C.sizeof(_Piece), n, *self.arrays)
+
+
+def pack_piece_layout(pack, start, extent, strides=None, *, lib=None):
+    """imd_pack_piece_layout: may the box [start, start + extent) of X (per mode) be packed as one
+    piece of the PackSpec? strides: those of the piece's own buffer (None: dense, the last mode
+    fastest). Raises ImmerdinkError for INVALID_VALUE; a refused piece is returned with .status
+    "NOT_SUPPORTED"."""
+    h = load(lib) if not isinstance(lib, HostLibrary) else lib
+    arg = _PackArg(pack)
+    pc, n = _PieceArg(start, extent, strides), len(extent)
+    V = C.c_int64 * max(n, 1)
+    ls, le = V(), V()
+    r = _PieceLayout()
+    r.struct_size = C.sizeof(_PieceLayout)
+    st = h.lib.imd_pack_piece_layout(C.byref(arg.d), C.byref(pc.p), C.byref(r), ls, le)
+    if st not in (0, 2):
+        raise ImmerdinkError(st, "imd_pack_piece_layout")
+    refused = PIECE_REASONS[r.reason] in ("CUTS_K", "NOT_A_RUN")
+    return PieceLayout(STATUS[st], PIECE_REASONS[r.reason], r.mode, r.first_row, r.rows, r.ws_bytes,
+                       tuple(ls[:n]) if refused else None, tuple(le[:n]) if refused else None)
+
+
 def pack_desc_for(spec, extents=None, *, strides=None, operand, N, g=0, rounding="RN",
                   mode="EMULATE", vec_mode="GENERATE", lib=None):
     """imd_pack_desc_for: the GIVEN PackSpec of the caller's operand (0 = A, 1 = B) with the
@@ -891,8 +983,10 @@ class Calibration:
     def for_device(cls, cc, sm_count, name, lib=None):
         """Host API 17: (calibration, marks), the shipped table for a card (imd_perf_calib_for_device,
         CUDA-free): for compute capability (9, 0) the H100 table if name is "NVIDIA H100 80GB HBM3",
-        else the H200 table; for (12, 0) the RTX PRO 6000 Blackwell table; any other card the default one. marks: a
-        frozenset of PERF_MARKS names ("APPROXIMATE", "OTHER_CARD", "OTHER_KERNELS")."""
+        else the H200 table; for (12, 0) the RTX PRO 6000 Blackwell table; for
+        (10, 0) the predicted B200 table (host API 29); any other card the default one. marks: a
+        frozenset of PERF_MARKS names ("APPROXIMATE", "OTHER_CARD", "OTHER_KERNELS",
+        "PREDICTED")."""
         h = load(lib) if not isinstance(lib, HostLibrary) else lib
         d = _DeviceClass(C.sizeof(_DeviceClass), int(cc[0]), int(cc[1]), int(sm_count), 0, 0, 0,
                          name.encode())
@@ -996,8 +1090,10 @@ class Calibration:
             out["hw_family"] = r.hw_family
         if r.peak_fp64_tc_flops_per_s != 0:
             out["peak_fp64_tc_flops_per_s"] = r.peak_fp64_tc_flops_per_s
-        if self.has_sm90:
+        if self.has_sm90_encode:
             out[f"{_SM90}.kernels"] = r.sm90_kernels
+        out.update(self.to_pack)  # v27 (§6c.13), optional: kept when a tool rewrites a file
+        out.update(self.dram)  # v28 (§6c.1 "DRAM floor"), optional
         if r.kernels != 0:  # v30 (§6c.12), optional: kept when a tool rewrites a file
             out["cc"] = f"{r.cc_major}.{r.cc_minor}"
             out["kernels"] = r.kernels
@@ -1010,9 +1106,29 @@ class Calibration:
         return out
 
     @property
+    def dram(self):
+        """Host API 28 (DESIGN §6c.1 "DRAM floor"): {"dram.<name>": value} of the keys present."""
+        r = self._raw
+        return {k: v for k, v in (("dram.stream_bytes_per_s", r.dram_stream_bytes_per_s),
+                                  ("dram.gather_ratio", r.dram_gather_ratio)) if v != 0}
+
+    @property
+    def to_pack(self):
+        """Host API 27 (DESIGN §6c.13): {"to_pack.<name>": value} of the keys present (ns)."""
+        r = self._raw
+        return {f"{_TO_PACK}.{n}": r.to_pack[i] for i, n in enumerate(PERF_TO_PACK_KEYS) if r.to_pack[i] != 0}
+
+    @property
     def has_sm90(self):
         """Host API 17: the calibration describes the H100 / H200 kernels (DESIGN §6c.11)."""
         return self._raw.param[PERF_CLASS_SM90 * _PERF_MAX_PARAMS + 1] > 0
+
+    @property
+    def has_sm90_encode(self):
+        """Host API 29: the calibration has the sm90 class's keys and prices KL with its encode form:
+        every H100 / H200 table, and a table with sm90.wave = sm90.wave_k = 0 (encode only: the
+        predicted B200 table, issue 109)."""
+        return self._raw.param[PERF_CLASS_SM90 * _PERF_MAX_PARAMS + 2] > 0
 
     @property
     def kernels(self):
@@ -1049,7 +1165,7 @@ class Calibration:
         out = {f"band.call_{n}": tuple(r.band_call[i]) for i, n in
                enumerate(("small", "mid", "large"))}
         out.update({f"band.{c}": tuple(r.band_class[i]) for i, c in enumerate(PERF_CLASSES)})
-        if self.has_sm90:
+        if self.has_sm90_encode:
             out[f"band.{_SM90}"] = tuple(r.band_class[PERF_CLASS_SM90])
         return out
 
@@ -1081,7 +1197,7 @@ class Calibration:
                 key = f"{PERF_CLASSES[cl]}.{name}"
                 if name is not None and (self._raw.format == 2 or key not in FORMAT2_PARAMS):
                     out[key] = self._raw.param[cl * _PERF_MAX_PARAMS + j]
-        if self.has_sm90:
+        if self.has_sm90_encode:
             for j, name in enumerate(PERF_SM90_PARAMS):
                 out[f"{_SM90}.{name}"] = self._raw.param[PERF_CLASS_SM90 * _PERF_MAX_PARAMS + j]
         return out
@@ -1346,6 +1462,29 @@ def predict(spec, extents=None, *, strides=None, N, g=0, rounding="RN", mode="EM
     return _prediction(r, st)
 
 
+def predict_to_pack(spec, extents=None, *, reader, strides=None, N, g=0, rounding="RN",
+                    mode="EMULATE", vec_mode="GENERATE", packing=None, regime="DEFAULT",
+                    cache="COLD", clock_mhz=0.0, calib=None, lib=None):
+    """Host API 27 (imd_perf_predict_to_pack, DESIGN §6c.13): the predicted imd_contract_to_pack
+    writing C as reader (a PackSpec of the reader's operand, e.g. from pack_desc_for). The
+    phases are imd_perf_predict's up to K4, then "K6 prep", "K6" and "K6X"; workspace_bytes is
+    imd_output_pack_layout's ws_bytes. A plan-time status is returned in .status (with zeros)."""
+    h, call = _prep(spec, extents, strides, N, g, rounding, mode, vec_mode, lib, packing)
+    if not hasattr(h.lib, "imd_perf_predict_to_pack"):
+        raise ImmerdinkError(STATUS.index("NOT_SUPPORTED"), "imd_perf_predict_to_pack (host API 27)")
+    rd = _PackArg(reader)
+    req = _PerfRequest(C.sizeof(_PerfRequest), 0, -1, 0, -1.0, PERF_REGIMES[regime],
+                       PERF_CACHES[cache], float(clock_mhz), None)
+    r = _Perf()
+    r.struct_size = C.sizeof(_Perf)
+    pk = C.byref(call.packing) if packing is not None else None
+    if calib is None:
+        h.check_shipped_calib()
+    st = h.lib.imd_perf_predict_to_pack(*call.args(), pk, C.byref(rd.d), C.byref(req),
+                                        _calib_arg(calib), C.byref(r))
+    return _prediction(r, st)
+
+
 def _marks(bits):
     return frozenset(n for n, b in PERF_MARKS.items() if bits & b)
 
@@ -1368,9 +1507,7 @@ def perf_marks(prediction=None, *, calib=None, lib=None):
     return _marks(m.value)
 
 
-def predict_pack(pack, *, eps_fraction=None, regime="DEFAULT", cache="COLD", clock_mhz=0.0,
-                 calib=None, lib=None):
-    """imd_perf_predict_pack: the predicted imd_pack of a PackSpec."""
+def _predict_pack(name, pack, args, eps_fraction, regime, cache, clock_mhz, calib, lib):
     h = load(lib) if not isinstance(lib, HostLibrary) else lib
     arg = _PackArg(pack)
     r = _Perf()
@@ -1379,8 +1516,30 @@ def predict_pack(pack, *, eps_fraction=None, regime="DEFAULT", cache="COLD", clo
                        PERF_REGIMES[regime], PERF_CACHES[cache], float(clock_mhz))
     if calib is None:
         h.check_shipped_calib()
-    st = h.lib.imd_perf_predict_pack(C.byref(arg.d), C.byref(req), _calib_arg(calib), C.byref(r))
+    st = getattr(h.lib, name)(C.byref(arg.d), *args, C.byref(req), _calib_arg(calib), C.byref(r))
     return _prediction(r, st)
+
+
+def predict_pack(pack, *, eps_fraction=None, regime="DEFAULT", cache="COLD", clock_mhz=0.0,
+                 calib=None, lib=None):
+    """imd_perf_predict_pack: the predicted imd_pack of a PackSpec."""
+    return _predict_pack("imd_perf_predict_pack", pack, (), eps_fraction, regime, cache, clock_mhz,
+                         calib, lib)
+
+
+def predict_pack_begin(pack, *, regime="DEFAULT", cache="COLD", clock_mhz=0.0, calib=None, lib=None):
+    """imd_perf_predict_pack_piece without a piece: the predicted imd_pack_begin of a PackSpec."""
+    return _predict_pack("imd_perf_predict_pack_piece", pack, (None,), None, regime, cache, clock_mhz,
+                         calib, lib)
+
+
+def predict_pack_piece(pack, start, extent, strides=None, *, regime="DEFAULT", cache="COLD",
+                       clock_mhz=0.0, calib=None, lib=None):
+    """imd_perf_predict_pack_piece: the predicted imd_pack_piece of the box [start, start + extent)
+    of X; strides as in pack_piece_layout. A refused piece has .status "NOT_SUPPORTED"."""
+    pc = _PieceArg(start, extent, strides)
+    return _predict_pack("imd_perf_predict_pack_piece", pack, (C.byref(pc.p),), None, regime, cache,
+                         clock_mhz, calib, lib)
 
 
 @dataclass(frozen=True)
