@@ -46,7 +46,7 @@ Ask for it in C with `imd_device_info(handle, &info)` and `imd_plan_info(plan, &
 | B200 (never run; no hardware, issue 109, [NOTES-B200.md](NOTES-B200.md)) | 10.0 | 148 (third-party figure; NVIDIA publishes none) | 126.5 MiB (third-party figure) | `recompiled` (expected) | `approximate` (`default`; expected) with `100-real` added to the release list | `mma.sync` (compiles 1:1 to `IMMA` for sm_100a, checked 2026-12-10; its B200 rate is unknown). A `tcgen05` K4 exists, off by default (`IMMERDINK_K4_TCGEN05`, and only when forced). Hopper's `wgmma` does not exist on sm_100a | `default`, with the sm_90 instruction sequences; time predictions from a derived table marked `PREDICTED` |
 | RTX 5090 (not measured; synthetic profile) | 12.0 | 170 | 96 MiB | not run | `approximate` (`default`; `arch` once an sm_120 row exists) | `mma.sync` | `default` |
 | A100, RTX 3090 and other sm_80 / sm_86 cards (not measured) | 8.x | varies | | `unsupported` (the default build's PTX is for architecture 89, which an older card cannot compile); `compatible` if sm_80 machine code is built (the release build), `recompiled` if PTX of architecture 80 is | `approximate` (`generation`: the sm89 row) | `mma.sync` | `generation` |
-| anything below compute capability 8.0 | | | | `unsupported` | `unsupported` | - | - |
+| anything below compute capability 8.0 (7.5: a test-only build exists for correctness tests, DESIGN 6h.7) | | | | `unsupported` | `unsupported` | - | - |
 
 "Release build" is `-DIMMERDINK_CUDA_ARCHS="80-real;89;90-real;100-real;120-real"`: machine code for each
 shipped architecture plus portable code of sm_89. Its build time and size are about three to four times

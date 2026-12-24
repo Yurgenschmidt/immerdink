@@ -1297,7 +1297,7 @@ typedef struct imd_device_class_s {
   int32_t sm_count;
   int32_t reserved;          /* 0                                                           */
   uint64_t l2_bytes;
-  uint64_t smem_optin_bytes; /* largest dynamic shared memory per block (informational)     */
+  uint64_t smem_optin_bytes; /* largest dynamic shared memory per block (limits the K4 tile) */
   char name[64];             /* NUL-terminated                                              */
 } imd_device_class_t;
 

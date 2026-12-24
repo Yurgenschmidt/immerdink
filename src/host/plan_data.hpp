@@ -96,6 +96,7 @@ struct ExecPlan {
   int64_t hw_slabs() const { return hw_slab > 0 && hw_slab < k ? (k + hw_slab - 1) / hw_slab : 1; }
 
   int sms = 0;                         // SM count of the device at plan creation (K1 grids)
+  int32_t smem_max = 0;                // the device's largest shared memory per block (K4's tile, DESIGN §6h.7; 0: not known). (In the padding after sms: sizeof(ExecPlan) is unchanged.)
   int64_t l2_bytes = 0;                // L2 bytes of the device at plan creation (K1 rows in flight, issue 21; 0: the reference 72 MiB)
   std::shared_ptr<const K4Plan> k4;    // kGemm only: every K4 launch shape's parameters
 

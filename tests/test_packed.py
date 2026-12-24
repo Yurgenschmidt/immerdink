@@ -250,7 +250,7 @@ def run_packed_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, 
             runs = [r for r in runs if r[0] == hz.VEC_GENERATE]
         elif full and lib.has_test_hooks and emulated:
             runs += [(hz.VEC_GENERATE, params.VEC_GENERATE, -1, c)
-                     for c in list(range(tc.K4_CONFIGS)) + ["tune"]]
+                     for c in cuda.k4_configs() + ["tune"]]
         pk_arg, keep = packing_arg(ods)
         for vec, pvec, fmode, k4 in runs:
             vname = f"{name} [{pvec}, fused {fmode}, K4 {k4}]"

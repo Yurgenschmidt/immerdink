@@ -67,7 +67,10 @@ int32_t k4_select(const ExecPlan& e, int32_t sms, int32_t table) {
     if (mul_sat(est, 1000) < mul_sat(base, 1000 - kK4Tables[table].margin_permille) && est < best_est)
       best = c, best_est = est;
   }
-  return best;
+  if (k4_fits(best, e.smem_max)) return best;
+  for (int32_t c = 0; c < kK4ConfigCount; ++c)
+    if (k4_fits(c, e.smem_max)) return c;
+  return best;  // none fits: k4_prepare refuses it
 }
 
 uint64_t k4_tune_bytes(const ExecPlan& e) {

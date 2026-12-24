@@ -10,6 +10,8 @@
 #                         env without nvcc, uses cmake/nvcc/g++/python3 from PATH (CC, CXX honoured)
 #   IMMERDINK_CUDA_ARCH   CMAKE_CUDA_ARCHITECTURES, e.g. 90 for H100 (default 89)
 #   IMMERDINK_K4_WGMMA    AUTO | ON | OFF: -DIMMERDINK_K4_WGMMA (the Hopper wgmma K4 backend, issue 22; default: the cache's, AUTO)
+#   IMMERDINK_SM75_TEST_BUILD  ON | OFF: -DIMMERDINK_SM75_TEST_BUILD (the sm_75 test build, DESIGN 6h.7; ON needs IMMERDINK_CUDA_ARCH=75-real
+#                         and its own IMMERDINK_BUILD_DIR; default: the cache's, OFF)
 #   IMMERDINK_JUNIT_DIR   also write ctest JUnit files there (cpu.xml, gpu.xml)
 #   IMMERDINK_RERUN_FAILED  1 (default): after failures, rerun them with full output and under
 #                         compute-sanitizer (tools/rerun_failed.sh); 0 skips that
@@ -96,6 +98,7 @@ arch="${IMMERDINK_CUDA_ARCH:-${CMAKE_CUDA_ARCHITECTURES:-}}"
 [ -n "${IMMERDINK_CUTLASS_DIR:-}" ] && cfg+=(-DIMMERDINK_CUTLASS_DIR="$IMMERDINK_CUTLASS_DIR")
 # issue 22: AUTO | ON | OFF of the Hopper wgmma K4 backend; a Hopper build says ON (AUTO can silently come out OFF), tests/test_k4_wgmma.py fails otherwise
 [ -n "${IMMERDINK_K4_WGMMA:-}" ] && cfg+=(-DIMMERDINK_K4_WGMMA="$IMMERDINK_K4_WGMMA")
+[ -n "${IMMERDINK_SM75_TEST_BUILD:-}" ] && cfg+=(-DIMMERDINK_SM75_TEST_BUILD="$IMMERDINK_SM75_TEST_BUILD")
 [ -n "${IMMERDINK_COMPUTE_SANITIZER:-}" ] && cfg+=(-DIMMERDINK_COMPUTE_SANITIZER="$IMMERDINK_COMPUTE_SANITIZER")
 
 cmake "${cfg[@]}"
@@ -126,7 +129,7 @@ gpu_lock="${IMMERDINK_GPU_LOCK:-$HOME/.cache/ehrenfest/gpu.lock}"
 # Without a caller's selection option: CPU-only tests never touch the GPU, so they run first
 # without the lock; only the GPU tests wait for it. With one (has_selection), the caller's
 # selection runs in ONE pass under the lock, so no GPU test ever runs unlocked.
-cpu_only='^(calib_strings_shipped|calib_strings_too_long|tools_test_sh_selftest|tools_memcap_loop_check|host_c_api|host_k_align|host_l2_knobs|host_seq_table|spec_fma_compat|spec_crt_f64|spec_crt_f64_ro|contract_occupancy_known|bench_membw_selftest|bench_k4_fit_selftest|bench_hw_fit_selftest|hwgemm_workspace|hwgemm_perf|host_python|host_devices|device_kernel_sites|host_perf|host_planner|host_accuracy|host_cuda_free|host_footprint_monotone|host_precision|c2_engine_selftest|sweep_disjoint_selftest|md2_time_selftest|campaign_[a-z_]+_selftest|workspace_vs_params|params_check|constants_header_current)$'
+cpu_only='^(calib_strings_shipped|calib_strings_too_long|tools_test_sh_selftest|tools_memcap_loop_check|host_c_api|host_k_align|host_l2_knobs|host_k4_smem|k4_archs_[a-z0-9_]+|host_seq_table|spec_fma_compat|spec_crt_f64|spec_crt_f64_ro|contract_occupancy_known|bench_membw_selftest|bench_k4_fit_selftest|bench_hw_fit_selftest|hwgemm_workspace|hwgemm_perf|host_python|host_devices|device_kernel_sites|host_perf|host_planner|host_accuracy|host_cuda_free|host_footprint_monotone|host_precision|c2_engine_selftest|sweep_disjoint_selftest|md2_time_selftest|campaign_[a-z_]+_selftest|workspace_vs_params|params_check|constants_header_current)$'
 rc=0
 # IMMERDINK_JUNIT_DIR: ctest also writes JUnit files there (one per pass), for the campaign analyzer.
 junit_cpu=(); junit_gpu=()

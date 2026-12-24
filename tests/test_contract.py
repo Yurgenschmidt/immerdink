@@ -288,7 +288,7 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, roundin
     if QUICK:
         fmodes = tuple(f for f in fmodes if f in (-1, 0, 3))
     # v1.5 (DESIGN §4 "K4 configurations"): k4 -1 is the plan-time rule; with the test hooks
-    # every emulated case also runs once in each K4 configuration (forced) and once with the
+    # every emulated case also runs once in each K4 configuration the device can (forced) and once with the
     # k4_tune plan option: all bit-exact vs the oracle and bit-identical to each other.
     runs = [(vec, pvec, fm, -1) for vec, pvec in ((hz.VEC_GENERATE, params.VEC_GENERATE),
                                                  (hz.VEC_RESIDENT, params.VEC_RESIDENT))
@@ -297,7 +297,7 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, TC, alpha, beta, N, g=0, roundin
         runs = [r for r in runs if r[0] == hz.VEC_GENERATE]
     elif lib.has_test_hooks and kind == "GEMM":
         runs += [(hz.VEC_GENERATE, params.VEC_GENERATE, -1, c)
-                 for c in list(range(K4_CONFIGS)) + ["tune"]]
+                 for c in cuda.k4_configs() + ["tune"]]
     # v1.13 §4b: the plan's K alignment (the policy's A for view.k; DIRECT etc.: no residue rows)
     A_plan = params.k_align_of(view.k)
     kh_plan = params.k_hat_of(view.k, A_plan)
@@ -931,13 +931,16 @@ def suite_api(lib, cuda, verbose):
     def mat(m, n, k):
         return (hz.make_tensor([m, k], [k, 1], [I, K]), hz.make_tensor([k, n], [n, 1], [K, J]),
                 hz.make_tensor([m, n], [n, 1], [I, J]))
+    cc_major = cuda.device_attr(75)   # cudaDevAttrComputeCapabilityMajor
     # RN acceptance (kappa >= T -> NOT_SUPPORTED) only when the emulated GEMM runs
     checks = [(mat(2, 2, 179 * 179), 2, hz.RN, hz.EMULATE, "SUCCESS"),
               (mat(2, 2, 179 * 179 + 1), 2, hz.RN, hz.EMULATE, "NOT_SUPPORTED"),
               (mat(2, 2, 179 * 179 + 1), 2, hz.TRUNC, hz.EMULATE, "SUCCESS"),
               (mat(2, 2, 179 * 179 + 1), 2, hz.RN, hz.DIRECT, "SUCCESS"),
               (mat(2**31, 1, 2), 9, hz.RN, hz.EMULATE, "INVALID_VALUE"),   # GemmCoord (row 5)
-              (mat(0, 1, 2), 9, hz.RN, hz.EMULATE, "SUCCESS")]
+              (mat(0, 1, 2), 9, hz.RN, hz.EMULATE, "SUCCESS"),
+              # native FP64 needs FP64 tensor cores (DESIGN §6h.7)
+              (mat(8, 8, 8), 9, hz.RN, hz.HWGEMM, "SUCCESS" if cc_major >= 8 else "NOT_SUPPORTED")]
     for (A, B, C), N, rnd, mode, want in checks:
         st, plan = lib.plan_create(A, B, C, N, 0, rnd, mode)
         if plan is not None:
@@ -946,14 +949,26 @@ def suite_api(lib, cuda, verbose):
             raise Fail(f"plan status {st}, expected {want}")
     if verbose:
         print(f"  ok  plan-time statuses ({len(checks)} cases)")
+    # DESIGN §6h.7: a forced K4 configuration is refused if and only if its tile does not fit the device
+    if lib.has_test_hooks:
+        configs = cuda.k4_configs()
+        for c in range(K4_CONFIGS):
+            lib.set_k4_config(c)
+            try:
+                st, plan = lib.plan_create(*mat(8, 8, 8), 9)
+            finally:
+                lib.set_k4_config(-1)
+            if plan is not None:
+                lib.plan_destroy(plan)
+            want = "SUCCESS" if c in configs else "NOT_SUPPORTED"
+            if st != want:
+                raise Fail(f"forced K4 configuration {c}: plan status {st}, expected {want}")
+        if verbose:
+            print(f"  ok  forced K4 configurations: {configs} run, the others are refused")
     # v1.16 §3.4.1: the pack kernels' occupancy per emitter word count W (2, 3). The model
     # keeps one row per kernel (the most constrained W); its features use the CTAs per SM, so
     # they must be equal for every W, and the reported row must be the most constrained one.
     names = {1: "kf16", 2: "kf4", 3: "kl8", 4: "kl4", 5: "pack"}   # IMD_PERF_KERNEL_*
-    major, dev = ct.c_int(), ct.c_int()
-    cuda.check(cuda.rt.cudaGetDevice(ct.byref(dev)), "cudaGetDevice")
-    cuda.check(cuda.rt.cudaDeviceGetAttribute(ct.byref(major), 75, dev), "compute capability major")
-    cc_major = major.value
     for kern, name in names.items():
         rows = {w: lib.kernel_occupancy_w(kern, w) for w in (0, 2, 3)}
         status, msg = oc.occupancy_verdict(name, rows, cc_major)

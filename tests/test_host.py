@@ -3245,12 +3245,14 @@ def suite_plan(args):
     n_plans, n_k4, n_tuned = 0, 0, 0
     path_of = {0: "NOOP", 1: "EMULATE", 2: "DIRECT"}  # imd::detail::Path order (k = 0: SCALE)
 
-    def plan_table(plan):
-        """The plan's table set (imd_plan_info table_id): issue 21's klstrided KL rule depends on it."""
+    def plan_info(plan):
+        """imd_plan_info: the plan's table set (issue 21's klstrided KL rule depends on it) and the K4 configurations its
+        device can run (from its compute capability and shared memory per block)."""
         raw = (C.c_uint8 * 168)()
         C.c_uint32.from_buffer(raw, 0).value = 168
         assert lib.lib.imd_plan_info(plan, raw) == 0
-        return C.c_int32.from_buffer(raw, 160).value
+        i32 = lambda off: C.c_int32.from_buffer(raw, off).value  # noqa: E731
+        return i32(160), harness.k4_configs((i32(12), i32(16)), C.c_uint64.from_buffer(raw, 40).value)
 
     def one(descs, opts, what, tune=0):
         nonlocal n_plans, n_k4, n_tuned
@@ -3278,10 +3280,13 @@ def suite_plan(args):
             _, ltot, lay = direct.layout(descs, co)
             _, pdev, phost = direct.plan_bytes(descs, co)
             # v1.5: the plan runs the rule's K4 configuration for its device's SM count (any
-            # configuration with k4_tune), and holds that configuration's parameters.
+            # configuration with k4_tune) if the device can (DESIGN §6h.7), and holds that
+            # configuration's parameters.
             _, low_s = direct.lowering(descs, co, sm_count=sms)
+            table, k4_configs = plan_info(plan)
             if path == 1 and k > 0:
-                ok = cfg == k4p_cfg and 0 <= cfg < 4 and (tune or cfg == low_s["k4_config"])
+                ok = cfg == k4p_cfg and cfg in k4_configs and \
+                    (tune or cfg == harness.k4_plan_config(low_s["k4_config"], k4_configs))
                 n_tuned += bool(tune and low_s["k4_tune_bytes"])
             else:
                 ok = cfg == k4p_cfg == -1
@@ -3295,7 +3300,7 @@ def suite_plan(args):
                        gemm_launches=launches, plan_device_bytes=dev, plan_host_bytes=hbytes,
                        fused=fused, kernel_launches=kernels, fused_large=fused_large)
             if path == 1 and k > 0:   # the device's table set and SM count (issue 21: the KL rule is per class and SM count)
-                low = direct.lowering(descs, co, sm_count=sms, table_id=plan_table(plan))[1]
+                low = direct.lowering(descs, co, sm_count=sms, table_id=table)[1]
             want = dict(low, dispatch=host.DISPATCH[low["dispatch"]])
             for key, val in got.items():
                 if val != want[key]:
@@ -3370,7 +3375,7 @@ def suite_plan(args):
                         _, ltot, lay = direct.layout_packed(descs, co, specs)
                         if path == 1 and k > 0:   # the device's table set and SM count (issue 21)
                             low = direct.lowering(descs, co, packing=specs, sm_count=v[36],
-                                                  table_id=plan_table(plan))[1]
+                                                  table_id=plan_info(plan)[0])[1]
                         got = dict(swapped=sw, m=m, n=n, k=k, b=b, n_hat=nh, k_hat=kh,
                                    workspace_bytes=total, gemm_launches=launches,
                                    plan_device_bytes=dev, plan_host_bytes=hbytes, fused=fused,

@@ -18,6 +18,10 @@
 #include "k4/k4_ops.hpp"
 #include "kernels/k4_gemm.cuh"
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 10 * IMD_ARCH_FLOOR
+#  error "K4's INT8 multiply needs sm_80 (CUTLASS compiles it to nothing below); for the sm_75 test library configure with -DIMMERDINK_SM75_TEST_BUILD=ON"
+#endif
+
 #ifdef IMD_K4_NOSAT_MMA
 // A2 benchmark only (-DIMD_K4_NOSAT_MMA): CUTLASS defines the sm80 int8 m16n8k32 MMA only
 // with .satfinite; this is the same instruction without it, to measure what the saturation
@@ -55,6 +59,9 @@ struct Mma<gemm::GemmShape<16, 8, 32>, 32, int8_t, layout::RowMajor, int8_t, lay
 };
 }  // namespace cutlass::arch
 #  define IMD_K4_OP cutlass::arch::OpMultiplyAdd
+#elif IMD_ARCH_FLOOR < 80
+#  include "k4/mma_m8n8k16.cuh"
+#  define IMD_K4_OP imd::kernels::SaturateM8n8k16
 #else
 #  define IMD_K4_OP cutlass::arch::OpMultiplyAddSaturate
 #endif
@@ -68,6 +75,7 @@ using Warp = cutlass::gemm::GemmShape<kCfg.warp_m, kCfg.warp_n, 64>;
 using G = imd::kernels::K4Gemm<TB, Warp, kCfg.stages, IMD_K4_OP>;
 using Params = typename G::Params;
 static_assert(G::kThreads == k4_threads(kCfg), "host/k4_config.hpp warp count");
+static_assert(G::kSmemBytes == k4_smem_bytes(kCfg), "host/k4_config.hpp shared memory");
 static_assert(sizeof(Params) <= kK4BlobBytes && alignof(Params) <= alignof(K4Blob),
               "K4Gemm::Params does not fit k4/k4_ops.hpp K4Blob");
 static_assert(std::is_trivially_copyable_v<Params>, "K4Blob holds Params by bytes");
