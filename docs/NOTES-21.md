@@ -64,7 +64,7 @@ They are now **5/9 and 8/9 of the device's L2** (`host/analysis.hpp` `k1_l2_fit_
 |---|---|---|---|
 | RTX 4090 | 72 MiB | 40.0 MiB | 64.0 MiB, exactly the old values (`test_l2_knobs`), so every 4090 launch is unchanged |
 | H100 | 50 MiB | 27.8 | 44.4 |
-| H200 | 50 MiB (the H100's die; not read from a card yet) | 27.8 | 44.4 |
+| H200 | 60 MiB (reported by the card) | 33.3 | 53.3 |
 | RTX PRO 6000 | 128 MiB | 71.1 | 113.8 |
 
 The change affects only the schedule of K1, never its result (S and γ are exact and order-independent), so output hashes are unchanged by construction. The 8/9 and 5/9

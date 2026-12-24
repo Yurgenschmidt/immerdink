@@ -490,7 +490,7 @@ class HostLibrary:
         for name, (res, args) in sig.items():
             f = getattr(lib, name)
             f.restype, f.argtypes = res, args
-        # Host API 27 (DESIGN §6c.13), bound when the library has it (this wrapper needs 25)
+        # Host API 27 (DESIGN §6c.13); an older library has no such function and is refused below
         if hasattr(lib, "imd_perf_predict_to_pack"):
             f = lib.imd_perf_predict_to_pack
             f.restype = C.c_int

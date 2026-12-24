@@ -2736,7 +2736,13 @@ def suite_perf_b200(cal):
         raise Fail("the B200 table must have the encode form alone")
     if host.perf_marks(calib=b200) != {"APPROXIMATE", "PREDICTED"}:
         raise Fail("perf_marks of the B200 table")
-    count += 5
+    # the DRAM floor (§6c.14): this bandwidth-bound call was predicted 1.7x faster than its bytes allow
+    ext = {"i": 21, "a": 978, "j": 21, "b": 978}
+    p = host.predict("ia,jb->iajb", ext, N=8, calib=b200)
+    want = (8 * 21**2 * 978**2 - 132644864) / 7.7e12  # A and B fit in the L2; C's excess at the peak rate
+    if abs(p.floor_s / want - 1) > 1e-12 or p.time_s != p.floor_s:
+        raise Fail(f"B200 DRAM floor {p.floor_s}, expected {want}; time {p.time_s}")
+    count += 6
     # the encode form alone: KL phases of class sm90, K4 of an mma.sync class, the reference table set's K4 rule
     h200, _ = host.Calibration.for_device((9, 0), 132, "NVIDIA H200")
     for spec, ext in (("ik,jk->ij", {"i": 4096, "j": 4096, "k": 4096}), ("ik,jk->ij", {"i": 2048, "j": 2048, "k": 32768}),

@@ -1228,7 +1228,8 @@ def user_table_keys(ok, gpu, sms, lib):
     """Host API 30 (DESIGN §6c.12): the keys of a table made by a user, from the records: cc
     (device_cc), kernels (this host library's number for that cc), library (the records'
     commit), scope full; the keys no sweep here fits (carried_keys), copied from the shipped table
-    of this very card; and "_peaks", that table's peaks ({} if there is none). Compute capability
+    of this very card; "_peaks", that table's peaks ({} if there is none); and "_to_pack_l2", the
+    effective L2 its to_pack.* rates were fitted with (0: none copied). Compute capability
     9.0: the fit makes the sm90 class (main)."""
     ccs = {int(r["device_cc"]) for r in ok if r.get("device_cc")}
     if len(ccs) != 1:
@@ -1254,7 +1255,8 @@ def user_table_keys(ok, gpu, sms, lib):
         print("user table: compute capability 10.0 is fitted with the plain kl.* encode form, not the sm90 "
               "form of the shipped predicted table; untested on a B200 (DESIGN §6c.12)")
     return {**kept, "cc": f"{cc[0]}.{cc[1]}", "kernels": kern, "library": commits.pop()[:47],
-            "scope": "full", "_peaks": peaks}
+            "scope": "full", "_peaks": peaks,
+            "_to_pack_l2": shipped.meta["l2_bytes"] if any(k.startswith("to_pack.") for k in kept) else 0.0}
 
 
 def carried_keys(shipped):
@@ -1418,6 +1420,7 @@ def main(argv=None):
     peaks = {"peak_dram_bytes_per_s": a.peak_dram, "peak_int8_ops_per_s": a.peak_int8,
              "peak_fp64_flops_per_s": a.peak_fp64}
     user = user_table_keys(ok, gpu, sms, a.lib) if a.user_table else None
+    to_pack_l2 = user.pop("_to_pack_l2") if user is not None else 0.0
     if user is not None:
         if a.format1:
             ap.error("--user-table needs calibration format 2")
@@ -1489,6 +1492,10 @@ def main(argv=None):
         _, frac, seed, samples = best
         meta["l2_bytes"] = max(frac * l2, 1.0)
         print(f"effective L2: {frac:.2f} of the nominal {l2 / 2**20:.0f} MiB")
+    if to_pack_l2 > 0 and abs(meta["l2_bytes"] / to_pack_l2 - 1) > 0.01:
+        print(f"user table: WARNING: the copied to_pack.* rates were fitted with an effective L2 of "
+              f"{to_pack_l2 / 2**20:.1f} MiB, this table has {meta['l2_bytes'] / 2**20:.1f}: predictions of "
+              f"imd_contract_to_pack can be off (DESIGN §6c.12)")
     # The cache term first (DESIGN §6c.1 "Cache state"): Delta and L_w from the COLD / REPEAT
     # pairs; then each REPEAT phase measurement gets its resident-input saving added back, so
     # the parameters are COLD costs (a REPEAT prediction subtracts the saving again).

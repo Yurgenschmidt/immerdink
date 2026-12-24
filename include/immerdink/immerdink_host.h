@@ -650,8 +650,9 @@ enum {
      (per slot and modulus), reread (per slot of a gathered operand that is read again). x[5] of an
      encode phase = the bytes of a directly loaded operand that are read again; their rate is the
      class kl's l2byte (0 in the H200 table). A phase uses the GEMM features or the encode features;
-     the others are 0. A calibration with these keys is predicted with the H100 / H200 kernel rules,
-     one without them as before.                                                                 */
+     the others are 0. A calibration with wave_k > 0 is predicted with the H100 / H200 kernel rules.
+     With wave = wave_k = 0 (host API 29, the B200 table) only the encode is priced by this class.
+     One without these keys is predicted as before.                                              */
   IMD_PERF_CLASS_SM90 = 15,
   /* Host API 27 (§6c.13), past IMD_PERF_CLASS_CAPACITY: (to_pack) imd_contract_to_pack's K6P, K6
      and K6X. It has no param[] slots and no band row: its rates are imd_perf_calib_t.to_pack[], and
