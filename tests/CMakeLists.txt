@@ -250,7 +250,8 @@ add_test(NAME host_cuda_free
                  "$<TARGET_FILE:immerdink_host>" --standalone "${PROJECT_SOURCE_DIR}"
                  "${CMAKE_CURRENT_BINARY_DIR}/host_only" "${CMAKE_CXX_COMPILER}"
                  "${Python3_EXECUTABLE}" "${CMAKE_COMMAND}")
-set_tests_properties(host_cuda_free PROPERTIES TIMEOUT 600)
+# It repeats the whole host suite one test at a time: about 15 min on a slow CPU
+set_tests_properties(host_cuda_free PROPERTIES TIMEOUT 1800)
 
 # --- libimmerdink (CUDA) -------------------------------------------------------------------
 # C ABI from C (also proves the public header is valid C11).
