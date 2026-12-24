@@ -272,11 +272,25 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
     }
     if (e.path == imd::detail::Path::kHwGemm) {
       if (!imd::detail::hw_fp64_class(p->info.device.cc_major)) return IMD_STATUS_NOT_SUPPORTED;
-      // v1.21 §6i.7: the tile, fixed for the plan's life (reproducibility, §6i.4): the
-      // provisional rule for this device's class and SM count, or the benchmark hook.
+      // v1.21 §6i.7: the tile, fixed for the plan's life (reproducibility, §6i.4): the rule for
+      // the kernels this device runs and its SM count, or the benchmark hook.
+      const bool sm90 = imd::detail::hw_sm90_class(p->info.device.cc_major) && imd::detail::hw_sm90_usable();
       e.hw_tile = imd::detail::hw_tile_override() >= 0
                       ? imd::detail::hw_tile_override()
-                      : imd::detail::hwgemm_tile(e.m, e.n, e.b, p->info.device.cc_major, e.sms);
+                      : imd::detail::hw_plan_tile(e.hw, e.m, e.n, e.b, sm90, e.sms);
+      // §6i.7 the narrow last columns, for that tile (the hook: never / whenever possible)
+      const int ov = imd::detail::hw_narrow_override();
+      const int64_t gn = imd::detail::hw_swaps(e.hw) ? e.m : e.n;
+      e.hw_narrow = ov == 0   ? 0
+                    : ov == 1 ? imd::detail::hw_narrow_cols(gn, e.hw_tile)
+                    : ov == 2 ? (imd::detail::hw_narrow_ok(gn, gn % 128) ? gn % 128 : 0)
+                              : imd::detail::hw_plan_narrow(e.hw, e.m, e.n, e.b, e.hw_tile, e.sms);
+      // §6i.7 routing (step 2, hook hw_route_kmin): a fully affine call through the own kernel.
+      // The GEMM's own C row-major (acc[2].row; the lowering swaps A and B to make it so whenever C's
+      // fastest index is one of A's, so only an empty I or J is left out): stage 1 runs a column-major
+      // C as C^T, the own kernel does not, so the tile and narrow columns above are the own kernel's too.
+      e.hw_route = imd::detail::hw_route_rule(e.hw.fully_affine(), e.hw.acc[2].row, sm90, e.hw_tile, e.k,
+                                              imd::detail::hw_route_kmin());
     }
     // A fully affine HWGEMM call reads no vectors (§6i.2: plan_data gives it no vec_count).
     const bool uses_vec = e.path != imd::detail::Path::kNoop &&
@@ -644,6 +658,18 @@ IMD_API int imd_prof_plan_hw_tile(imd_plan_t plan, int32_t* tile) {
 IMD_API int imd_prof_set_hw_tile(int32_t tile) {
   if (tile < -1 || tile >= imd::detail::kHwTileCount) return 1;
   imd::detail::hw_tile_override() = tile;
+  return 0;
+}
+// §6i.7: the columns a plan runs as the narrow launch (0 none, also without HWGEMM), and the mode
+// for plans created afterwards (-1 the rule, 0 never, 1 whenever possible, 2 also with a 64-wide tile).
+IMD_API int imd_prof_plan_hw_narrow(imd_plan_t plan, int64_t* cols) {
+  if (plan == nullptr || cols == nullptr) return 1;
+  *cols = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw_narrow : 0;
+  return 0;
+}
+IMD_API int imd_prof_set_hw_narrow(int32_t mode) {
+  if (mode < -1 || mode > 2) return 1;
+  imd::detail::hw_narrow_override() = mode;
   return 0;
 }
 IMD_API int imd_prof_set_k4_config(int32_t config) {

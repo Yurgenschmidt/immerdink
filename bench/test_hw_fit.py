@@ -115,7 +115,8 @@ class Fit(unittest.TestCase):
         self.assertTrue(any(c.case.startswith(hw_fit.HOLDOUT) for c in calls))
         fit = [c for c in calls if not c.case.startswith(hw_fit.HOLDOUT)]
         self.assertEqual({c.pred.hw_tile for c in fit}, {0, 1, 2})
-        self.assertEqual({len([p for p in c.pred.phases if p.cls == "hw_pack"]) for c in fit}, {0, 1, 2})
+        # 3: both packs and the staged copy of C (DESIGN §6i.2, class hw_pack like the packs)
+        self.assertEqual({len([p for p in c.pred.phases if p.cls == "hw_pack"]) for c in fit}, {0, 1, 2, 3})
         self.assertGreater(max(c.pred.hw_slabs for c in fit), 4)
         ratio = [p.x[2] / p.x[1] for c in fit for p in c.pred.phases if p.cls == "hw_pack"]
         self.assertGreater(max(ratio) / min(ratio), 1.5)  # bytes written and read are separable

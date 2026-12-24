@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 30 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 31 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -85,45 +85,52 @@ extern "C" {
                                   18: no library has this number (it was kept for packing in pieces, now 25);
                                   19: 16 and 17 in one library, nothing else new. A version of 19
                                       does not mean that packing in pieces exists;
-                                  20-23: not in this library (issue 75's batch index and staged C,
-                                      the user-table line, now 30; 23 was kept for the B200 line, now 29);
+                                  20-23: no library has these numbers. 20 and 21 were issue 75's batch
+                                      index and staged C, now 31; 22 the user-table line, now 30; 23 the
+                                      B200 line, now 29;
                                   24: 19 plus contracting a packed operand without its FP64 data
                                       (§6b.12: imd_contract_packed accepts data = NULL for a packed
                                       slot of an IMD_EMULATE plan; flags 1 and 2 give NaN there),
                                       IMD_FEATURE_PACKED_NO_DATA. A version of 24 does not mean
-                                      that 20-23's features exist;
+                                      that 31's features exist;
                                   25: 24 plus packing in pieces (§6b.12, issue 82; planned as 18):
                                       imd_piece_t, imd_pack_piece_layout, IMD_PIECE_*,
                                       imd_perf_predict_pack_piece, IMD_FEATURE_PACK_PIECES. A version
-                                      of 25 does not mean that 20-23's features exist;
+                                      of 25 does not mean that 31's features exist;
                                   26: 25 plus a product written as a reader's pack (§6j):
                                       imd_output_pack_t, imd_output_pack_layout,
                                       IMD_OUTPUT_PACK_*, and in immerdink.h imd_contract_to_pack
                                       with IMD_FEATURE_CONTRACT_TO_PACK. A version of 26 does
-                                      not mean that 20-23's features exist;
+                                      not mean that 31's features exist;
                                   27: 26 plus load and records in imd_output_pack_t
                                       (IMD_OUTPUT_PACK_LOAD_*), and imd_perf_predict_to_pack:
                                       the phases K6P, K6 and K6X (IMD_PERF_CLASS_TO_PACK),
                                       imd_perf_calib_t to_pack with the optional calibration
                                       keys to_pack.* (§6c.13). A version of 27 does not mean
-                                      that 20-23's features exist;
+                                      that 31's features exist;
                                   28: 27 plus the DRAM floor of the K5 and KL phases
                                       (§6c.1 "DRAM floor"): imd_perf_calib_t
                                       dram_stream_bytes_per_s and dram_gather_ratio with the
                                       optional calibration keys dram.stream_bytes_per_s and
                                       dram.gather_ratio. A version of 28 does not mean that
-                                      20-23's features exist;
+                                      31's features exist;
                                   29: 28 plus the predicted B200 table (issue 109, §6c.11; planned as 23):
                                       IMD_PERF_MARK_PREDICTED, the sm90 encode form alone
                                       (sm90.wave = sm90.wave_k = 0), compute capability 10.0 in
                                       imd_perf_calib_for_device. A version of 29 does not mean that
-                                      20-22's features exist;
+                                      31's features exist;
                                   30: 29 plus time tables made by users (§6c.12): calibration keys cc,
                                       kernels, library, scope (imd_perf_calib_t grows by a
                                       version-30 tail), the DRAM floor of a call (§6c.14: key l2_physical_bytes, imd_perf_t floor_s), IMD_PERF_KERNELS, imd_perf_kernels_id,
                                       imd_perf_calib_for_device_ex, IMD_PERF_SOURCE_*,
                                       IMD_PERF_SKIP_*, IMD_PERF_MARK_USER_TABLE. A version of 30
-                                      does not mean that 20-22's features exist */
+                                      does not mean that 31's features exist;
+                                  31: 30 plus the native FP64 line (issue 75). IMD_HWGEMM may run a free
+                                      index as a batch index (§6i.2): m, n, b, the workspace and the
+                                      launches reported for such a call are those of the GEMMs that
+                                      run. IMD_HWGEMM stages C (§6i.2): imd_options_t.hw_store (was
+                                      reserved0), IMD_REGION_PC, IMD_PERF_PHASE_HW_COPY_C; the narrow
+                                      last columns (§6i.7) in kernel_launches */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -199,7 +206,9 @@ typedef struct {
   int32_t k4_tune;       /* IMD_K4_TUNE_OFF (0) | IMD_K4_TUNE_ON (v1.5)     */
   int32_t dtype;         /* IMD_F64 (0)                     (v16) */
   int32_t compute;       /* IMD_COMPUTE_DEFAULT (0)         (v16) */
-  int32_t reserved0;     /* 0 */
+  int32_t hw_store;      /* IMD_HWGEMM's store of C (§6i.2, host API 31): 0 = the rule
+                            (C staged through PC when that pays), 1 = never staged; other
+                            values, or 1 outside IMD_HWGEMM: INVALID_VALUE (was reserved0) */
   int64_t k_slab;        /* 0 = none (v16)                  */
 } imd_options_t;
 
@@ -231,7 +240,8 @@ enum {
   IMD_REGION_W = 7,   /* u8 products, all N planes     */
   IMD_REGION_PA = 8,  /* fp64 packed A (IMD_HWGEMM; host API 15) */
   IMD_REGION_PB = 9,  /* fp64 packed B (IMD_HWGEMM; host API 15) */
-  IMD_REGION_COUNT = 10
+  IMD_REGION_PC = 10, /* fp64 staged C, one group of batches (IMD_HWGEMM; host API 31) */
+  IMD_REGION_COUNT = 11
 };
 typedef struct {
   uint64_t offset; /* bytes from the workspace base; 256-aligned */
@@ -683,7 +693,8 @@ enum {
   IMD_PERF_PHASE_K6P = 16,       /* "K6 prep"       (v27, §6c.13: imd_perf_predict_to_pack)  */
   IMD_PERF_PHASE_K6 = 17,        /* "K6"            (v27)                                   */
   IMD_PERF_PHASE_K6X = 18,       /* "K6X"           (v27)                                   */
-  IMD_PERF_PHASE_COUNT = 19
+  IMD_PERF_PHASE_HW_COPY_C = 19, /* "HWGEMM copy C" (v31, §6i.2 staged C; class hw_pack; launches = S x groups) */
+  IMD_PERF_PHASE_COUNT = 20
 };
 /* imd_perf_request_t.flags, imd_perf_rank_request_t.flags */
 enum { IMD_PERF_BETA_NONZERO = 1, IMD_PERF_ALPHA_ZERO = 2 };
@@ -1431,9 +1442,8 @@ typedef struct {
   int32_t status;                  /* IMD_PLAN_*                                                 */
   int32_t failing_kernel;          /* IMD_PERF_KERNEL_* id (K4 configuration c: IMD_PERF_KERNEL_K4 + c) of the
                                       first unusable kernel, else -1. Ids from IMD_PERF_KERNEL_COUNT
-                                      on are extra kernels without an IMD_PERF_KERNEL_* id (host
-                                      API 16 moved these from 90 to 95 by appending the HWGEMM
-                                      kernel ids)                                                 */
+                                      on are extra kernels without an IMD_PERF_KERNEL_* id (host API
+                                      16 moved them from 90 to 95 by appending the HWGEMM kernel ids) */
   int32_t cuda_error;              /* the CUDA error of that check (209 no kernel image, 222 PTX
                                       newer than the driver, ...), else 0                        */
   int32_t kernels_checked;

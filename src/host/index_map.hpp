@@ -12,9 +12,11 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "export.hpp"
+#include "hw_rules.hpp"
 #include "immerdink/immerdink_host.h"
 
 namespace imd::detail {
@@ -116,8 +118,17 @@ IMD_HOST_INTERNAL bool k5_batch_fastest(const Lowered& lw);
 // DESIGN §6i.2 "Row orders" (spec/IndexMap.tla HwOrders): IMD_HWGEMM's orders of I and J. An
 // operand that is not affine in the canonical order but is in its own (|s_X|, |s_C|, pos) gets
 // its own, so it is read in place and only C is scattered; for J only if that does
-// not tear C's neighbouring columns too far apart for this k (index_map.cpp). K and L stay: K's order decides the bits. To be called when the hardware GEMM runs, before hw_view.
+// not tear C's neighbouring columns too far apart for this k (index_map.cpp). K and L stay: K's
+// order decides the bits. To be called when the hardware GEMM runs, before hw_view.
 IMD_HOST_INTERNAL void hw_orders(Lowered* lw);
+
+// DESIGN §6i.2 "Free indices as batches" (spec/IndexMap.tla HwBatch): run free labels as batch
+// labels where an operand is then read in place and the plan is cheaper (hw_cost, integers, the
+// same for every card and slab length). It changes m, n, b, the label classes and the orders of L
+// and of the operand's rows, never K's. If m or n is over kHwMaxMN, any move that brings both
+// within it is taken. To be called when the hardware GEMM runs, before hw_dims_ok and hw_orders.
+// `before`: set to the lowering without the moves if there are any.
+IMD_HOST_INTERNAL void hw_batches(Lowered* lw, std::optional<Lowered>* before = nullptr);
 
 // DESIGN v1.21 §6i.2 (spec/IndexMap.tla HwFm, HwAcc, HwView): IMD_HWGEMM's per-tensor access,
 // a pure function of the lowering (post-swap roles, the orders of hw_orders). X's view of a group
@@ -136,14 +147,43 @@ struct HwView {
   HwAccess acc[3];              // post-swap A (I x K), B (J x K), C (I x J)
   bool batch_affine = false;    // at most one fused L mode (the lowering's fusion)
   int64_t bstride[3] = {0, 0, 0};  // that mode's stride per tensor (0 without L modes)
+  // The distinct batches of the post-swap A and B (spec HwBatches): L's extents up to the last
+  // mode the operand depends on. Batch lambda reads the operand's batch lambda mod batches[x]; a
+  // pack holds only these.
+  int64_t batches[2] = {1, 1};
   // Columns j and j + 1 (j even) of C are neighbours in memory: J's first mode over C has stride
   // 1, and an even extent or no mode after it. The own kernel then stores them as one 16-byte
   // pair, also when C's rows or its other column modes are scattered.
   bool c_pair = false;
   bool need_vec = true;         // a pack, C's scatter store or per-lambda offsets need vec
-  bool fully_affine() const { return !need_vec; }
+  // §6i.2 staged C (set by analyze, not by hw_view: it depends on the options): the GEMM writes
+  // groups of `stage` batches into PC, a copy then stores them into C; 0 = the direct store.
+  int64_t stage = 0;
+  int64_t stage_rows = 0;       // rows per group (a multiple of 128, or m): PC = 8 stage stage_rows n
+  constexpr bool fully_affine() const { return !need_vec; }
 };
 IMD_HOST_INTERNAL HwView hw_view(const Lowered& lw);
+// §6i.2 staged C: the batches per group if staging C pays (C's fastest index is the first batch
+// mode, extent >= 8; C not affine, no column pairs; the price of one warp store against the copy,
+// for a GEMM K extent of `slab`), else 0. The test hook hw_stage_override: -1 the rule, 0 never,
+// g > 0 whenever C's fastest index is a batch index (any extent), with g batches per group.
+// *rows: the rows per group (hw_stage_rows_override: -1 the rule, r > 0 r rows).
+IMD_HOST_INTERNAL int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab,
+                                         int64_t* rows);
+IMD_HOST_INTERNAL int64_t& hw_stage_override();
+IMD_HOST_INTERNAL int64_t& hw_stage_rows_override();
+
+// The tile of a plan, for the device library and the performance model alike. m, n, b: the
+// lowering's. A fully affine call with a column-major C runs as C^T, with m and n swapped.
+constexpr bool hw_swaps(const HwView& v) { return v.fully_affine() && !v.acc[2].row; }
+constexpr int32_t hw_plan_tile(const HwView& v, int64_t m, int64_t n, int64_t b, bool sm90, int sms) {
+  return hw_swaps(v) ? hw_tile_rule(n, m, b, sm90, sms) : hw_tile_rule(m, n, b, sm90, sms);
+}
+// §6i.7 the narrow last columns (hw_narrow_rule) of the GEMM's own n, for the plan's tile.
+constexpr int64_t hw_plan_narrow(const HwView& v, int64_t m, int64_t n, int64_t b, int32_t tile,
+                                 int sms) {
+  return hw_swaps(v) ? hw_narrow_rule(n, m, b, tile, sms) : hw_narrow_rule(m, n, b, tile, sms);
+}
 
 // §6i.6 row 5 for HWGEMM (non-empty output, k >= 2): one GEMM's K extent (the slab length,
 // §6i.3, or k when slab is 0) <= kHwMaxK and m, n <= kHwMaxMN. CUTLASS rounds both up to a tile

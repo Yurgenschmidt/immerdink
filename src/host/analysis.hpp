@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "checked.hpp"
 #include "export.hpp"
@@ -34,6 +35,9 @@ struct Analysis {
   // workspace layout, the slot keys' format, plan_data (ExecPlan::k_align).
   int32_t k_align = 0;
   Lowered lowered;
+  // HWGEMM: the lowering before free labels became batch labels (hw_batches), if any did. A pack's
+  // key has the classes of the descriptors (match_packs).
+  std::optional<Lowered> unmoved;
   WorkspaceLayout layout;
   PackedSlots packed;       // v1.7: none unless analyze_packed found packs
   HwView hw;                // v1.21 §6i.2: HWGEMM's access view (set when the GEMM runs)
@@ -50,7 +54,7 @@ IMD_HOST_INTERNAL imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t
                                        const imd_tensor_t* C, const imd_options_t* options,
                                        const KAlignSel& sel, Analysis* out);
 // Host API 16 (DESIGN §6i.5): the caller's imd_options_t through its struct_size. INVALID_VALUE
-// below version 16's size (an older caller's struct) or for reserved0 != 0; NOT_SUPPORTED for
+// below version 16's size (an older caller's struct); NOT_SUPPORTED for
 // non-zero bytes beyond this library's struct or a dtype / compute other than F64 / DEFAULT.
 // *out has struct_size = sizeof(imd_options_t). Field values are not range-checked here.
 IMD_HOST_INTERNAL imd_status_t read_options(const imd_options_t* in, imd_options_t* out);

@@ -64,8 +64,12 @@ int main(void) {
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_NOT_SUPPORTED);
     o = opt, o.compute = 1;
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_NOT_SUPPORTED);
-    o = opt, o.reserved0 = 1;
+    o = opt, o.hw_store = 1; /* host API 31: hw_store outside IMD_HWGEMM */
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_INVALID_VALUE);
+    o = opt, o.mode = IMD_HWGEMM, o.hw_store = 2;
+    CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_INVALID_VALUE);
+    o.hw_store = 1; /* never staged */
+    CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_SUCCESS);
     o = opt, o.k_slab = 16; /* k_slab outside IMD_HWGEMM */
     CHECK(imd_workspace_size(&A, &B, &C, &o, &bytes) == IMD_STATUS_INVALID_VALUE);
     o = opt, o.mode = IMD_HWGEMM, o.k_slab = -1;
@@ -90,7 +94,7 @@ int main(void) {
   CHECK(nreg == IMD_REGION_COUNT && total == 30720);
   {
     /* PA, PB (IMD_HWGEMM's packs): absent in EMULATE (offset 0, bytes 0) */
-    const uint64_t want[IMD_REGION_COUNT] = {102, 198, 51, 99, 952, 1632, 4608, 22032, 0, 0};
+    const uint64_t want[IMD_REGION_COUNT] = {102, 198, 51, 99, 952, 1632, 4608, 22032, 0, 0, 0};
     uint64_t off = 0;
     for (int r = 0; r < IMD_REGION_COUNT; ++r) {
       CHECK(reg[r].offset == (want[r] ? off : 0) && reg[r].bytes == want[r]);
@@ -1076,7 +1080,7 @@ int main(void) {
     CHECK(strcmp(imd_perf_phase_name(IMD_PERF_PHASE_PACK_B), "K3 pack B") == 0);
     CHECK(imd_perf_phase_name(IMD_PERF_PHASE_COUNT) == NULL && imd_perf_class_name(-1) == NULL);
     /* v27 (DESIGN §6c.13): the to_pack phases, class and keys */
-    CHECK(IMD_PERF_PHASE_COUNT == 19 && strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6P), "K6 prep") == 0 &&
+    CHECK(IMD_PERF_PHASE_COUNT == 20 && strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6P), "K6 prep") == 0 &&
           strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6), "K6") == 0 &&
           strcmp(imd_perf_phase_name(IMD_PERF_PHASE_K6X), "K6X") == 0);
     CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_TO_PACK), "to_pack") == 0 &&

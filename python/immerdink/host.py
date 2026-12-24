@@ -41,7 +41,7 @@ __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "work
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
            "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "PERF_SOURCES", "PERF_SKIPS", "perf_kernels_id", "predict_to_pack", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
 
-API_VERSION = 30  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
+API_VERSION = 31  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
                   # 16 changed imd_options_t's layout, DESIGN §6i.5)
 # Pack formats (DESIGN v1.13 §4b, host API 9): the format of a pack is that of its k (2 iff
 # k > 96); PACK_FORMAT is the newest format the library writes.
@@ -53,7 +53,7 @@ STATUS = ["SUCCESS", "INVALID_VALUE", "NOT_SUPPORTED", "ALIASING", "INSUFFICIENT
 # imd_lowering_t.pack_mismatch reasons (IMD_PACK_MISMATCH_*, DESIGN v1.7 §6b.5)
 PACK_MISMATCH = ["NONE", "FORMAT", "MODULI", "ROUNDING", "CLASSES", "EXTENTS", "STRIDES", "ORDER"]
 _ORDER = {"AUTO": 0, "GIVEN": 1}
-REGIONS = ["sA", "sB", "fA", "fB", "vec", "RA", "RB", "W", "PA", "PB"]
+REGIONS = ["sA", "sB", "fA", "fB", "vec", "RA", "RB", "W", "PA", "PB", "PC"]  # PC: host API 31
 DISPATCH = ["NOOP", "EMULATE", "DIRECT", "SCALE", "HWGEMM"]  # HWGEMM: host API 15
 _ROUNDING = {"RN": 0, "TRUNC": 1}
 _MODE = {"EMULATE": 0, "DIRECT": 1, "HWGEMM": 2}  # HWGEMM: host API 15 (DESIGN §6i)
@@ -85,7 +85,8 @@ PERF_SKIPS = {1: "UNREADABLE", 2: "INVALID", 3: "NO_KEYS", 4: "OTHER_CARD", 5: "
 PERF_PHASES = ["K0 vec", "KF fused", "KL A", "KL B", "K2 pack A", "K3 pack B", "K4 gemm",
                "K5 crt", "DIRECT", "K5 beta-only", "call", "pack prep", "pack KL",
                "HWGEMM pack A", "HWGEMM pack B", "HWGEMM gemm",  # v16
-               "K6 prep", "K6", "K6X"]  # v27 (§6c.13): imd_perf_predict_to_pack
+               "K6 prep", "K6", "K6X",  # v27 (§6c.13): imd_perf_predict_to_pack
+               "HWGEMM copy C"]  # v31 (§6i.2)
 _PERF_MAX_PARAMS, _PERF_PARAM_CAPACITY, _PERF_MAX_PHASES = 6, 96, 16
 _PERF_PARAM_KL_DROP_SLOT = _PERF_PARAM_CAPACITY - 1  # IMD_PERF_PARAM_KL_DROP_SLOT (v1.19, 95)
 _PERF_BETA_NONZERO, _PERF_ALPHA_ZERO = 1, 2
@@ -151,7 +152,7 @@ class _Options(C.Structure):
     _fields_ = [("struct_size", C.c_uint32), ("num_moduli", C.c_int32),
                 ("residue_group", C.c_int32), ("rounding", C.c_int32), ("mode", C.c_int32),
                 ("vec_mode", C.c_int32), ("k4_tune", C.c_int32), ("dtype", C.c_int32),
-                ("compute", C.c_int32), ("reserved0", C.c_int32), ("k_slab", C.c_int64)]
+                ("compute", C.c_int32), ("hw_store", C.c_int32), ("k_slab", C.c_int64)]
 
     def __init__(self, *args, **kw):
         super().__init__(C.sizeof(type(self)), *args, **kw)

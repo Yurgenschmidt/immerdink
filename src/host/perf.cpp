@@ -22,6 +22,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "accuracy.hpp"
@@ -170,7 +171,8 @@ constexpr bool kClockBound[IMD_PERF_CLASS_COUNT][kP] = {
 const char* const kPhaseNames[IMD_PERF_PHASE_COUNT] = {
     "K0 vec", "KF fused", "KL A", "KL B", "K2 pack A", "K3 pack B", "K4 gemm", "K5 crt",
     "DIRECT", "K5 beta-only", "call", "pack prep", "pack KL", "HWGEMM pack A", "HWGEMM pack B",
-    "HWGEMM gemm", "K6 prep", "K6", "K6X"};  // v27 (§6c.13): imd_perf_predict_to_pack
+    "HWGEMM gemm", "K6 prep", "K6", "K6X",  // v27 (§6c.13): imd_perf_predict_to_pack
+    "HWGEMM copy C"};  // v31 (§6i.2)
 
 // ---- host API 27 (DESIGN §6c.13): imd_contract_to_pack's rates -----------------------------
 // The keys to_pack.<name>, by IMD_PERF_TO_PACK_* (imd_perf_calib_t.to_pack[], ns). Every key is
@@ -555,18 +557,23 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   P.hw_slab = L, P.hw_slabs = S;
   // The GEMM's own m x n: stage 1 runs C^T (B A^T) for a column-major C; the own kernel does not
   // swap. The tile: the plan's (a device plan), else the shared rule for the calibration's family.
-  const bool swap = affine && !hv.acc[2].row;
+  const bool swap = hw_swaps(hv);
   const double gm = swap ? n : m, gn = swap ? m : n;
   const bool sm90 = cal.hw_family == 90;
   const int32_t tile = e.hw_tile >= 0 ? e.hw_tile
-                                      : hw_tile_rule(swap ? e.n : e.m, swap ? e.m : e.n, e.b, sm90,
-                                                     cal.sm_count);
+                                      : hw_plan_tile(hv, e.m, e.n, e.b, sm90, cal.sm_count);
   P.hw_tile = tile;
-  const double tm = tile == kHw128x128 ? 128 : 64, tn = tile == kHw64x64 ? 64 : 128;
+  // §6i.7 routing: the plan's (a device plan), else the shared rule (hw_rules.hpp)
+  const bool routed = e.hw_tile >= 0 ? e.hw_route
+                                     : hw_route_rule(affine, hv.acc[2].row, sm90, tile, e.k, kHwRouteKmin);
+  // §6i.7: the narrow last columns, the plan's (a device plan) or the rule's for that tile
+  ExecPlan en = e;
+  en.hw_narrow = e.hw_tile >= 0 ? e.hw_narrow
+                                : sm90 ? hw_plan_narrow(hv, e.m, e.n, e.b, tile, cal.sm_count) : 0;
+  const double narrow = dbl(en.hw_narrow);
   const bool pk[2] = {!hv.acc[0].affine, !hv.acc[1].affine};
-  // An operand broadcast over the batch (its batch stride 0) is read from DRAM once.
-  const bool bcast[2] = {hv.batch_affine && e.b > 1 && hv.bstride[0] == 0,
-                         hv.batch_affine && e.b > 1 && hv.bstride[1] == 0};
+  // An operand shared by several batches is read from DRAM, and packed, once.
+  const double nb[2] = {dbl(hv.batches[0]), dbl(hv.batches[1])};
   const double rows[2] = {m, n};
   if (!affine && !resident) {
     const double V = dbl(e.vec_count);
@@ -576,18 +583,18 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const bool pack_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_PACK);
   double inputs = 0;
   for (int x = 0; x < 2; ++x) {
-    const double src = 8 * rows[x] * len_sum * (bcast[x] ? 1 : b);  // distinct source bytes
+    const double src = 8 * rows[x] * len_sum * nb[x];  // distinct source bytes
     inputs += src;
     if (!pk[x]) continue;
     // The tiled pack reads the source coalesced; the element-wise one reads along K, a 32-byte
     // sector per 8-byte element when the source's fastest index runs along the rows.
-    const bool tiled = hw_pack_tiled(e.pack_along_rows[x], e.pack_radix[x], e.b,
+    const bool tiled = hw_pack_tiled(e.pack_along_rows[x], e.pack_radix[x], hv.batches[x],
                                      x == 0 ? e.m : e.n);
     const double sector = (tiled || !e.pack_along_rows[x] ? 1.0 : 4.0) * src;
-    const double written = 8 * b * rows[x] * hat_sum;
+    const double written = 8 * nb[x] * rows[x] * hat_sum;
     const int32_t kern = tiled ? IMD_PERF_KERNEL_HW_PACK_ROWS : IMD_PERF_KERNEL_HW_PACK;
     double chain = 0;
-    const int64_t rb = e.b * (x == 0 ? e.m : e.n);
+    const int64_t rb = hv.batches[x] * (x == 0 ? e.m : e.n);
     if (S > 1) chain += dbl(S - 1) * grid_chain(cal, kern, rb * c16(L), 1);
     chain += grid_chain(cal, kern, rb * c16(last), 1);
     PerfPhase& ph = add_phase(&P, x == 0 ? IMD_PERF_PHASE_HW_PACK_A : IMD_PERF_PHASE_HW_PACK_B,
@@ -596,35 +603,63 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
     ph.in_bytes = src;
     ph.roofline = !pack_cal;
   }
-  // The GEMM: per slab the padded tiles' flops, the idle CTA slots of the last wave (in flops),
+  // The GEMM: per slab the padded tiles' flops, the idle SMs of the last round (in flops: a round
+  // is one tile per SM, although more blocks fit; its time is one tile's),
   // the DRAM bytes (a packed operand's k-hat buffer, an affine one's source; C written S times
   // and read S - 1 + [beta != 0] times, 32-byte sectors per element when its columns are scattered).
-  const double tiles = b * std::ceil(gm / tm) * std::ceil(gn / tn);
-  const double tile_flops = 2 * tm * tn;
-  const double flop = tiles * tile_flops * hat_sum;
-  const int32_t occ = std::max(1, resident_of(cal, IMD_PERF_KERNEL_HW_GEMM + tile));
-  const double slots = dbl(cal.sm_count) * occ;
-  const double idle = (std::ceil(tiles / slots) * slots - tiles) * tile_flops * hat_sum;
+  // Smaller tiles draw more power per flop: time per flop against 128x128 at full rounds (H100,
+  // 2048^3 to 8192^3). The time feature only, not the phase's work. Sm80 has one tile. Per launch
+  // (the narrow one: 64x64 tiles over the last `narrow` columns) its tiles and its last round.
+  constexpr double kTileTime[kHwTileCount] = {1.0, 1.061, 1.172};
+  const double sms = std::max(1, cal.sm_count);
+  double flop = 0, idle = 0, flop_time = 0;
+  for (const auto& [t, cols] : {std::pair{tile, gn - narrow}, std::pair{int32_t{kHw64x64}, narrow}}) {
+    if (cols <= 0) continue;
+    const double tm = kHwTiles[t].m, tn = kHwTiles[t].n, tile_flops = 2 * tm * tn;
+    const double tiles = b * std::ceil(gm / tm) * std::ceil(cols / tn);
+    const double f = tiles * tile_flops * hat_sum;
+    flop += f;
+    idle += (std::ceil(tiles / sms) * sms - tiles) * tile_flops * hat_sum;
+    flop_time += sm90 ? kTileTime[t] * f : f;
+  }
   double ab = 0;
   for (int x = 0; x < 2; ++x)
-    ab += pk[x] ? 8 * b * rows[x] * hat_sum : 8 * rows[x] * len_sum * (bcast[x] ? 1 : b);
-  const double csec = hv.acc[2].affine || hv.c_pair ? 1.0 : 4.0;  // c_pair: runs along C's fastest index
-  const double c_rw = dbl(S) + dbl(S - 1) + (beta_read ? 1 : 0);
+    ab += 8 * nb[x] * rows[x] * (pk[x] ? hat_sum : len_sum);
+  // §6i.2 staged C: the GEMM writes PC dense (S times, never read); the copy phase below moves C
+  const bool staged = hv.stage > 0;
+  const double csec = staged || hv.acc[2].affine || hv.c_pair ? 1.0 : 4.0;  // c_pair: runs along C's fastest index
+  const double c_rw = staged ? dbl(S) : dbl(S) + dbl(S - 1) + (beta_read ? 1 : 0);
   const double cbytes = 8 * b * m * n * c_rw * csec;
   const double bytes = ab + cbytes;
-  const int64_t chunks = ((e.b + 65534) / 65535) *
-                         (((affine ? (hv.acc[2].row ? e.n : e.m) : e.n) + 65535 * 64 - 1) /
-                          (65535 * 64));
+  const int64_t own_n = affine ? (hv.acc[2].row ? e.n : e.m) : e.n;
+  const int64_t groups = staged ? (e.b + hv.stage - 1) / hv.stage * ((e.m + hv.stage_rows - 1) / hv.stage_rows)
+                                : 0;  // a group: one batch chunk x a block of rows
+  const int64_t chunks = (staged ? groups : (e.b + 65534) / 65535) *
+                         ((own_n - en.hw_narrow + 65535 * 64 - 1) / (65535 * 64) +
+                          (en.hw_narrow > 0 ? 1 : 0));
   const bool gemm_cal = class_calibrated(cal, IMD_PERF_CLASS_HW_GEMM) && cal.hw_family != 0;
   PerfPhase& g = add_phase(&P, IMD_PERF_PHASE_HW_GEMM, IMD_PERF_CLASS_HW_GEMM, S * chunks,
-                           {dbl(S * chunks), flop, idle, bytes, affine ? 0.0 : flop, 1}, bytes,
+                           {dbl(S * chunks), flop_time, idle, bytes, affine && !routed ? 0.0 : flop, 1}, bytes,
                            flop, 3);
-  g.in_bytes = (pk[0] ? 0 : 8 * m * len_sum * (bcast[0] ? 1 : b)) +
-               (pk[1] ? 0 : 8 * n * len_sum * (bcast[1] ? 1 : b)) +
+  g.in_bytes = (pk[0] ? 0 : 8 * m * len_sum * nb[0]) +
+               (pk[1] ? 0 : 8 * n * len_sum * nb[1]) +
                (beta_read ? 8 * b * m * n : 0);
   g.roofline = !gemm_cal;
+  if (staged) {
+    // the copy (class hw_pack, priced like the tiled pack: it reads PC and writes C in whole
+    // sectors): per slab and group one launch; C read S - 1 + [beta != 0] times
+    const double c_read = dbl(S - 1) + (beta_read ? 1 : 0);
+    const double sector = 8 * b * m * n * (dbl(S) + c_read), written = 8 * b * m * n * dbl(S);
+    const double chain = dbl(S) * dbl(groups) *
+                         grid_chain(cal, IMD_PERF_KERNEL_HW_PACK_ROWS, hv.stage * hv.stage_rows * e.n, 1);
+    PerfPhase& cp = add_phase(&P, IMD_PERF_PHASE_HW_COPY_C, IMD_PERF_CLASS_HW_PACK, S * groups,
+                              {dbl(S * groups), sector, written, chain}, sector + written);
+    cp.in_bytes = beta_read ? 8 * b * m * n : 0;
+    cp.roofline = !pack_cal;
+    g.in_bytes -= beta_read ? 8 * b * m * n : 0;  // the copy reads the caller's C, not the GEMM
+  }
   P.inputs = inputs + (beta_read ? 8 * b * m * n : 0);
-  P.launches = plan_launches(e, false, 0, resident, 0);
+  P.launches = plan_launches(en, false, 0, resident, 0);
 }
 
 // Issue 23 (§6c.11): one operand encoded by KL on H100 / H200. The kernel works on blocks of 4096
