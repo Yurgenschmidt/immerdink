@@ -130,7 +130,6 @@ class K4Tc05Epilogue {
     uint8_t* const plane = params.W + z * params.plane_w;
     const uint32_t mod = imd::device::c_tables.moduli[l], bias = imd::device::c_tables.epi_bias[l];
     const uint64_t magic = imd::device::c_tables.epi_magic[l];
-    const imd::device::FoldConsts fold = imd::device::c_fold.f[l];
 
     Tensor tAcc = accumulators(make_coord(_, _), _0{}, _0{});  // (CTA_M, CTA_N) of this stage
     Tensor cD = make_identity_tensor(make_shape(Int<kTileM>{}, Int<kTileN>{}));
@@ -155,7 +154,7 @@ class K4Tc05Epilogue {
       const auto rc = tTR_cD(_0{}, _0{}, _0{}, _0{}, c);  // (row, column) of value 0 in the tile; values 1..31 follow it in the row
       const int row = row0 + int(get<0>(rc)), col = col0 + int(get<1>(rc));
       imd::kernels::Tc05RowEpilogue::store32<kAdd>(r, plane + int64_t(row) * params.ldw + col, row < M && col < N, row < M && col + 16 < N,
-                                                   mod, bias, magic, fold);
+                                                   mod, bias, magic);
     }
     ++acc_pipe_consumer_state;
     return cute::make_tuple(acc_pipe_consumer_state, load_pipe_consumer_state);

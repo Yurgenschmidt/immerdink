@@ -2557,7 +2557,8 @@ def suite_perf_b200(cal):
         count += 3
     # PREDICTED comes from the version text alone; a measured H200 table renamed is not predicted
     pv = host.Calibration.from_values({**h200.meta, "version": "predicted, a test"}, h200.params, extra=h200.extra)
-    if host.perf_marks(calib=pv) != {"APPROXIMATE", "PREDICTED"} or host.perf_marks(calib=h200) != {"APPROXIMATE"}:
+    if host.perf_marks(calib=pv) != {"APPROXIMATE", "OTHER_KERNELS", "PREDICTED"} or \
+            host.perf_marks(calib=h200) != {"APPROXIMATE", "OTHER_KERNELS"}:
         raise Fail("PREDICTED from the version text")
     d4 = host.Calibration.from_values({**cal.meta, "version": "predicted 4090"}, cal.params, extra=cal.extra)
     if host.perf_marks(calib=d4) != {"PREDICTED"}:
@@ -2574,7 +2575,7 @@ def suite_perf_sm90(cal):
         text = f.read()
     if h200.format() != text or bytes(host.Calibration.parse(text)._raw) != bytes(h200._raw):
         raise Fail("the H200 table is not its canonical text, or does not round trip")
-    if marks != {"APPROXIMATE"} or not h200.has_sm90 or h200.meta["gpu"] != "NVIDIA H200":
+    if marks != {"APPROXIMATE", "OTHER_KERNELS"} or not h200.has_sm90 or h200.meta["gpu"] != "NVIDIA H200":
         raise Fail(f"for_device(H200): {marks}")
     rebuilt = host.Calibration.from_values(h200.meta, h200.params, extra=h200.extra)
     if rebuilt.format() != text:
@@ -2585,7 +2586,7 @@ def suite_perf_sm90(cal):
         text100 = f.read()
     if h100.format() != text100 or bytes(host.Calibration.parse(text100)._raw) != bytes(h100._raw):
         raise Fail("the H100 table is not its canonical text, or does not round trip")
-    if marks != {"APPROXIMATE"} or not h100.has_sm90 or h100.meta["gpu"] != "NVIDIA H100 80GB HBM3":
+    if marks != {"APPROXIMATE", "OTHER_KERNELS"} or not h100.has_sm90 or h100.meta["gpu"] != "NVIDIA H100 80GB HBM3":
         raise Fail(f"for_device(H100): {marks}")
     if text100 == text:
         raise Fail("the H100 and H200 tables are the same text")
@@ -2603,12 +2604,12 @@ def suite_perf_sm90(cal):
         raise Fail("the RTX PRO 6000 table is the default table's text")
     # (1) which table a card gets
     for cc, sms, name, table, want in (
-            ((9, 0), 132, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE"}),
-            ((9, 0), 114, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE", "OTHER_CARD"}),
-            ((9, 0), 114, "NVIDIA H100 PCIe", text, {"APPROXIMATE", "OTHER_CARD"}),
-            ((9, 0), 132, "NVIDIA H200", text, {"APPROXIMATE"}),
-            ((9, 0), 132, "NVIDIA H200 NVL", text, {"APPROXIMATE", "OTHER_CARD"}),
-            ((9, 0), 114, "NVIDIA H200", text, {"APPROXIMATE", "OTHER_CARD"}),
+            ((9, 0), 132, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE", "OTHER_KERNELS"}),
+            ((9, 0), 114, "NVIDIA H100 80GB HBM3", text100, {"APPROXIMATE", "OTHER_KERNELS", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H100 PCIe", text, {"APPROXIMATE", "OTHER_KERNELS", "OTHER_CARD"}),
+            ((9, 0), 132, "NVIDIA H200", text, {"APPROXIMATE", "OTHER_KERNELS"}),
+            ((9, 0), 132, "NVIDIA H200 NVL", text, {"APPROXIMATE", "OTHER_KERNELS", "OTHER_CARD"}),
+            ((9, 0), 114, "NVIDIA H200", text, {"APPROXIMATE", "OTHER_KERNELS", "OTHER_CARD"}),
             ((8, 9), 128, "NVIDIA GeForce RTX 4090", cal.format(), set()),
             ((8, 9), 80, "NVIDIA GeForce RTX 4080", cal.format(), {"OTHER_CARD"}),
             ((8, 9), 132, "NVIDIA H100 80GB HBM3", cal.format(), {"OTHER_CARD"}),
@@ -2721,7 +2722,7 @@ def suite_perf_sm90(cal):
         # (4) marks
         mk = host.perf_marks(p, calib=h200)
         measured = not any(q.cls == "pack" or q.cls.startswith("k4_") for q in p.phases)
-        if mk != ({"APPROXIMATE"} if measured else {"APPROXIMATE", "NOT_MEASURED"}):
+        if mk != ({"APPROXIMATE", "OTHER_KERNELS"} if measured else {"APPROXIMATE", "OTHER_KERNELS", "NOT_MEASURED"}):
             raise Fail(f"sm90 marks {mk}")
         seen |= {"mma" if mma else "wgmma", "groups" if g < N else "all", "pack" if pack_b else "inline"}
         count += 1
@@ -2755,10 +2756,10 @@ def suite_perf_sm90(cal):
             raise Fail(f"sm90 pack {kind}: {t[kind]}, want {want}")
     if not t["split"] > 1.2 * t["direct"]:
         raise Fail("sm90 pack: layouts not told apart")
-    # (6) another kernel set predicts the same and is marked
-    old = host.Calibration.parse(text.replace("sm90.kernels = 1\n", "sm90.kernels = 0\n"))
-    if host.perf_marks(calib=old) != {"APPROXIMATE", "OTHER_KERNELS"} or host.perf_marks() or \
-            host.predict(d, N=8, calib=old) != host.predict(d, N=8, calib=h200):
+    # (6) the shipped tables were measured with kernel set 1, the library has set 2: marked; set 2 predicts the same, unmarked
+    new = host.Calibration.parse(text.replace("sm90.kernels = 1\n", "sm90.kernels = 2\n"))
+    if host.perf_marks(calib=new) != {"APPROXIMATE"} or host.perf_marks() or \
+            host.predict(d, N=8, calib=new) != host.predict(d, N=8, calib=h200):
         raise Fail("sm90.kernels mismatch")
     # (7) the phases that use another card's rates are marked; K0 alone does not count
     for kw in (dict(mode="DIRECT"), dict(alpha_zero=True), dict(k4_config=0)):
@@ -2766,7 +2767,7 @@ def suite_perf_sm90(cal):
             raise Fail(f"sm90: {kw} not marked NOT_MEASURED")
     # a native FP64 phase without rates is marked with every table; on H200 its bound uses the tensor cores' peak
     sq = dict(i=4096, j=4096, k=4096)
-    for c, want in ((h200, {"APPROXIMATE", "NOT_MEASURED"}), (cal, {"NOT_MEASURED"})):
+    for c, want in ((h200, {"APPROXIMATE", "OTHER_KERNELS", "NOT_MEASURED"}), (cal, {"NOT_MEASURED"})):
         p = host.predict("ik,jk->ij", sq, N=8, mode="HWGEMM", calib=c)
         if not p.uncalibrated_phases or host.perf_marks(p, calib=c) != want:
             raise Fail(f"HWGEMM without rates: marks {host.perf_marks(p, calib=c)}, want {want}")
