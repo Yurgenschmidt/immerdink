@@ -60,7 +60,6 @@ IMD_HD uint32_t mod_p_barrett_neg(int32_t v, uint32_t neg_p, uint32_t bias, uint
 }
 // Issue 58: the same residue as mod_p_barrett_neg, for p != 256, by a byte fold and FP32 subnormal arithmetic, with one
 // instruction on sm_90's half-rate fmaheavy pipe instead of four IMADs (the K4 Hopper epilogue is fmaheavy-bound).
-// This is the reduction cuBLAS's nvjet "smod" epilogue uses (read from its SASS on an H200, 2026-11-09).
 //   n = u32(v + bias)            bias a multiple of p as in mod_p_barrett_neg, so n mod p = v mod p
 //   y = sum_i byte_i(n) C_i      C_i = 256^i mod p, one unsigned dp4a; y = n (mod p), y <= 255 sum C_i < 2^18
 //   q = RD(y' * c)               y' = y 2^-149 (y's bits read as an FP32 subnormal), c = RU(1/p): the product is below
