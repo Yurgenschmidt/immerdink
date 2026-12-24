@@ -1267,6 +1267,16 @@ def carried_keys(shipped):
             if k.startswith(("to_pack.", "dram.")) or k in ("peak_fp64_tc_flops_per_s", "hw_family")}
 
 
+def to_pack_l2_warning(copied, fitted):
+    """The K6 model uses the to_pack.* rates together with the table's effective L2. Copied rates belong to
+    the shipped table's (`copied`, 0: none copied); a warning if this table's own (`fitted`) differs, else ""."""
+    if copied <= 0 or abs(fitted / copied - 1) <= 0.01:
+        return ""
+    return (f"user table: WARNING: the copied to_pack.* rates were fitted with an effective L2 of "
+            f"{copied / 2**20:.1f} MiB, this table has {fitted / 2**20:.1f}: predictions of "
+            f"imd_contract_to_pack can be off (DESIGN §6c.12)")
+
+
 def main(argv=None):
     global USE_RECORD_CLOCK
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1492,10 +1502,8 @@ def main(argv=None):
         _, frac, seed, samples = best
         meta["l2_bytes"] = max(frac * l2, 1.0)
         print(f"effective L2: {frac:.2f} of the nominal {l2 / 2**20:.0f} MiB")
-    if to_pack_l2 > 0 and abs(meta["l2_bytes"] / to_pack_l2 - 1) > 0.01:
-        print(f"user table: WARNING: the copied to_pack.* rates were fitted with an effective L2 of "
-              f"{to_pack_l2 / 2**20:.1f} MiB, this table has {meta['l2_bytes'] / 2**20:.1f}: predictions of "
-              f"imd_contract_to_pack can be off (DESIGN §6c.12)")
+    if w := to_pack_l2_warning(to_pack_l2, meta["l2_bytes"]):
+        print(w)
     # The cache term first (DESIGN §6c.1 "Cache state"): Delta and L_w from the COLD / REPEAT
     # pairs; then each REPEAT phase measurement gets its resident-input saving added back, so
     # the parameters are COLD costs (a REPEAT prediction subtracts the saving again).

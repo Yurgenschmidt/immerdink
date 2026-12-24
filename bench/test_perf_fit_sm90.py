@@ -139,8 +139,13 @@ class Sm90Fit(unittest.TestCase):
             self.assertGreater(len(want), 13)
             self.assertEqual({k: got.get(k) for k in want}, want)
         other = keys(89, "NVIDIA L40S", 142)
-        self.assertEqual(set(other), {"cc", "kernels", "library", "scope", "_peaks"})
-        self.assertEqual(other["_peaks"], {})
+        self.assertEqual(set(other), {"cc", "kernels", "library", "scope", "_peaks", "_to_pack_l2"})
+        self.assertEqual((other["_peaks"], other["_to_pack_l2"]), ({}, 0.0))
+        # the effective L2 the copied K6 rates belong to, and the warning when the fit chose another
+        l2 = keys(89, "NVIDIA GeForce RTX 4090", 128)["_to_pack_l2"]
+        self.assertEqual(l2, host.Calibration.for_device((8, 9), 128, "NVIDIA GeForce RTX 4090", LIB)[0].meta["l2_bytes"])
+        self.assertEqual(pf.to_pack_l2_warning(l2, l2) + pf.to_pack_l2_warning(0.0, l2), "")
+        self.assertIn("WARNING", pf.to_pack_l2_warning(l2, l2 * 4 / 3))
         self.assertEqual(keys(90, H100, 132)["hw_family"], 90)
 
     def test_k4_rate_grid(self):
