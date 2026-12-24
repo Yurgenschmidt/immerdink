@@ -41,7 +41,7 @@ Ask for it in C with `imd_device_info(handle, &info)` and `imd_plan_info(plan, &
 | Card | Compute capability | SMs | L2 | Status with the default build (arch 89) | Status with the release build | K4 path | Tables |
 |---|---|---|---|---|---|---|---|
 | RTX 4090 | 8.9 | 128 | 72 MiB | `native` (observed, 110 kernels checked in ~80 ms) | `native` | `mma.sync` (sm_80 code path) | exact (sm89, fitted here) |
-| H100, H200 | 9.0 | 132 | 50 MiB (H200: assumed, not read from a card) | with an sm_90 build (the cluster jobs, `CMAKE_CUDA_ARCHITECTURES=90`): code `native`, 110 kernels checked (observed on both cards, R1 2026-10-19, which then reported status `approximate` because no H100 row existed); with the default build (arch 89): `recompiled`, or `unsupported` (CUDA error 222) if the driver is older than the CUDA toolkit that built the library (expected, not observed) | H100: `native` by the rule (exact row, native code; not yet observed; "native" covers the K4 costs only, the performance calibration is still the sm89 one); H200: `approximate` (same table set, matched by architecture) | `mma.sync`; Hopper's `wgmma` is the subject of issues 16, 17 and 22 | `sm90` (K4 costs fitted on an H100, issue 20; performance calibration `default` until issue 23) |
+| H100, H200 | 9.0 | 132 | H100 50 MiB, H200 60 MiB (reported by the cards) | with an sm_90 build (the cluster jobs, `CMAKE_CUDA_ARCHITECTURES=90`): code `native`, 110 kernels checked (observed on both cards, R1 2026-10-19, which then reported status `approximate` because no H100 row existed); with the default build (arch 89): `recompiled`, or `unsupported` (CUDA error 222) if the driver is older than the CUDA toolkit that built the library (expected, not observed) | H100: `native` by the rule (exact row, native code; not yet observed; "native" covers the K4 costs only, the performance calibration is still the sm89 one); H200: `approximate` (same table set, matched by architecture) | `mma.sync`; Hopper's `wgmma` is the subject of issues 16, 17 and 22 | `sm90` (K4 costs fitted on an H100, issue 20; performance calibration `default` until issue 23) |
 | RTX PRO 6000 (Blackwell) | 12.0 | 188 | 128 MiB | as for Hopper | `approximate` (`default`) | `mma.sync`: ptxas 13.4.92 rejects integer `wgmma` / `tcgen05` for sm_120a (checked 2026-10-12) | `default` until issue 24 |
 | B200 (never run; no hardware, issue 109, [NOTES-B200.md](NOTES-B200.md)) | 10.0 | 148 (third-party figure; NVIDIA publishes none) | 126.5 MiB (third-party figure) | `recompiled` (expected) | `approximate` (`default`; expected) with `100-real` added to the release list | `mma.sync` (compiles 1:1 to `IMMA` for sm_100a, checked 2026-12-10; its B200 rate is unknown). A `tcgen05` K4 exists, off by default (`IMMERDINK_K4_TCGEN05`, and only when forced). Hopper's `wgmma` does not exist on sm_100a | `default`, with the sm_90 instruction sequences; time predictions from a derived table marked `PREDICTED` |
 | RTX 5090 (not measured; synthetic profile) | 12.0 | 170 | 96 MiB | not run | `approximate` (`default`; `arch` once an sm_120 row exists) | `mma.sync` | `default` |
@@ -49,8 +49,9 @@ Ask for it in C with `imd_device_info(handle, &info)` and `imd_plan_info(plan, &
 | anything below compute capability 8.0 (7.5: a test-only build exists for correctness tests, DESIGN 6h.7) | | | | `unsupported` | `unsupported` | - | - |
 
 "Release build" is `-DIMMERDINK_CUDA_ARCHS="80-real;89;90-real;100-real;120-real"`: machine code for each
-shipped architecture plus portable code of sm_89. Its build time and size are about three to four times
-those of the default (four K4 configurations for each architecture).
+shipped architecture plus portable code of sm_89. Its build time and size were put at about three to
+four times those of the default (four K4 configurations for each architecture) before `100-real` joined the list;
+the list of five has not been measured.
 Rows marked "expected" follow from the rules in [NOTES-18.md](NOTES-18.md) and the measurements in it; the
 first campaign run (R1) prints the real status of each cluster card.
 

@@ -109,7 +109,7 @@ element of C:
 A caller should still expect two misses: k 16380 (41.4 predicted against 37.9: KL's own fit at four chunks per row) and
 128 rows (44.6 against 40.5). The gather ratio rests on one measured stride.
 
-**Other cards need their own fit.** Only the RTX 4090 table has the to_pack keys. Without them, every K6 phase is an
+**Other cards need their own fit.** Only the RTX 4090 and H200 tables have the to_pack keys. Without them, every K6 phase is an
 uncalibrated roofline and is marked NOT_MEASURED, so a caller that requires calibrated phases never chooses the call
 there. The H200 has a 50 MB L2 and 132 SMs, which move the k where the second read stops hitting L2. Its fit is the same
 sweep, run with `bench/to_pack_tile.cu` and fitted with `bench/to_pack_fit.py`; the sweep took a few minutes of GPU

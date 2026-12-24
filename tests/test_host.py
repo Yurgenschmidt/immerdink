@@ -1480,7 +1480,7 @@ def suite_perf_v115(cal):
     # below cannot hold either (suite_perf_v117 checks that key).
     ship = cal
     if ship.power["power.byte_f_pj"] != 0.0 or ship.warm["warm.pack_l2_bytes"] != 0.0 or \
-            any(ship.extra[kk] != 0.0 for kk in V118_KEYS):
+            any(ship.extra[kk] != 0.0 for kk in PRE30_KEYS):
         ts = ship.format()
         if bytes(host.Calibration.parse(ts)._raw) != bytes(ship._raw):
             raise Fail("the shipped calibration does not round trip")
@@ -1489,7 +1489,7 @@ def suite_perf_v115(cal):
         e0 = dict(ship.extra)
         e0["power.byte_f_pj"] = 0.0
         e0["warm.pack_l2_bytes"] = 0.0
-        e0.update({kk: 0.0 for kk in V118_KEYS})  # v1.18: the v7..v10 view has none of them
+        e0.update({kk: 0.0 for kk in PRE30_KEYS})  # v1.18: the v7..v10 view has none of them
         cal = host.Calibration.from_values(ship.meta, ship.params, extra=e0)
         count += 1
     # (1) without byte_f the text has no key; an explicit 0 is the same calibration, bit for
@@ -1640,7 +1640,7 @@ def suite_perf_v117(cal):
     # (1) the base: the shipped calibration without the three (an API-11 calibration)
     params = dict(cal.params, **{"kf.elem": 0.0, "pack.dram": 0.0})
     extra = dict(cal.extra, **{"warm.pack_l2_bytes": 0.0})
-    extra.update({kk: 0.0 for kk in V118_KEYS})  # v1.18: the v11 view has none of them
+    extra.update({kk: 0.0 for kk in PRE30_KEYS})  # v1.18: the v11 view has none of them
     extra = {k: v for k, v in extra.items() if not k.startswith(("to_pack.", "dram."))}  # nor v27 or v28 keys
     base = host.Calibration.from_values(cal.meta, params, extra=extra)
     tb = base.format()
@@ -1728,7 +1728,7 @@ def suite_perf_v117(cal):
     # v1.18 keys): its v11 view predicts as the full calibration
     if cal.params["pack.dram"] > 0:
         c117 = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-            {kk: 0.0 for kk in V118_KEYS + V28_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
+            {kk: 0.0 for kk in PRE30_KEYS + V28_KEYS}, **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"]})))
         t117 = c117.format().encode()
         st, v11e, _ = _sized_calib("imd_perf_calib_parse_ex", V11_CALIB_SIZE, t117, len(t117))
         if st != 0 or preds(host.Calibration(v11e, host.load())) != preds(c117):
@@ -1740,7 +1740,7 @@ def suite_perf_v117(cal):
     if st != 0:
         raise Fail("v11 view (default)")
     deg = host.Calibration.from_values(cal.meta, cal.params, extra=dict(cal.extra, **dict(
-        {kk: 0.0 for kk in V118_KEYS + V28_KEYS},
+        {kk: 0.0 for kk in PRE30_KEYS + V28_KEYS},
         **{"warm.pack_l2_bytes": cal.warm["warm.l2_bytes"] if cal.params["pack.dram"] > 0 else 0.0})))
     if preds(host.Calibration(v11d, host.load())) != preds(deg):
         raise Fail("the shipped calibration's v11 view is not the documented degraded view")
@@ -1750,6 +1750,9 @@ def suite_perf_v117(cal):
 
 V118_KEYS = ("power.clock_boost_mhz", "power.act_w", "power.act_gap_us", "power.dram_pj",
              "warm.call_ns", "warm.clean_byte", "warm.pack_l2_planes")
+# the keys a struct view from before host API 30 cannot hold: V118_KEYS and the v30 DRAM-floor key
+# (DESIGN §6c.14), so such a view predicts without the floor
+PRE30_KEYS = V118_KEYS + ("l2_physical_bytes",)
 V12_CALIB_SIZE = 3688  # sizeof(imd_perf_calib_t) of host API 12
 V28_KEYS = ("dram.stream_bytes_per_s", "dram.gather_ratio")  # host API 28 (§6c.1 "DRAM floor")
 
@@ -1774,7 +1777,7 @@ def suite_perf_v118(cal):
 
     # (1) the base: the shipped calibration without the seven keys (an API-12 calibration)
     extra0 = dict({k: v for k, v in cal.extra.items() if not k.startswith(("to_pack.", "dram."))},  # nor v27 or v28
-                  **{kk: 0.0 for kk in V118_KEYS})
+                  **{kk: 0.0 for kk in PRE30_KEYS})  # v30: and no DRAM floor of the call
     base = host.Calibration.from_values(cal.meta, cal.params, extra=extra0)
     tb = base.format()
     if any(f"\n{kk} = " in tb for kk in V118_KEYS):
@@ -2253,6 +2256,205 @@ def suite_perf_v28(cal):
     return n + 1
 
 
+def suite_perf_user_tables(cal):
+    """DESIGN §6c.12 (host API 30): time tables made by users. The keys cc / kernels / library /
+    scope (grammar, the sm90 rule, round trip, marks), imd_perf_kernels_id and the lookup
+    imd_perf_calib_for_device_ex on temporary directories. Returns the number of checks."""
+    count = 0
+
+    def refused(text, reason):
+        try:
+            host.Calibration.parse(text)
+        except host.CalibrationError as e:
+            if e.reason != reason:
+                raise Fail(f"refused with {e.reason}, want {reason}: {e}")
+            return
+        raise Fail(f"accepted, want {reason}")
+
+    bw_name, h100_name, rtx = ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA H100 80GB HBM3",
+                               "NVIDIA GeForce RTX 4090")
+    bw, _ = host.Calibration.for_device((12, 0), 188, bw_name)
+    h100, _ = host.Calibration.for_device((9, 0), 132, h100_name)
+    # (1) kernel numbers by table set
+    for cc, want in (((8, 0), 1), ((8, 6), 1), ((8, 9), 1), ((12, 0), 1), ((9, 0), 1), ((7, 5), 0),
+                     ((10, 0), 1)):
+        if host.perf_kernels_id(cc) != want:
+            raise Fail(f"perf_kernels_id({cc}) = {host.perf_kernels_id(cc)}, want {want}")
+        count += 1
+
+    def user(base, date="2026-12-10T21:00:00Z", **keys):
+        ex = dict(base.extra, **keys)
+        return host.Calibration.from_values(dict(base.meta, date=date), base.params, None, ex)
+
+    # (2) grammar and round trip
+    u = user(bw, cc="12.0", kernels=1, library="d7017b1", scope="full")
+    t = u.format()
+    for line in ("cc = 12.0\n", "kernels = 1\n", "library = d7017b1\n", "scope = full\n"):
+        if line not in t:
+            raise Fail(f"format lacks {line!r}")
+        count += 1
+    if host.Calibration.parse(t).format() != t or bytes(host.Calibration.parse(t)._raw) != bytes(u._raw):
+        raise Fail("a user table does not round trip")
+    if u.extra["cc"] != "12.0" or u.extra["kernels"] != 1 or u.source is not None:
+        raise Fail(f"extra / source of a parsed user table: {u.extra.get('cc')} {u.source}")
+    if bw.format() == t or "kernels =" in bw.format() or "cc =" in cal.format():
+        raise Fail("a shipped table gained a user key")
+    count += 3
+    refused(t.replace("kernels = 1\n", ""), "MISSING_KEY")
+    refused(t.replace("cc = 12.0\n", ""), "MISSING_KEY")
+    for bad in ("12", "12.10", "0.0", "100.0", "a.b", "12.0.1"):
+        refused(t.replace("cc = 12.0", f"cc = {bad}"), "VALUE")
+    for bad in ("0", "-1", "1000001", "1.5"):
+        refused(t.replace("kernels = 1\n", f"kernels = {bad}\n"), "VALUE")
+    refused(t.replace("library = d7017b1", "library = " + "x" * 48), "TOO_LONG")
+    refused(t.replace("library = d7017b1", "library ="), "VALUE")
+    refused(t.replace("scope = full", "scope = two words"), "VALUE")
+    refused(t.replace("format = 2", "format = 1"), "FORMAT2_KEY")
+    host.Calibration.parse(t.replace("scope = full", "scope = quick:ehrenfest"))  # kept, skipped later
+    count += 16
+    # the sm90 rule: a 9.0 table has the sm90 class with the same number; no other card's has it
+    hu = user(h100, cc="9.0", kernels=1, scope="full")
+    if not hu.has_sm90 or host.Calibration.parse(hu.format()).format() != hu.format():
+        raise Fail("an H100 user table")
+    refused(hu.format().replace("\nkernels = 1\n", "\nkernels = 2\n"), "INCONSISTENT")  # not sm90.kernels
+    refused(hu.format().replace("cc = 9.0", "cc = 12.0"), "INCONSISTENT")
+    refused(t.replace("cc = 12.0", "cc = 9.0"), "INCONSISTENT")
+    count += 4
+    # marks: a number of another build is OTHER_KERNELS; the keys alone mark nothing
+    if host.perf_marks(calib=u) != frozenset():
+        raise Fail(f"marks of a user table read from text: {host.perf_marks(calib=u)}")
+    if host.perf_marks(calib=host.Calibration.parse(t.replace("kernels = 1\n", "kernels = 7\n"))) != {"OTHER_KERNELS"}:
+        raise Fail("a table of other kernels is not marked")
+    count += 2
+
+    # (3) the lookup
+    def lookup(d, name=bw_name, cc=(12, 0), sms=188):
+        c, m, src, sk = host.Calibration.for_device_ex(cc, sms, name, d)
+        return c, m, src, {os.path.basename(p): r for p, r in sk}
+
+    old_env = os.environ.pop("IMMERDINK_CALIB_DIR", None)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, text):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            put("a.calib", t)
+            put("b-older.calib", user(bw, date="2026-12-09T08:00:00Z", cc="12.0", kernels=1).format())
+            put("noke.calib", bw.format())
+            put("bad.calib", "nonsense\n")
+            put("k2.calib", t.replace("kernels = 1\n", "kernels = 2\n"))
+            put("sm170.calib", t.replace("sm_count = 188", "sm_count = 170"))
+            put("other.calib", t.replace(bw_name, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"))
+            put("quick.calib", t.replace("scope = full", "scope = quick:ehrenfest"))
+            put("ignored.txt", t)
+            os.mkdir(os.path.join(d, "dir.calib"))
+            fifo = hasattr(os, "mkfifo")
+            if fifo:
+                os.mkfifo(os.path.join(d, "fifo.calib"))  # never opened: the lookup cannot block
+            c, m, src, sk = lookup(d)
+            want = {"b-older.calib": "SUPERSEDED", "noke.calib": "NO_KEYS", "bad.calib": "INVALID",
+                    "k2.calib": "OTHER_KERNELS", "sm170.calib": "OTHER_CARD", "other.calib": "OTHER_CARD",
+                    "quick.calib": "SCOPE"}
+            if fifo:
+                want["fifo.calib"] = "UNREADABLE"
+            if src != "USER" or m != {"USER_TABLE"} or c.meta["date"] != "2026-12-10T21:00:00Z" or \
+                    c.source != "USER" or sk != want:
+                raise Fail(f"lookup: {src} {m} {c.meta['date']} {sk}")
+            if host.perf_marks(calib=c) != {"USER_TABLE"} or c.format() != t:
+                raise Fail("the chosen table's marks or text")
+            count += 3
+            # a tie on the date goes to the greater file name; a newer date wins over the name
+            put("z-same.calib", t.replace("library = d7017b1", "library = zzz"))
+            c, _, _, sk = lookup(d)
+            if c.extra["library"] != "zzz" or sk.get("a.calib") != "SUPERSEDED":
+                raise Fail(f"tie: {c.extra['library']} {sk.get('a.calib')}")
+            put("0-newest.calib", user(bw, date="2026-12-11T00:00:00Z", cc="12.0", kernels=1).format())
+            c, _, _, sk = lookup(d)
+            if c.meta["date"] != "2026-12-11T00:00:00Z" or sk.get("z-same.calib") != "SUPERSEDED":
+                raise Fail("the newest date does not win")
+            count += 2
+            # another card: nothing of its own here, its shipped table; the 5090 a stand-in
+            c, m, src, sk = lookup(d, rtx, (8, 9), 128)
+            if src != "SHIPPED_CARD" or m != frozenset() or c.format() != cal.format() or \
+                    set(sk.values()) - {"OTHER_CARD", "INVALID", "NO_KEYS", "UNREADABLE"}:
+                raise Fail(f"4090 with a Blackwell directory: {src} {m} {sk}")
+            c, m, src, _ = lookup(d, "NVIDIA GeForce RTX 5090", (12, 0), 170)
+            if src != "DEFAULT" or m != {"OTHER_CARD"} or c.format() != bw.format():
+                raise Fail(f"5090: {src} {m}")
+            count += 2
+            # "" = no directory; None = the environment variable, unset = none
+            _, _, src, sk = lookup("")
+            _, _, src2, sk2 = lookup(None)
+            os.environ["IMMERDINK_CALIB_DIR"] = d
+            _, m3, src3, _ = lookup(None)
+            os.environ["IMMERDINK_CALIB_DIR"] = ""
+            _, _, src4, _ = lookup(None)
+            del os.environ["IMMERDINK_CALIB_DIR"]
+            if (src, sk, src2, sk2, src3, m3, src4) != ("SHIPPED_CARD", {}, "SHIPPED_CARD", {}, "USER",
+                                                        {"USER_TABLE"}, "SHIPPED_CARD"):
+                raise Fail(f"directory choice: {src} {src2} {src3} {src4}")
+            count += 4
+        # a directory that does not exist: reported, not an error
+        _, _, src, sk = lookup("/nonexistent/immerdink-calib")
+        if src != "SHIPPED_CARD" or list(sk.values()) != ["UNREADABLE"]:
+            raise Fail(f"missing directory: {src} {sk}")
+        # an H100 user table is chosen for the H100, with the sm90 class's own mark
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "h100.calib"), "w") as f:
+                f.write(hu.format())
+            c, m, src, sk = lookup(d, h100_name, (9, 0), 132)
+            if src != "USER" or m != {"USER_TABLE", "APPROXIMATE"} or not c.has_sm90 or sk:
+                raise Fail(f"H100 user table: {src} {m} {sk}")
+            _, _, src, sk = lookup(d, "NVIDIA H200", (9, 0), 132)
+            if src != "SHIPPED_CARD" or sk != {"h100.calib": "OTHER_CARD"}:
+                raise Fail(f"H200 with an H100 user table: {src} {sk}")
+        # B200 (host API 29): its predicted table until a user's own is there; the bits do not mix
+        b200, _ = host.Calibration.for_device((10, 0), 148, "NVIDIA B200")
+        with tempfile.TemporaryDirectory() as d:
+            c, m, src, _ = lookup(d, "NVIDIA B200", (10, 0), 148)
+            if src != "SHIPPED_CARD" or m != {"APPROXIMATE", "PREDICTED"} or c.format() != b200.format():
+                raise Fail(f"B200 without a user table: {src} {m}")
+            mine = host.Calibration.from_values(
+                dict(cal.meta, gpu="NVIDIA B200", sm_count=148, date="2026-12-23"), cal.params, None,
+                dict(cal.extra, cc="10.0", kernels=1, scope="full"))
+            with open(os.path.join(d, "b200.calib"), "w") as f:
+                f.write(mine.format())
+            c, m, src, sk = lookup(d, "NVIDIA B200", (10, 0), 148)
+            if src != "USER" or m != {"USER_TABLE"} or c.format() != mine.format() or sk:
+                raise Fail(f"B200 with a user table: {src} {m} {sk}")
+            # its encode form alone: chosen only with the sm_90 kernels' number, and only for a 10.0 card
+            enc = host.Calibration.from_values(dict(b200.meta, version="mine", date="2026-12-24"), b200.params, None,
+                                               dict(b200.extra, cc="10.0", kernels=1, scope="full")).format()
+            for num, want in ((1, "USER"), (7, "OTHER_KERNELS")):
+                with open(os.path.join(d, "enc.calib"), "w") as f:
+                    f.write(enc.replace("\nsm90.kernels = 1\n", f"\nsm90.kernels = {num}\n"))
+                c, m, src, sk = lookup(d, "NVIDIA B200", (10, 0), 148)
+                if (sk.get("enc.calib", "USER") != want or src != "USER" or "OTHER_KERNELS" in m or
+                        (c.meta["version"] == "mine") != (num == 1)):
+                    raise Fail(f"B200 encode form with sm90.kernels {num}: {src} {m} {sk}")
+            for cc in ("8.9", "10.3", "12.0"):
+                refused(enc.replace("\ncc = 10.0\n", f"\ncc = {cc}\n"), "INCONSISTENT")
+            count += 5
+        # NOT_MEASURED: not for a class the user's full table has rates for, except beta; the shipped table keeps it
+        sq = {"i": 4096, "j": 4096, "k": 512}
+        for cal_, beta_only, want in ((h100, False, True), (hu, False, False), (hu, True, True)):
+            p = host.predict("ik,jk->ij", sq, N=8, mode="DIRECT", calib=cal_, alpha_zero=beta_only, beta=beta_only)
+            if ("NOT_MEASURED" in host.perf_marks(p, calib=cal_)) != want:
+                raise Fail(f"NOT_MEASURED of {[q.cls for q in p.phases]}: {host.perf_marks(p, calib=cal_)}")
+            count += 1
+        # the user keys next to the to_pack.* and dram.* keys (host API 27, 28): all survive
+        both = user(cal, cc="8.9", kernels=1, scope="full")
+        if not both.to_pack or both.to_pack != cal.to_pack or not both.dram or both.dram != cal.dram or \
+                bytes(host.Calibration.parse(both.format())._raw) != bytes(both._raw):
+            raise Fail("a user table with to_pack.* and dram.* keys")
+        count += 6
+    finally:
+        if old_env is None:
+            os.environ.pop("IMMERDINK_CALIB_DIR", None)
+        else:
+            os.environ["IMMERDINK_CALIB_DIR"] = old_env
+    return count
+
 def suite_perf_v119(cal):
     """DESIGN v1.19 §6c.9 (host API 13, no struct growth): the optional key warm.kl_drop, the
     share of the REPEAT / WARM saving that KL reads do not get (stored in the last parameter
@@ -2534,7 +2736,13 @@ def suite_perf_b200(cal):
         raise Fail("the B200 table must have the encode form alone")
     if host.perf_marks(calib=b200) != {"APPROXIMATE", "PREDICTED"}:
         raise Fail("perf_marks of the B200 table")
-    count += 5
+    # the DRAM floor (§6c.14): this bandwidth-bound call was predicted 1.7x faster than its bytes allow
+    ext = {"i": 21, "a": 978, "j": 21, "b": 978}
+    p = host.predict("ia,jb->iajb", ext, N=8, calib=b200)
+    want = (8 * 21**2 * 978**2 - 132644864) / 7.7e12  # A and B fit in the L2; C's excess at the peak rate
+    if abs(p.floor_s / want - 1) > 1e-12 or p.time_s != p.floor_s:
+        raise Fail(f"B200 DRAM floor {p.floor_s}, expected {want}; time {p.time_s}")
+    count += 6
     # the encode form alone: KL phases of class sm90, K4 of an mma.sync class, the reference table set's K4 rule
     h200, _ = host.Calibration.for_device((9, 0), 132, "NVIDIA H200")
     for spec, ext in (("ik,jk->ij", {"i": 4096, "j": 4096, "k": 4096}), ("ik,jk->ij", {"i": 2048, "j": 2048, "k": 32768}),
@@ -2563,6 +2771,158 @@ def suite_perf_b200(cal):
     if host.perf_marks(calib=d4) != {"PREDICTED"}:
         raise Fail("PREDICTED on a table without the sm90 class")
     return count + 2
+
+
+def suite_perf_floor(cal):
+    """DESIGN §6c.14 (host API 30): the call-level DRAM floor. The key l2_physical_bytes (grammar,
+    round trip, written only when set), no key = no floor (bit-identical predictions), the floor's
+    formula on an outer product and a pack, time_s / time_lo_s at least it, a packed operand and a
+    broadcast read count no bytes. Returns the number of checks."""
+    count = 0
+    ex = dict(cal.extra)
+    ex.pop("l2_physical_bytes", None)
+    nofl = host.Calibration.from_values(cal.meta, cal.params, extra=ex)
+    l2, peak = 50.0 * 2**20, cal.meta["peak_dram_bytes_per_s"]
+    fl = host.Calibration.from_values(cal.meta, cal.params, extra=dict(ex, l2_physical_bytes=l2))
+    t0, t1 = nofl.format(), fl.format()
+    if "l2_physical_bytes" in t0 or f"\nl2_physical_bytes = {int(l2)}\n" not in t1:
+        raise Fail("l2_physical_bytes written although 0, or not written")
+    back = host.Calibration.parse(t1)
+    if bytes(back._raw) != bytes(fl._raw) or back.format() != t1:
+        raise Fail("l2_physical_bytes round trip")
+    if bytes(host.Calibration.parse(t0 + "l2_physical_bytes = 0\n")._raw) != bytes(nofl._raw):
+        raise Fail("l2_physical_bytes = 0 is not the calibration without the key")
+    for bad, reason in (("-1", "VALUE"), ("x", "VALUE")):
+        try:
+            host.Calibration.parse(t0 + f"l2_physical_bytes = {bad}\n")
+            raise Fail(f"accepted l2_physical_bytes = {bad}")
+        except host.CalibrationError as e:
+            if e.reason != reason or e.key != "l2_physical_bytes":
+                raise Fail(f"l2_physical_bytes = {bad}: {e.reason} {e.key}")
+    count += 5
+    # the outer product ia,jb->iajb of the T103 finding (3.37 GB written): bandwidth-bound
+    ext = {"i": 21, "a": 978, "j": 21, "b": 978}
+    p0 = host.predict("ia,jb->iajb", ext, N=8, calib=nofl)
+    p1 = host.predict("ia,jb->iajb", ext, N=8, calib=fl)
+    inp, out = 8.0 * 2 * 21 * 978, 8.0 * 21 * 978 * 21 * 978
+    want = (max(0.0, inp - l2) + max(0.0, out - l2)) / peak
+    if p0.floor_s != 0 or abs(p1.floor_s - want) > 1e-12 * want:
+        raise Fail(f"outer product floor {p1.floor_s} != {want} (or nonzero without the key)")
+    if p1.time_s != max(p0.time_s, want) or p1.time_lo_s < p1.floor_s or p1.time_hi_s < p1.time_s:
+        raise Fail("time_s / band not clamped at the floor")
+    count += 2
+    # a floor that binds (peak DRAM 0.4 TB/s): time = floor, band low = floor, band high from it
+    slow = host.Calibration.from_values(dict(cal.meta, peak_dram_bytes_per_s=0.4e12), cal.params,
+                                        extra=dict(ex, l2_physical_bytes=l2))
+    q0 = host.predict("ia,jb->iajb", ext, N=8, calib=nofl)
+    q1 = host.predict("ia,jb->iajb", ext, N=8, calib=slow)
+    wq = (max(0.0, inp - l2) + max(0.0, out - l2)) / 0.4e12
+    if abs(q1.floor_s - wq) > 1e-12 * wq or not q1.floor_s > q0.time_s * 1.5:
+        raise Fail("the binding case does not bind")
+    if q1.time_s != q1.floor_s or q1.time_lo_s != q1.floor_s or not q1.time_hi_s >= q1.time_s or \
+            abs(sum(p.time_s for p in q1.phases) - sum(p.time_s for p in q0.phases)) > 1e-15:
+        raise Fail("a binding floor: time / band not clamped, or the phases changed")
+    # an edited band below 1 (the parser allows it): the interval never inverts
+    bad = dict(slow.extra, **{k: (0.5, 0.9) for k in slow.extra if k.startswith("band.call")})
+    q2 = host.predict("ia,jb->iajb", ext, N=8, calib=host.Calibration.from_values(
+        slow.meta, slow.params, extra=bad))
+    if not (q2.time_lo_s <= q2.time_s <= q2.time_hi_s):
+        raise Fail("a band below 1 inverts the floored interval")
+    count += 3
+    # format 1 has no floor (the key is format 2): a format-1 struct with the field set predicts as
+    # its own format-1 text does
+    raw = host._PerfCalib.from_buffer_copy(bytes(fl._raw))
+    raw.format = 1
+    f1 = host.Calibration(raw, host.load())
+    if host.predict("ia,jb->iajb", ext, N=8, calib=f1).floor_s != 0:
+        raise Fail("a format-1 calibration predicts with the DRAM floor")
+    count += 1
+    # §6c.12 strings: what would not parse back is refused (a line break would inject a key)
+    # (set in the struct: from_values assembles text, where a line break is already a new line)
+    for kk, v in (("library", b"abc\nl2_physical_bytes = 1e30"), ("scope", b"my scope"),
+                  ("library", b" padded")):
+        raw = host._PerfCalib.from_buffer_copy(bytes(nofl._raw))
+        setattr(raw, kk, v)
+        try:
+            host.Calibration(raw, host.load()).format()
+            raise Fail(f"{kk} = {v!r} formatted")
+        except host.ImmerdinkError:
+            pass
+        count += 1
+    # small and compute-bound calls: the floor does not bind; predictions identical to no key
+    for spec, e in (("ik,jk->ij", {"i": 512, "j": 512, "k": 512}),
+                    ("ik,jk->ij", {"i": 4096, "j": 4096, "k": 4096})):
+        a, b = host.predict(spec, e, N=8, calib=nofl), host.predict(spec, e, N=8, calib=fl)
+        if a.time_s != b.time_s or a.time_lo_s != b.time_lo_s or b.floor_s > b.time_s:
+            raise Fail(f"floor changed a non-bound call {e}")
+        count += 1
+    fls0 = host.Calibration.from_values(cal.meta, cal.params, extra=dict(ex, l2_physical_bytes=2.0**20))
+    # a packed A: its bytes are read from the pack (§6c.14 counts the pack call's own floor)
+    e = {"i": 65536, "j": 64, "k": 16384}
+    pa = host.pack_desc_for("ik,jk->ij", e, operand=0, N=8)
+    pp = host.predict("ik,jk->ij", e, N=8, packing=(pa, None), calib=fl)
+    pu = host.predict("ik,jk->ij", e, N=8, calib=fl)
+    bb, cc = 8.0 * 64 * 16384, 8.0 * 65536 * 64
+    if abs(pp.floor_s - (max(0, bb - l2) + max(0, cc - l2)) / peak) > 1e-15 or not pu.floor_s > pp.floor_s:
+        raise Fail("a packed operand's bytes are counted in the contract floor")
+    pk = host.predict_pack(pa, calib=fl)
+    a_bytes = 8.0 * 65536 * 16384
+    if abs(pk.floor_s - (max(0, a_bytes - l2) + max(0, pk.pack_bytes - l2)) / peak) > 1e-15:
+        raise Fail("the pack floor is not (operand, pack buffer)")
+    count += 2
+    # a product written as a reader's pack: the output is the pack, not C (host API 27's prediction)
+    e3 = {"i": 4096, "j": 4096, "k": 64, "l": 8}
+    rd = host.pack_desc_for("ij,lj->il", e3, operand=0, N=8)
+    tp0 = host.predict_to_pack("ik,jk->ij", e3, reader=rd, N=8, calib=nofl)
+    tp1 = host.predict_to_pack("ik,jk->ij", e3, reader=rd, N=8, calib=fls0)
+    wt = (max(0.0, 2 * 8.0 * 4096 * 64 - 2.0**20) + max(0.0, tp1.pack_bytes - 2.0**20)) / peak
+    if tp1.status != "SUCCESS" or tp0.floor_s != 0 or abs(tp1.floor_s - wt) > 1e-12 * wt or \
+            tp1.time_s != max(tp0.time_s, wt):
+        raise Fail(f"to_pack floor {tp1.floor_s} != {wt} ({tp1.status})")
+    # a piece of a pack: its own elements in, its rows out; imd_pack_begin has no floor
+    lay = host.pack_layout(rd)
+    whole = host.predict_pack(rd, calib=fls0)
+    parts = 0.0
+    for start, n in ((0, 1024), (1024, 3072)):
+        pc = host.predict_pack_piece(rd, (start, 0), (n, 4096), calib=fls0)
+        wp = (max(0.0, 8.0 * n * 4096 - 2.0**20) + max(0.0, n * (3.0 + 8 * lay.k_hat) - 2.0**20)) / peak
+        if pc.status != "SUCCESS" or abs(pc.floor_s - wp) > 1e-12 * wp or not pc.time_s >= wp:
+            raise Fail(f"piece floor {pc.floor_s} != {wp} ({pc.status})")
+        parts += pc.floor_s
+    if not 0 < parts <= whole.floor_s:
+        raise Fail(f"the pieces' floors {parts} exceed the pack's {whole.floor_s}")
+    if host.predict_pack_begin(rd, calib=fls0).floor_s != 0:
+        raise Fail("imd_pack_begin has a call floor")
+    count += 5
+    # beta != 0 reads C: its bytes join the inputs
+    pb = host.predict("ia,jb->iajb", ext, N=8, beta=True, calib=fl)
+    if abs(pb.floor_s - (max(0.0, inp + out - l2) + max(0.0, out - l2)) / peak) > 1e-12 * pb.floor_s:
+        raise Fail("beta != 0: C's read is not in the floor")
+    # alpha = 0 (the beta-only call, §3.7) reads neither A nor B
+    l2s = float(2**20)  # 1 MiB: below B (2 MiB) and C (4 MiB), so each byte counted shows
+    fls = host.Calibration.from_values(cal.meta, cal.params, extra=dict(ex, l2_physical_bytes=l2s))
+    big = {"i": 8192, "a": 4096, "j": 64}
+    pz0 = host.predict("ia,ja->ij", big, N=8, alpha_zero=True, beta=True, calib=fls)
+    cz = 8.0 * 8192 * 64
+    wa = (max(0.0, cz - l2s) + max(0.0, cz - l2s)) / peak
+    if abs(pz0.floor_s - wa) > 1e-12 * wa:
+        raise Fail("alpha = 0: A or B counted, or C's read missing, in the floor")
+    count += 2
+    # a broadcast operand (stride 0) reads one element per broadcast row
+    A = ((21, 978), (978, 0), (0, 1))
+    B = ((21, 978), (978, 1), (2, 3))
+    Cd = ((21, 978, 21, 978), (978 * 21 * 978, 21 * 978, 978, 1), (0, 1, 2, 3))
+    l2b = 262144.0  # 256 KiB: above A's 21 distinct elements + B, below A counted in full + B
+    flb = host.Calibration.from_values(cal.meta, cal.params, extra=dict(ex, l2_physical_bytes=l2b))
+    pz = host.predict((A, B, Cd), N=8, calib=flb)
+    if pz.status != "SUCCESS":
+        raise Fail(f"broadcast operand: {pz.status}")
+    if pz.status == "SUCCESS":
+        wz = (max(0.0, 8.0 * (21 + 21 * 978) - l2b) + max(0.0, out - l2b)) / peak
+        if abs(pz.floor_s - wz) > 1e-12 * wz:
+            raise Fail("a stride-0 label is counted in the floor")
+        count += 1
+    return count
 
 
 def suite_perf_sm90(cal):
@@ -3205,6 +3565,12 @@ def suite_perf(args):
     n_b200 = suite_perf_b200(cal)  # DESIGN §6c.11 (host API 29, issue 109: the predicted B200 table)
     if args.verbose:
         print(f"  ok  predicted B200 table: {n_b200} checks")
+    n_user = suite_perf_user_tables(cal)  # DESIGN §6c.12 (host API 30, tables made by users)
+    if args.verbose:
+        print(f"  ok  user tables: {n_user} checks")
+    n_floor = suite_perf_floor(cal)  # DESIGN §6c.14 (host API 30, the DRAM floor)
+    if args.verbose:
+        print(f"  ok  DRAM floor: {n_floor} checks")
     n_v119 = suite_perf_v119(cal)  # DESIGN v1.19 §6c.9 (host API 13, warm.kl_drop)
     n_v120 = suite_perf_v120(cal)  # DESIGN v1.20 §6c.10 (kl.chain)
     n_v28 = suite_perf_v28(cal)  # host API 28, DESIGN §6c.1 "DRAM floor"
