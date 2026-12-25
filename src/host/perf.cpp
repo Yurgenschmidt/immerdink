@@ -565,7 +565,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   P.hw_tile = tile;
   // §6i.7 routing: the plan's (a device plan), else the shared rule (hw_rules.hpp)
   const bool routed = e.hw_tile >= 0 ? e.hw_route
-                                     : hw_route_rule(affine, hv.acc[2].row, sm90, tile, e.k, kHwRouteKmin);
+                                     : hw_route_rule(affine, hv.acc[2].row, sm90, tile, e.k, kHwRouteDefault);
   // §6i.7: the narrow last columns, the plan's (a device plan) or the rule's for that tile
   ExecPlan en = e;
   en.hw_narrow = e.hw_tile >= 0 ? e.hw_narrow

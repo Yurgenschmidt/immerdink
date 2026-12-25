@@ -145,7 +145,7 @@ bool& hw_k8();
 // Step 2 routing (§6i.7, imd_test_set_hw_route): fully affine HWGEMM plans created afterwards run
 // through the own kernel when they are on the Sm90 family, C is row-major (the GEMM is not
 // transposed: the own kernel's paired C stores), their tile is 128x128 or 64x128 and k >= this
-// value (hw_route_rule). Default kHwRouteKmin (hw_rules.hpp, measured in J1); -1: never, every
+// value (hw_route_rule). Default kHwRouteDefault (hw_rules.hpp: a limit per tile); -1: never, every
 // fully affine call runs stage 1's GemmUniversal.
 int64_t& hw_route_kmin();
 
