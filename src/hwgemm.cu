@@ -446,7 +446,7 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   HwOwnCall w = c;
   w.n = c.n - r;
   if (const imd_status_t st = run(w); st != IMD_STATUS_SUCCESS) return st;
-  w.n = c.n, w.j_begin = c.n - r, w.tile = kHw64x64;
+  w.n = c.n, w.j_begin = c.n - r, w.tile = sm90 && hw_k8() ? kHw128x64 : kHw64x64;
   return run(w);
 }
 
