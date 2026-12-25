@@ -1,4 +1,4 @@
-# immerdink — design (v1.22)
+# immerdink — design (v1.28)
 
 This is the single source of truth for *what* v1 computes and *how*.
 - TLA+ specs in `spec/` check the claims marked **[spec: X]** (see `spec/README.md`).
@@ -417,28 +417,32 @@ N = 13; the product A/B is in the v1.14 changelog entry.
     128²·K_c ≤ 2³¹−1`, which bounds every partial sum.
   - K_c must **not** be sized from data: a final sum that fits is not enough under
     `.satfinite` **[spec: OzakiCRT neg_order]**.
+- **What a byte of W is [v1.28].** Not the residue of the sum v, but `W = v·J_l⁻¹ mod p_l` in [0, p_l), with
+  `J_l = 2³² mod p_l`, and `J = 1` for p = 256. The factor makes the reduction cheaper (below) and costs nothing
+  later: every reader of W multiplies the byte by a constant anyway, and the constants contain `J_l` (§3.6, §6j).
 - The epilogue stores u8:
-  - `c = 0`: `W ← acc mod p_l`;
-  - `c > 0`: `W ← (W + acc) mod p_l`.
-- Here `mod` is the **non-negative residue in [0, p_l)**. It must be exact over the
-  reachable input `v ∈ [−K_c'·128², (p_l−1) + K_c'·128²]`.
+  - `c = 0`: v = acc;
+  - `c > 0`: v = acc + J_l·W, because the old byte already has the factor `J_l⁻¹`.
+- It must be exact over the reachable input `v ∈ [−K_c'·128², (p_l−1)·J_l + K_c'·128²]`.
   - Per-modulus exact ranges are in `params_out.json`.
-  - **[v1.13]** For p = 256 the range is `[−2129666048, 2146435327]` (−128·127·K_c' and
+  - **[v1.13]** For p = 256, the widest one, the range is `[−2129666048, 2146435327]` (−128·127·K_c' and
     128²·K_c' + 255); it fits int32 **[cert: cert_kc]** **[spec: apalache Epilogue]**. With
     the old 131056 the maximum was 2147221759.
-- **Realization [cert: cert_barrett; proof: PROOFS R5 `barrett_epilogue`, `barrett_epilogue_v113`]:**
+- **Realization, "pair Montgomery" [cert: cert_pair_epilogue; proof: PROOFS R8; every reachable v:
+  tests/test_mod_exhaustive.cpp]:** all arithmetic mod 2³²,
   - p = 256: `v & 255`;
-  - otherwise: `n = v + bias` (u32, `bias = p·⌈2³¹/p⌉`), `q = umulhi64(⌈2⁶⁴/p⌉, n)`,
-    `v mod p = n − p·q`.
-  - A 32×32 Granlund–Montgomery multiply is **insufficient** for 7 of the moduli.
+  - otherwise: `f = v·g + β` with `g = −p⁻¹ mod 2³²` and `β = B/p`, B a multiple of p;
+    `t = (f ≫ 16) − (256 − p)(f ≫ 24)`; `W = t ≫ 8`.
+  - `t` fits 16 bits, so two values share its multiply: four sums take 6 low multiplies and 5 byte permutes. The
+    Barrett reduction it replaced took 3 multiplies per value, two of them high or wide.
   - The CUTLASS `rem.s32` plus saturating u8 store would silently clamp negative
     remainders to 0. That is wrong.
-- Result: `W_l ≡ (A'B')_īj̄ (mod p_l)`. **[spec: OzakiCRT WCongruent, CRTExact, neg_carry]**
+- Result: `J_l·W_l ≡ (A'B')_īj̄ (mod p_l)`. **[spec: OzakiCRT WCongruent, CRTExact, neg_carry]**
 
 ### 3.6 CRT reconstruction (exact, multi-word) — **[deviation from D10 as first stated]**
 ```
 x ← 0                                        (unsigned L_w-bit word: L32 little-endian u32 limbs)
-for l = 1..N:  y ← (q_l·W_l) mod p_l         (q_l·W_l < 2¹⁶; the 32-bit magic umulhi(·, ⌈2³²/p⌉), mod_p_small32)
+for l = 1..N:  y ← (q'_l·W_l) mod p_l        (q'_l = q_l·J_l mod p_l, §3.5; q'_l·W_l < 2¹⁶; the 32-bit magic umulhi(·, ⌈2³²/p⌉), mod_p_small32)
                x ← x + M_l·y                 (one fused carry chain: t = x_k + M_l,k·y + carry in u64)
                if x ≥ P: x ← x − P           (invariant x < P; peak < 2P ≤ 2^{L_w})
 z ← (x ≤ H) ? x : x − P                      (z ∈ [H+1−P, H] = [−P/2, P/2−1])
@@ -839,7 +843,7 @@ v1.2 keeps the one-launch K1.
 **Per-batch modulus in K4.**
 - One batched launch covers several moduli. A plain `VisitorScalarBroadcast` cannot
   express `slot = z div b`, because that is not linear in z.
-- The epilogue therefore reads `p` and the Barrett constants from a `__constant__` table
+- The epilogue therefore reads `p` and the reduction's constants from a `__constant__` table
   indexed by `g0 + (z0 + z) / b` (z: the tile's batch in the launch, z0: the launch's first
   batch), once per tile.
 - That table is at most 20 entries and needs no workspace.
@@ -902,7 +906,7 @@ Properties checked by **[spec: Pipeline]**:
 - Persistent CTAs (grid = SMs × occupancy) over the launch's tiles in swizzle-8 order;
   each CTA issues the next tile's cp.async prologue before the current tile's epilogue.
 - Epilogue in registers: each thread reduces its accumulators with §3.5's exact reduction
-  (chunk 0: `acc mod p`; later chunks: `(W + acc) mod p` with the old W bytes loaded and
+  (chunk 0: v = acc; later chunks: v = acc + J·W with the old W bytes loaded and
   shuffled to the accumulator layout), packs u8, and a 4×4 word transpose within each lane
   quad gives each thread 16 consecutive bytes of a row (one 128-bit store). No shared
   memory, no barriers. (Until A2: CUTLASS `GemmUniversal` with an `Sm80EVT` epilogue —
@@ -4851,9 +4855,9 @@ only from 4.0 to 2.5 %, and a prediction would first have to solve for the clock
 **File keys** (format 2, all or none): `sm90.wave`, `sm90.wave_k`, `sm90.slot`, `sm90.slot_mod`, `sm90.reread` (ns per
 unit; `wave_k` and `slot` must be > 0), `sm90.kernels` and `band.sm90`. `sm90.kernels` names the kernel set the table was
 measured with. The library's own is `IMD_PERF_SM90_KERNELS`; **raise it with every change to the H100 / H200 encode or
-GEMM kernels that changes their speed.** It is 2 since the wgmma GEMM's epilogue reduces mod p with the 64-bit Barrett of §3.5
-again; the shipped tables are of set 1 and marked `OTHER_KERNELS` until they are measured again (their GEMM phase is about
-3 to 13 % too fast). The predicted B200 table has the encode form alone, which set 2 does not change: it says 2. `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
+GEMM kernels that changes their speed.** It is 3 since the GEMMs store v·2⁻³² mod p (§3.5, v1.28);
+2 reduced mod p with a 64-bit Barrett. The shipped tables are of set 1 and marked `OTHER_KERNELS` until they are measured
+again. The predicted B200 table has the encode form alone, which sets 2 and 3 do not change: it says 3. `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
 hold it.
 
 **API (host API 17).**
@@ -6631,7 +6635,7 @@ Host API 27: the query also reports K6's load and index layout (`load`, `records
 predicts the call (§6c.13). Not yet: the Python front end. The agreement with the caller is docs/NOTES-contract-to-pack.md.
 
 **What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
-element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
+element, the N bytes `W_l = X·J_l⁻¹ mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
 into FP64 outputs (§3.6, §3.7). A **reader** is a later emulated contraction that reads C as a packed operand (§6b):
 its **pack** holds per row a shift σ, a flag byte and N planes of int8 residues (§6b.4). Today a caller pays for K5's
 decode, then `imd_pack`'s pass over the FP64 C, and keeps C's FP64 buffer between the two.
@@ -6696,10 +6700,10 @@ imd_status_t imd_contract_to_pack(imd_plan_t, const imd_operand_t* A, const imd_
 **The method** (proofs: PROOFS L8, R7; constants: `params.to_pack_constants`). For one reader row of k elements h,
 each with its residues `W_l(h)` (bytes in [0, p_l)) and the shift `E(h) = σ_i + τ_j` of its writer row and column:
 
-    w_l  = round(2^64 q_l / p_l),  q_l = (P/p_l)^-1 mod p_l                            per N, exact (cert)
-    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 283)
+    w_l  = round(2^64 q'_l / p_l),  q'_l = (P/p_l)^-1 J_l mod p_l, J_l of §3.5          per N, exact (cert)
+    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 438)
     X    = X0 + u + 256 j,  X0 = ⌊z P / 2^64⌋,  u = (W_0 − X0) mod 256,
-           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 211)
+           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 242)
     D    = RN53(X 2^-E)      the FP64 value K5 would write; σ' = §3.2's RN rule over the row's D
     a'   = RN(D 2^σ'),  computed as  fma(binary64(X), 2^t, 1.5·2^52),  t = σ' − E clamped to [−100, 100]   (L8d)
 
@@ -7879,3 +7883,13 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - The shipped predicted table `src/host/calib/b200_sm100_predicted.calib`; `imd_perf_calib_for_device` returns it for
   compute capability 10.0. Every other card's table and every prediction made with it are bit for bit as before
   (`tools/decision_ident.sh`: only the synthetic B200's lines change).
+
+## v1.28 (§3.5 the stored byte: pair Montgomery; kernel set 3; no API, layout, launch or pack-format change)
+
+- A byte of W is `v·2⁻³² mod p` (p = 256: `v mod 256`) instead of `v mod p`. W is workspace that only the call's own
+  kernels read, so no interface changes; the results are bit for bit the same.
+- Changed together: every K4 epilogue (`device/modp.hpp` `epi_word`, `epi_byte`, `epi_add_old`), the CRT multipliers
+  (`q'_l`, table `qs`), the binary64 limb constants (`kF64Crt.k`) and `imd_contract_to_pack`'s weights (`kToPack.w`).
+  §6j's decode reads the bytes of the moduli 256 and 255 as plain residues: still true, because 2³² ≡ 1 (mod 255).
+- Why: the reduction is a large part of the INT8 GEMM's time on H100 and H200, and this one needs half the multiplies.
+- `IMD_PERF_SM90_KERNELS` is 3.

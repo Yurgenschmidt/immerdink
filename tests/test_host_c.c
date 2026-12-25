@@ -907,9 +907,9 @@ int main(void) {
       size_t hn = 0;
       int32_t mk = -1;
       imd_perf_calib_error_t e;
-      /* the shipped H100 and H200 tables were measured with kernel set 1; the library has set 2 */
+      /* the shipped H100 and H200 tables were measured with kernel set 1; the library has set 3 */
       const int32_t kH90 = IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_KERNELS;
-      CHECK(IMD_PERF_SM90_KERNELS == 2);
+      CHECK(IMD_PERF_SM90_KERNELS == 3);
       memset(&card, 0, sizeof card);
       card.struct_size = sizeof card, card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
       strcpy(card.name, "NVIDIA H200");

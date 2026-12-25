@@ -1,5 +1,5 @@
-// Exact constant-divisor reductions of DESIGN §3.5 and §3.6, usable from host C++ and
-// CUDA device code (the CPU exhaustive test runs this exact code; cert_barrett and
+// Exact constant-divisor reductions of DESIGN §3.4 to §3.6, usable from host C++ and
+// CUDA device code (the CPU exhaustive test runs this exact code; cert_pair_epilogue and
 // cert_crt_y_reduction in spec/params.py prove it).
 #pragma once
 
@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "device/residue.hpp"
+#include "immerdink/detail/constants.hpp"
 
 #if defined(__CUDACC__)
 #  define IMD_HD __host__ __device__ __forceinline__
@@ -27,50 +28,60 @@ IMD_HD uint64_t umulhi64(uint64_t a, uint64_t b) {
 #endif
 }
 
-// umulhi64(a, n) for a 32-bit n, from 32-bit words (A2): with a = ah 2^32 + al,
-// floor(a n / 2^64) = floor((ah n + floor(al n / 2^32)) / 2^32), because dropping the
-// fraction al n / 2^32 - floor(..) < 1 from the integer ah n 2^32 + al n cannot cross a
-// multiple of 2^64; ah n + floor(al n / 2^32) < 2^64. Same value as umulhi64(a, n) (so
-// cert_barrett's proof applies unchanged). On the device: t = umulhi(al, n), then the low
-// and high halves of ah n + t as one carry chain (mad.lo.cc, madc.hi), 3 multiplies instead
-// of the generic 64 x 64 high product (5 instructions + carries).
-IMD_HD uint32_t umulhi64_u32(uint64_t a, uint32_t n) {
-  const auto al = static_cast<uint32_t>(a), ah = static_cast<uint32_t>(a >> 32);
+// __byte_perm and __dp4a (unsigned lanes), with their definitions for the host.
+IMD_HD uint32_t byte_perm(uint32_t a, uint32_t b, uint32_t sel) {
 #if defined(__CUDA_ARCH__)
-  const uint32_t t = __umulhi(al, n);
-  uint32_t q;
-  asm("{\n\t.reg .u32 lo;\n\t"
-      "mad.lo.cc.u32 lo, %1, %2, %3;\n\t"
-      "madc.hi.u32 %0, %1, %2, 0;\n\t}"
-      : "=r"(q)
-      : "r"(ah), "r"(n), "r"(t));
-  return q;
+  return __byte_perm(a, b, sel);
 #else
-  const auto t = static_cast<uint32_t>((uint64_t{al} * n) >> 32);
-  return static_cast<uint32_t>((uint64_t{ah} * n + t) >> 32);
+  const uint64_t x = (uint64_t{b} << 32) | a;
+  uint32_t r = 0;
+  for (int i = 0; i < 4; ++i) r |= (static_cast<uint32_t>(x >> (8 * ((sel >> (4 * i)) & 7u))) & 255u) << (8 * i);
+  return r;
+#endif
+}
+IMD_HD uint32_t dp4a_u8(uint32_t a, uint32_t b, uint32_t acc) {
+#if defined(__CUDA_ARCH__)
+  return __dp4a(a, b, acc);
+#else
+  for (int i = 0; i < 4; ++i) acc += ((a >> (8 * i)) & 255u) * ((b >> (8 * i)) & 255u);
+  return acc;
 #endif
 }
 
-// §3.5 epilogue for p != 256: n = v + bias in [0, 2^32), q = umulhi64(magic, n) = n div p,
-// v mod p = n - p q (all u32 words), exact for v in [epi_vmin, epi_vmax] (cert_barrett).
-// neg_p = 2^32 - p, so n - p q = n + neg_p q mod 2^32 (one IMAD; callers hoist neg_p).
-IMD_HD uint32_t mod_p_barrett_neg(int32_t v, uint32_t neg_p, uint32_t bias, uint64_t magic) {
-  const uint32_t n = static_cast<uint32_t>(v) + bias;
-  return n + neg_p * umulhi64_u32(magic, n);
-}
+// ---- §3.5 epilogue: what K4 stores in a byte of W -----------------------------------------------------------------------
+// For odd p the byte is k = v 2^-32 mod p, NOT v mod p ("pair Montgomery"); every reader of W multiplies by a constant that
+// contains the factor 2^32 (kTables.qs, kF64Crt.k, kToPack.w). For p = 256 it is v & 255. v is any sum in [epi_vmin, epi_vmax].
+//   f = v g + beta (u32);  t = (f >> 16) - (256 - p) (f >> 24);  k = t >> 8
+// Proof: spec/params.py pair_const (conditions: cert_pair_epilogue). t < 2^16, so two values share one multiply for t: four
+// sums cost 6 low multiplies, no high ones, and 5 byte permutes.
 
-IMD_HD uint32_t mod_p_barrett(int32_t v, uint32_t p, uint32_t bias, uint64_t magic) {
-  return mod_p_barrett_neg(v, 0u - p, bias, magic);
+// Bytes 0..3 of the word: the stored bytes of v[0..3].
+template <bool k256>
+IMD_HD uint32_t epi_word(const int32_t (&v)[4], const imd::constants::EpiConst& k) {
+  if constexpr (k256) {
+    return byte_perm(byte_perm(static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]), 0x0040),
+                     byte_perm(static_cast<uint32_t>(v[2]), static_cast<uint32_t>(v[3]), 0x0040), 0x5410);
+  } else {
+    const uint32_t f0 = static_cast<uint32_t>(v[0]) * k.g + k.beta, f1 = static_cast<uint32_t>(v[1]) * k.g + k.beta;
+    const uint32_t f2 = static_cast<uint32_t>(v[2]) * k.g + k.beta, f3 = static_cast<uint32_t>(v[3]) * k.g + k.beta;
+    const uint32_t a0 = byte_perm(f0, f1, 0x7632), a1 = byte_perm(f2, f3, 0x7632);  // the upper halves of f
+    const uint32_t t0 = byte_perm(a0, 0u, 0x4341) * k.negc + a0;                     // the top bytes: two t per multiply
+    const uint32_t t1 = byte_perm(a1, 0u, 0x4341) * k.negc + a1;
+    return byte_perm(t0, t1, 0x7531);
+  }
 }
-
-// §3.5 epilogue: the non-negative residue v mod p for v in the certified reachable range
-// [epi_vmin, epi_vmax]. p = 256: two's-complement mask; otherwise mod_p_barrett.
-IMD_HD uint32_t mod_p_epilogue(int32_t v, uint32_t p, uint32_t bias, uint64_t magic) {
+// The same byte for one sum, any p.
+IMD_HD uint32_t epi_byte(int32_t v, uint32_t p, const imd::constants::EpiConst& k) {
   if (p == 256u) return static_cast<uint32_t>(v) & 255u;
-  return mod_p_barrett(v, p, bias, magic);
+  const uint32_t f = static_cast<uint32_t>(v) * k.g + k.beta;
+  return (((f >> 16) + (f >> 24) * k.negc) >> 8) & 255u;
+}
+// Add-mod: the sum whose stored byte is that of acc plus byte e of the word `old`: acc + j old_e (j = 2^32 mod p; 1 for p = 256).
+IMD_HD int32_t epi_add_old(int32_t acc, uint32_t old, int e, uint32_t j) {
+  return static_cast<int32_t>(dp4a_u8(old, j << (8 * e), static_cast<uint32_t>(acc)));
 }
 
-// §3.6: n mod p for n in [0, 2^16) (n = q_l W_l), same magic, bias 0.
+// §3.4: n mod p for n in [0, 2^16), by magic = ceil(2^64/p) (kTables.magic64).
 IMD_HD uint32_t mod_p_small(uint32_t n, uint32_t p, uint64_t magic) {
   if (p == 256u) return n & 255u;
   const auto q = static_cast<uint32_t>(umulhi64(magic, n));

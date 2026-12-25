@@ -190,6 +190,8 @@ class Plan:
         self.M = [self.P // pl for pl in self.p]
         self.q = [pow(Ml % pl, -1, pl) for Ml, pl in zip(self.M, self.p)]
         assert all(1 <= ql < pl for ql, pl in zip(self.q, self.p))
+        # §3.6: the multiplier of a stored byte of W (§3.5: W = v 2^-32 mod p_l)
+        self.qs = [ql * store_scale(pl) % pl for ql, pl in zip(self.q, self.p)]
         self.T = math.isqrt(self.H)
         assert self.T * self.T <= self.H < (self.T + 1) ** 2
         self.kappa = ceil_sqrt(k) if k > 0 else 0
@@ -466,12 +468,24 @@ def _chunk_dot(ra, rb):
     return sum(map(int.__mul__, ra, rb))
 
 
+def store_scale(p: int) -> int:
+    """§3.5: J = 2^32 mod p (1 for p = 256): a stored byte W of the value v is v J^-1 mod p."""
+    return 1 if p == 256 else (1 << 32) % p
+
+
+def stored(v: int, moduli) -> list:
+    """§3.5: the bytes of W for the integer v, one per modulus."""
+    return [v * pow(store_scale(p), -1, p) % p for p in moduli]
+
+
 def modular_gemm(RA, RBt, p: int, chunk: int):
-    """§3.5: W[i][j] = (sum_h RA[i][h] RBt[j][h]) mod p as u8 planes, chunk by chunk.
+    """§3.5: W[i][j] = J^-1 (sum_h RA[i][h] RBt[j][h]) mod p, J = store_scale(p), as u8 planes, chunk by chunk.
     RA: m rows of k residues; RBt: n columns of B (each k residues)."""
     m, n = len(RA), len(RBt)
     k = len(RA[0]) if m else 0
     W = [[0] * n for _ in range(m)]
+    J = store_scale(p)
+    Jinv = pow(J, -1, p)
     first = True
     for c0 in range(0, k, chunk):
         c1 = min(c0 + chunk, k)
@@ -481,7 +495,9 @@ def modular_gemm(RA, RBt, p: int, chunk: int):
             for j in range(n):
                 acc = _chunk_dot(ra, RBt[j][c0:c1])
                 assert -2**31 <= acc <= INT32_MAX
-                Wi[j] = acc % p if first else (Wi[j] + acc) % p   # store-mod / add-mod
+                v = acc if first else acc + J * Wi[j]             # store-mod / add-mod
+                assert -2**31 <= v <= INT32_MAX
+                Wi[j] = v * Jinv % p
                 assert 0 <= Wi[j] < p <= 256                      # fits u8
         first = False
     return W
@@ -496,13 +512,13 @@ class WordOverflow(AssertionError):
 
 
 def crt(Wl, plan: Plan) -> int:
-    """§3.6: division-free running CRT of the N residues W_l in [0, p_l); returns centered z."""
+    """§3.6: division-free running CRT of the N stored bytes W_l in [0, p_l) (§3.5); returns centered z."""
     x = 0
     limit = 1 << plan.L_w
     for l in range(plan.N):
         pl = plan.p[l]
         assert 0 <= Wl[l] < pl
-        y = (plan.q[l] * Wl[l]) % pl                 # 8-bit x 8-bit
+        y = (plan.qs[l] * Wl[l]) % pl                # 8-bit x 8-bit
         x = x + plan.M[l] * y                        # L_w-bit; M_l y < P
         if x >= limit:
             raise WordOverflow(f"CRT peak {x.bit_length()} bits > L_w = {plan.L_w}")

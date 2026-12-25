@@ -80,7 +80,12 @@ Problem make_problem(uint64_t seed) {
   return P;
 }
 
-int mod_of(int64_t v, int p) { return int(((v % p) + p) % p); }
+// The byte K4 stores for the sum v (DESIGN 3.5): v 2^-32 mod p, v mod 256 for p = 256; the factor by search.
+int stored_of(int64_t v, int p) {
+  int inv = 1;
+  while (p != 256 && (int64_t{1} << 32) % p * inv % p != 1) ++inv;
+  return int(((v % p) + p) % p * inv % p);
+}
 
 // 0: the card's SM count; > 0: the persistent scheduler is told there are this many SMs, so every CTA works through several tiles
 // (the pipeline position carries over between tiles; with ping-pong, both warpgroups alternate, an odd number of tiles leaves one with fewer)
@@ -152,7 +157,7 @@ long long run(const char* name, const Problem& P, int slot0, int batch0, bool ad
       for (int i = 0; i < kM; ++i)
         for (int j = 0; j < kN; ++j) {
           const size_t k = (size_t(z) * kM + i) * kN + j;
-          const int want = add ? mod_of(int64_t(mod_of(P.acc0[k], p)) + P.acc1[k], p) : mod_of(P.acc0[k], p);
+          const int want = stored_of(int64_t(P.acc0[k]) + (add ? P.acc1[k] : 0), p);
           if (W[k] != want) {
             if (bad == 0) first_z = z, first_i = i, first_j = j, first_want = want, first_got = W[k];
             ++bad;
@@ -178,13 +183,12 @@ struct VT {
 
 }  // namespace
 
-// The extreme case: A = B = -128 over a whole K chunk of 131008 (the largest the library issues): every sum is
-// 131008 x 16384 = 2146435072, just inside int32 (the modulus index 3, p = 251, is past that modulus's certified range, epi_vmax[3] = 2047000250: this case is
-// out of contract for it, kept because the Barrett reduction is exact there too, sampled offline), and with W added 2146435327. Store and add, 128 x 256 x 1.
+// The extreme case: A = B = -125, the end of the residue range of modulus index 3 (p = 251), over a whole K chunk of 131008 (the largest the library
+// issues): every sum is 131008 x 15625 = 2047000000, the largest that modulus reaches in store mode. Store and add, 128 x 256 x 1.
 template <class V>
 long long run_extreme(const char* name, bool add) {
   constexpr int M = 128, N = 256, K = 131008;
-  std::vector<int8_t> hA(size_t(M) * K, int8_t(-128)), hB(size_t(N) * K, int8_t(-128));
+  std::vector<int8_t> hA(size_t(M) * K, int8_t(-125)), hB(size_t(N) * K, int8_t(-125));
   int8_t *dA, *dB;
   uint8_t* dW;
   CK(cudaMalloc(&dA, hA.size()));
@@ -225,8 +229,8 @@ long long run_extreme(const char* name, bool add) {
   std::vector<uint8_t> W(size_t(M) * N);
   CK(cudaMemcpy(W.data(), dW, W.size(), cudaMemcpyDeviceToHost));
   const int p = int(imd::constants::kTables.moduli[3]);
-  const int64_t acc = int64_t(K) * 16384;
-  const int want = add ? int(((acc % p) + p + (acc % p)) % p) : int((acc % p + p) % p);
+  const int64_t acc = int64_t(K) * 15625;
+  const int want = stored_of(add ? 2 * acc : acc, p);
   long long bad = ok ? 0 : (long long)W.size();
   if (ok)
     for (uint8_t w : W) bad += w != want;

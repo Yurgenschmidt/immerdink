@@ -246,7 +246,7 @@ def test_primitives():
         pl = o.Plan(N, 1)
         for _ in range(300):
             z = rng.randint(-pl.H, pl.H) if rng.random() < 0.8 else rng.choice((-pl.H, pl.H, 0, -1, 1))
-            W = [z % p for p in pl.p]
+            W = o.stored(z, pl.p)
             assert o.crt(W, pl) == z
 
     # Negative 1 (§2 L_w): 128-bit words at N = 17 overflow for some inputs
@@ -818,9 +818,9 @@ def test_adversarial():
     assert 2 * pl.P <= 2**127
     for _ in range(300):
         z = rng.randint(-pl.H, pl.H)
-        assert o.crt([z % p for p in pl.p], pl) == z
+        assert o.crt(o.stored(z, pl.p), pl) == z
     # worst residues for the running sum: y_l = p_l - 1 for every l
-    Wworst = [((p - 1) * pow(pl.q[l], -1, p)) % p for l, p in enumerate(pl.p)]
+    Wworst = [((p - 1) * pow(pl.qs[l], -1, p)) % p for l, p in enumerate(pl.p)]
     o.crt(Wworst, pl)
     res["A5 CRT word at boundary"] = f"N=16 L_w=126 overflows on {hit}/300 random W; L_w=127 never"
 

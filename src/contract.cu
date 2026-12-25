@@ -499,7 +499,7 @@ static_assert(k5_max_n_ok(), "k5_max_n must cover every N of its limb count");
 
 // ---- K5, one kernel per N (A5, docs/NOTES-A5.md §2) ---------------------------------------
 // The §3.6 running CRT (numerics.cuh crt_step) with N a template parameter: the plane loop,
-// the plane addresses and every constant of a step (p_l, q_l, the 32-bit magic, M_l, P, H)
+// the plane addresses and every constant of a step (p_l, qs_l, the 32-bit magic, M_l, P, H)
 // are compile-time, so a step is its arithmetic only (no runtime-indexed constant loads, no
 // per-step branches on l < N or p = 256, no predicated addresses for unused planes). Until
 // A5 one kernel per limb count L took N as an argument (780 instructions per output at N = 8
@@ -508,7 +508,7 @@ static_assert(k5_max_n_ok(), "k5_max_n must cover every N of its limb count");
 template <int N, int L, int l>
 __device__ __forceinline__ void crt_step_n(uint32_t (&x)[L], uint32_t Wl) {
   constexpr uint32_t p = imd::constants::kTables.moduli[l];
-  constexpr uint32_t q = imd::constants::kTables.q[N][l];
+  constexpr uint32_t q = imd::constants::kTables.qs[N][l];   // of the stored byte W_l = v 2^-32 mod p_l (§3.5)
   constexpr uint32_t m32 = imd::device::kMagic32.m[l];
   const uint32_t y = imd::device::mod_p_small32(q * Wl, p, m32);
   uint32_t M[L], P[L];  // constant-bank operands: every index is compile-time after unrolling

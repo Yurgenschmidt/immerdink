@@ -46,7 +46,7 @@ POISON = 0xA5                                # the model's output buffer starts 
 
 
 class Const:
-    """Per N: the moduli, P, H, T, the CRT weights M_l, q_l and the fixed-point weights w_l (params.to_pack_constants)."""
+    """Per N: the moduli, P, H, T, the CRT weights M_l, qs_l (of a stored byte, §3.5) and the fixed-point weights w_l (params.to_pack_constants)."""
     _cache = {}
 
     def __new__(cls, N):
@@ -54,7 +54,7 @@ class Const:
             return cls._cache[N]
         c = super().__new__(cls)
         tc = params.to_pack_constants(N)
-        c.N, c.p, c.P, c.T, c.M, c.q, c.w, c.B = N, tc["moduli"], tc["P"], tc["T"], tc["M"], tc["q"], tc["w"], tc["B"]
+        c.N, c.p, c.P, c.T, c.M, c.qs, c.w, c.B = N, tc["moduli"], tc["P"], tc["T"], tc["M"], tc["qs"], tc["w"], tc["B"]
         c.H = (c.P - 1) // 2
         cls._cache[N] = c
         return c
@@ -201,8 +201,8 @@ def k6_row(W, E, Er, c, lanes=256, probe=None, stat=None, group=1):
 
 # ---- K6X: the exact path --------------------------------------------------------------------------------------------
 def crt_exact(W, c):
-    """The integer X in [-P/2, P/2) with X = W_l mod p_l (§3.6)."""
-    x = sum(m * ((q * r) % p) for m, q, r, p in zip(c.M, c.q, W, c.p)) % c.P
+    """The integer X in [-P/2, P/2) whose stored bytes are W_l (§3.5, §3.6)."""
+    x = sum(m * ((q * r) % p) for m, q, r, p in zip(c.M, c.qs, W, c.p)) % c.P
     return x - c.P if x > c.H else x
 
 

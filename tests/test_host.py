@@ -2756,8 +2756,8 @@ def suite_perf_sm90(cal):
             raise Fail(f"sm90 pack {kind}: {t[kind]}, want {want}")
     if not t["split"] > 1.2 * t["direct"]:
         raise Fail("sm90 pack: layouts not told apart")
-    # (6) the shipped tables were measured with kernel set 1, the library has set 2: marked; set 2 predicts the same, unmarked
-    new = host.Calibration.parse(text.replace("sm90.kernels = 1\n", "sm90.kernels = 2\n"))
+    # (6) the shipped tables were measured with kernel set 1, the library has set 3: marked; set 3 predicts the same, unmarked
+    new = host.Calibration.parse(text.replace("sm90.kernels = 1\n", "sm90.kernels = 3\n"))
     if host.perf_marks(calib=new) != {"APPROXIMATE"} or host.perf_marks() or \
             host.predict(d, N=8, calib=new) != host.predict(d, N=8, calib=h200):
         raise Fail("sm90.kernels mismatch")

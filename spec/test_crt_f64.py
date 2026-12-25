@@ -18,7 +18,13 @@ import oracle as o  # noqa: E402
 
 
 def residues(z, p):
-    return [z % pl for pl in p]
+    return o.stored(z, p)
+
+
+def largest(c):
+    """z in [0, P) of the bytes W_l = p_l - 1, the largest limb sums, by the textbook formula."""
+    pl = c.plan
+    return sum(M * (qs * (p - 1) % p) for M, qs, p in zip(pl.M, pl.qs, pl.p)) % c.P
 
 
 def corpus(rng):
@@ -48,7 +54,7 @@ def main():
             total += 1
         # the largest residues: W_l = p_l - 1 (the largest limb sums)
         W = [pl - 1 for pl in p]
-        assert c.crt(W) == (-1) % P
+        assert c.crt(W) == largest(c) and residues(largest(c), p) == W
         total += 1
     print(f"ok  {total} residue vectors over N = {o.N_MIN}..{o.N_MAX}: crt_f64 equals oracle.crt")
 
