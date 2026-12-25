@@ -71,6 +71,18 @@
 (*   differ;                                                               *)
 (*   FormatMismatchRejected: if forced apart, the key rejects the pack.    *)
 (*                                                                         *)
+(*   Contraction without the FP64 data (§6b.12): Cmp.nodata ⊆ {"X", "Y"}   *)
+(*   are the packed operands whose data pointer is NULL. The native path   *)
+(*   needs BOTH operands' FP64 values, so a flagged output (flag of either *)
+(*   side, packed or in-line) is NaN; every other output is unchanged.     *)
+(*     NoDataOutcome   exactly that, against the in-line reference;        *)
+(*     NoMissingRead   no FP64 value of an operand in nodata is read.      *)
+(*   Cmp.ndBug: "none" = the design; "reads" = the native path ignores     *)
+(*   nodata; "crt" = a flagged output falls back to the CRT value (finite  *)
+(*   and wrong: the pack holds 0 for a non-finite entry); "ownflag" = NaN  *)
+(*   only if the operand WITHOUT data is flagged (its partner's flag still *)
+(*   takes the native path).                                               *)
+(*                                                                         *)
 (* StreamSpec (state machine): the caller's ordering of imd_pack, the      *)
 (* contracts that read the packed buffer and the FP64 operand (native      *)
 (* path), and a later write of either (a re-pack with new values, a free,  *)
@@ -81,13 +93,16 @@
 (*   imd_pack writes are visible to a contract only through stream order   *)
 (*   or an event (RAW); a later write must wait for the readers (WAR).     *)
 (*   Both are the caller's job: immerdink owns no streams or events.       *)
+(*   Strm.nodata = TRUE: the contracts get data = NULL for X and read the  *)
+(*   packed cells only, so X's FP64 memory may be overwritten or freed as  *)
+(*   soon as the PACK has finished, without waiting for the contracts.     *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
 CONSTANTS
     Cmp,    \* compatibility scenario: [N, rnd, roles, gs, defOrder, both,
-            \*   muts, check, vx, vy]  (MC_PackedOperand.tla)
-    Strm    \* stream scenario: [pack, c1, c2, postSt, post, raw, war]
+            \*   muts, check, vx, vy, ..., nodata, ndBug]  (MC_PackedOperand.tla)
+    Strm    \* stream scenario: [pack, c1, c2, postSt, post, raw, war, nodata]
 
 (* ----------------------------------------------------------------------- *)
 (* Toy parameters (real: moduli 256, 255, 253, ...; k̂ = ⌈k⌉₁₆; n̂ = ⌈n⌉₁₆) *)
@@ -135,6 +150,10 @@ SumF(f, n) == IF n = 0 THEN 0 ELSE f[n - 1] + SumF(f, n - 1)
 ASSUME \A i, j \in 1..Len(Mods) : i # j =>                 \* pairwise coprime
            \A d \in 2..8 : ~(Mods[i] % d = 0 /\ Mods[j] % d = 0)
 ASSUME Cmp.N + 1 <= Len(Mods) /\ Cmp.N >= 2
+\* only a PACKED operand may come without its FP64 data (§6b.12): an in-line
+\* operand is scaled and packed from it (IndexMap checks the rejection)
+ASSUME Cmp.nodata \subseteq (IF Cmp.both THEN {"X", "Y"} ELSE {"X"})
+ASSUME Cmp.ndBug \in {"none", "reads", "crt", "ownflag"}
 ASSUME \A n \in {Cmp.N, Cmp.N + 1} : Kappa[KP] < T(n)   \* §3.2 RN acceptance holds
 
 (* §3.1-§3.3 for one row (raw: k̄ -> value, INF allowed) *)
@@ -317,7 +336,14 @@ PackedW(c, role, g) ==
 PackedOut(c, W) ==
     LET sy == IF Cmp.both THEN c.yb.sig ELSE c.il.y.sig
         fy == IF Cmp.both THEN c.yb.flag ELSE c.il.y.flag
-    IN Out(c.xb.sig, c.xb.flag, sy, fy, W, c.po)
+        o  == Out(c.xb.sig, c.xb.flag, sy, fy, W, c.po)
+        \* the flags that turn the output into NaN when data is missing
+        nan == IF Cmp.ndBug = "ownflag"
+               THEN ("X" \in Cmp.nodata /\ c.xb.flag) \/ ("Y" \in Cmp.nodata /\ fy)
+               ELSE c.xb.flag \/ fy
+    IN IF Cmp.nodata = {} \/ Cmp.ndBug = "reads" \/ ~nan THEN o
+       ELSE IF Cmp.ndBug = "crt" THEN [kind |-> "crt", z |-> CRT(W), s |-> c.xb.sig + sy]
+       ELSE [kind |-> "nan"]
 
 (* ----------------------------------------------------------------------- *)
 (* CompatSpec                                                               *)
@@ -350,6 +376,20 @@ WEqual     == OK(mut) => LET c == Ctx(mut) IN
 CEqual     == OK(mut) => LET c == Ctx(mut) IN
                  \A role \in Cmp.roles, g \in Cmp.gs :
                      Same(PackedOut(c, PackedW(c, role, g)), c.il.out)
+\* §6b.12: without the FP64 data of a packed operand, an output whose
+\* in-line reference is emulated is unchanged, and one whose reference takes
+\* the native path is NaN (with the data: CEqual).
+NoDataOutcome ==
+    OK(mut) /\ Cmp.nodata # {} => LET c == Ctx(mut) IN
+        \A role \in Cmp.roles, g \in Cmp.gs :
+            LET o == PackedOut(c, PackedW(c, role, g)) IN
+            IF c.il.out.kind = "native" THEN o.kind = "nan"
+            ELSE o.kind = "crt" /\ Same(o, c.il.out)
+\* the native path is the only reader of a packed operand's FP64 data
+NoMissingRead ==
+    OK(mut) /\ Cmp.nodata # {} => LET c == Ctx(mut) IN
+        \A role \in Cmp.roles, g \in Cmp.gs :
+            PackedOut(c, PackedW(c, role, g)).kind # "native"
 NoOOBRead  == OK(mut) => LET c == Ctx(mut) IN
                  \A role \in Cmp.roles, g \in Cmp.gs :
                     /\ Offsets(mut, role, TRUE, g) \subseteq 0..c.xb.size-1
@@ -386,6 +426,10 @@ FormatMeansSameTensor ==
 \* witnesses (expected to FAIL on positive configurations)
 NeverMismatch   == OK(mut)
 NativeOrderFree == Same(Inline("12").out, Inline("21").out)
+\* ... NaN is reached through the in-line partner's flag alone
+NeverPartnerNaN == LET c == Ctx(mut) IN
+    ~(~c.xb.flag /\ \E role \in Cmp.roles, g \in Cmp.gs :
+                        PackedOut(c, PackedW(c, role, g)).kind = "nan")
 
 
 (* ----------------------------------------------------------------------- *)
@@ -408,7 +452,8 @@ Start(o) == /\ o \in Ops /\ opSt[o] = "wait" /\ Ready(o)
             /\ opSt' = [opSt EXCEPT ![o] = "run"]
             /\ UNCHANGED <<mut, XD, YD, ctaDone, pbuf, xbuf, seen>>
 \* one CTA: the pack reads X's cell and writes the packed cell; a contract
-\* reads the packed cell (K4/K5) and X's cell (K5's native path); post writes
+\* reads the packed cell (K4/K5) and, unless it got data = NULL, X's cell
+\* (K5's native path); post writes
 Cta(o, c) ==
     /\ o \in Ops /\ opSt[o] = "run" /\ c \notin ctaDone[o]
     /\ ctaDone' = [ctaDone EXCEPT ![o] = @ \cup {c}]
@@ -417,7 +462,8 @@ Cta(o, c) ==
               /\ seen' = [seen EXCEPT ![o][c] = <<"v1", xbuf[c]>>]
               /\ UNCHANGED xbuf
          [] o \in {"c1", "c2"} ->
-              /\ seen' = [seen EXCEPT ![o][c] = <<pbuf[c], xbuf[c]>>]
+              /\ seen' = [seen EXCEPT ![o][c] =
+                              <<pbuf[c], IF Strm.nodata THEN "null" ELSE xbuf[c]>>]
               /\ UNCHANGED <<pbuf, xbuf>>
          [] o = "post" ->
               /\ CASE Strm.post = "repack" -> pbuf' = [pbuf EXCEPT ![c] = "v2"] /\ UNCHANGED xbuf
@@ -440,11 +486,15 @@ StreamSpec == StreamInit /\ [][StreamNext \/ (Done /\ UNCHANGED vars)]_vars
 
 \* every contract reads the packed version v1 and the FP64 values x1 it was
 \* packed from (the native path must see the same X as the pack)
+\* (with data = NULL: v1 and no FP64 read at all)
+Good        == <<"v1", IF Strm.nodata THEN "null" ELSE "x1">>
 NoStaleRead == \A o \in {"c1", "c2"}, c \in Cells :
-                   seen[o][c] \in {<<"none", "none">>, <<"v1", "x1">>}
+                   seen[o][c] \in {<<"none", "none">>, Good}
 PackReadsX1 == \A c \in Cells : seen["pack"][c] \in {<<"none", "none">>, <<"v1", "x1">>}
-CompleteAtEnd == Done => \A o \in {"c1", "c2"}, c \in Cells : seen[o][c] = <<"v1", "x1">>
+CompleteAtEnd == Done => \A o \in {"c1", "c2"}, c \in Cells : seen[o][c] = Good
 Termination == <>Done
 \* witness: two contracts read one packed buffer concurrently
 NeverConcurrentReads == ~(opSt["c1"] = "run" /\ opSt["c2"] = "run")
+\* witness: X's FP64 memory is overwritten before a contract has started
+NeverDropBeforeUse == ~(opSt["post"] = "done" /\ opSt["c1"] = "wait")
 =============================================================================

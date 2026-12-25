@@ -409,9 +409,9 @@ class Pack:
             with out._lock:     # the record follows host enqueue order
                 st = self._fn(h, px, po, no, pw, nw, s)
                 if st == 0:
-                    out._last = rec
+                    out._last, out._fill = rec, None
                 elif st == 6:   # CUDA_ERROR: the launches may have run in part
-                    out._last = None
+                    out._last = out._fill = None
         else:
             po, no = _arrays.buffer(out, "packed buffer", stream=s, device=dev)
             st = self._fn(h, px, po, no, pw, nw, s)
@@ -427,6 +427,78 @@ class Pack:
         st = self._fn(self._h, X, packed, packed_bytes, ws, ws_bytes, stream)
         if st:
             raise _error(st, "imd_pack")
+
+    def piece_layout(self, start, extent, strides=None):
+        """host.PieceLayout (imd_pack_piece_layout, no GPU work): whether the box [start, start +
+        extent) of X is a legal piece, its rows and its workspace; if it is refused, why, and the
+        smallest legal piece around it."""
+        return host.pack_piece_layout(self.spec, start, extent, strides, lib=self.lib.host)
+
+    def begin(self, out, *, stream=None):
+        """imd_pack_begin: mark every row of `out` "never packed", before a fill with pack_piece
+        (DESIGN §6b.12). Needed before every fill, also a refill. A PackedBuffer then records
+        which rows arrive. Returns out."""
+        if self.closed:
+            raise ValueError(f"{self!r} is closed")
+        s, dev, fn = stream_handle(stream), self.handle.device, self.lib.lib.imd_pack_begin
+        if isinstance(out, PackedBuffer):
+            rec, lay = self.record, self.layout
+            rows = lay.b * lay.r if lay.pack_bytes else 0   # k = 0: an empty pack, no piece has rows
+            po, no = out._resolve("packed buffer", True, s, dev)
+            with out._lock:
+                st = fn(self._h, po, no, s)
+                if st == 0:
+                    out._last, out._fill, out._rows = rec, [], rows
+                elif st == 6:
+                    out._last = out._fill = None
+        else:
+            po, no = _arrays.buffer(out, "packed buffer", stream=s, device=dev)
+            st = fn(self._h, po, no, s)
+        if st:
+            raise _error(st, "imd_pack_begin", f" (pack {self.pack_bytes} bytes needed, given {no})")
+        return out
+
+    def pack_piece(self, X, out, start, *, workspace=None, stream=None):
+        """imd_pack_piece: encode one piece of the tensor into `out` after begin(out). X: a float64
+        CUDA array that holds the box [start, start + X.shape) of the tensor, with any strides;
+        start: one index per mode. workspace: >= piece_layout(...).ws_bytes (workspace_bytes is
+        enough for every piece). The caller orders the calls (DESIGN §6b.12): X and the workspace
+        may be reused after this piece's work on its stream. Returns out."""
+        if self.closed:
+            raise ValueError(f"{self!r} is closed")
+        s, dev, fn = stream_handle(stream), self.handle.device, self.lib.lib.imd_pack_piece
+        v = _arrays.view(X, s, dev)
+        lay = _view_layout(v, "X")
+        start = tuple(int(i) for i in start)
+        n = len(self._x.shape)
+        if not len(start) == len(lay.shape) == n:
+            raise ValueError(f"the tensor has {n} modes, start {len(start)}, X {len(lay.shape)}")
+        V = ct.c_int64 * max(n, 1)
+        piece = _capi.Piece(ct.sizeof(_capi.Piece), n, V(*start), V(*lay.shape), V(*lay.strides))
+        pw, nw = _arrays.buffer(workspace, "workspace", stream=s, device=dev)
+        if isinstance(out, PackedBuffer):
+            po, no = out._resolve("packed buffer", True, s, dev)
+            with out._lock:
+                if out._last != self.record or out._fill is None:
+                    raise _mismatch("packed buffer", "pack_piece needs a begin() of this pack first (also "
+                                                     "for a refill after a contraction or Pack.pack)")
+                st = fn(self._h, ct.byref(piece), v[0], po, no, pw, nw, s)
+                if st == 0:
+                    r = self.piece_layout(start, lay.shape, lay.strides)
+                    out._add_rows(r.first_row, r.first_row + r.rows)
+                elif st == 6:
+                    out._last = out._fill = None
+        else:
+            po, no = _arrays.buffer(out, "packed buffer", stream=s, device=dev)
+            st = fn(self._h, ct.byref(piece), v[0], po, no, pw, nw, s)
+        if st == 2:
+            r = self.piece_layout(start, lay.shape, lay.strides)
+            raise _error(st, "imd_pack_piece", f" ({r.reason}, mode {r.mode}; the smallest legal piece around "
+                                               f"it: start {r.legal_start}, extent {r.legal_extent})")
+        if st:
+            raise _error(st, "imd_pack_piece", f" (pack {self.pack_bytes} bytes needed, given {no}; "
+                                               f"workspace given {nw})")
+        return out
 
     def close(self):
         """Close the pack for new use (pack(), new plans; idempotent). imd_pack_destroy runs
@@ -457,6 +529,12 @@ class PackRecord(namedtuple("PackRecord", "N rounding pack_bytes key_digest")):
     __slots__ = ()
 
 
+def _mismatch(what, msg):
+    e = PackMismatchError(8, what)
+    e.args = (f"{what}: {msg}",)
+    return e
+
+
 class PackedBuffer:
     """A caller-owned packed buffer that remembers the pack last written into it (DESIGN v1.19
     §6g, re-packing one buffer at several N).
@@ -468,6 +546,11 @@ class PackedBuffer:
     plan slot's pack (PackMismatchError, e.g. "buffer last packed at N=8, plan expects
     N=14"), and one with no record. Allocates nothing; raw buffers behave as before.
 
+    Filled in pieces (DESIGN §6b.12), it records which rows Pack.pack_piece wrote since
+    Pack.begin. A contraction is refused while rows are missing. Once a contraction was given the
+    complete buffer, or after Pack.pack, the next piece needs a new begin(): a refill
+    without it could leave old rows behind.
+
     A safety net, not a proof: the key digest is a hash, and the record follows host enqueue
     order, not GPU order. Under CUDA graph replay, or across streams ordered by events, the
     record can differ from what the GPU sees (a graph that captured a contract on the buffer
@@ -477,7 +560,7 @@ class PackedBuffer:
     into the buffer from another thread between the check and the enqueue is not seen;
     callers that pack and contract on one buffer from several threads serialize them."""
 
-    __slots__ = ("buf", "nbytes", "_last", "_lock")
+    __slots__ = ("buf", "nbytes", "_last", "_lock", "_fill", "_rows")
 
     def __init__(self, buf, nbytes=None):
         if isinstance(buf, PackedBuffer):
@@ -491,12 +574,35 @@ class PackedBuffer:
         self.buf = buf
         self.nbytes = None if nbytes is None else int(nbytes)
         self._last = None
+        self._fill = None   # during a fill in pieces: the rows written, as sorted disjoint [lo, hi)
+        self._rows = 0      # ... and the rows of the whole pack
         self._lock = threading.Lock()
 
     @property
     def last_pack(self):
-        """The PackRecord of the last successful Pack.pack into this buffer, or None."""
+        """The PackRecord of the last successful Pack.pack or Pack.begin into this buffer, or None."""
         return self._last
+
+    @property
+    def missing_rows(self):
+        """The rows [(lo, hi), ...] that a fill in pieces has not written yet; [] if there are none."""
+        with self._lock:
+            return self._missing()
+
+    def _missing(self):
+        if self._fill is None:
+            return []
+        ends = [0] + [x for run in self._fill for x in run] + [self._rows]
+        return [(a, b) for a, b in zip(ends[::2], ends[1::2]) if a < b]
+
+    def _add_rows(self, lo, hi):
+        runs = []
+        for a, b in sorted(self._fill + [(lo, hi)] if lo < hi else self._fill):
+            if runs and a <= runs[-1][1]:
+                runs[-1] = (runs[-1][0], max(runs[-1][1], b))
+            else:
+                runs.append((a, b))
+        self._fill = runs
 
     def _resolve(self, what, writable, stream, device):
         p, n = _arrays.buffer(self.buf, what, writable, stream, device)
@@ -511,8 +617,13 @@ class PackedBuffer:
         guards the read of the record only; the caller's enqueue follows it unlocked)."""
         with self._lock:
             got = self._last
-        if got == rec:
-            return
+            missing = self._missing() if got == rec else []
+            if got == rec and not missing:
+                self._fill = None   # the buffer is read from here on: a refill needs begin()
+                return
+        if missing:
+            raise _mismatch(what, f"{sum(b - a for a, b in missing)} of {self._rows} rows were not packed since "
+                                  f"begin(), the first is row {missing[0][0]}")
         if got is None:
             msg = "no pack recorded (written only by Pack.pack into this PackedBuffer)"
         elif got.N != rec.N:
@@ -522,9 +633,7 @@ class PackedBuffer:
         else:
             msg = (f"buffer last packed with another key (digest {got.key_digest:#x}, "
                    f"{got.pack_bytes} bytes), plan expects digest {rec.key_digest:#x}")
-        e = PackMismatchError(8, what)
-        e.args = (f"{what}: {msg}",)
-        raise e
+        raise _mismatch(what, msg)
 
     def __repr__(self):
         r = self._last
@@ -694,15 +803,17 @@ class Plan:
         float64 CUDA arrays of the plan's shapes and strides; workspace: >= workspace_bytes
         (256-byte aligned), at most one in-flight call per workspace; packed: (buffer or
         None, buffer or None), the packed buffers of a packed plan's slots (a PackedBuffer
-        must hold the slot's pack: PackMismatchError otherwise, DESIGN v1.19 §6g). No
+        must hold the slot's pack: PackMismatchError otherwise, DESIGN v1.19 §6g). A or B may
+        be None if it has a pack and the plan's mode is EMULATE: the FP64 data is then not needed,
+        and outputs that meet an Inf or NaN of either operand are NaN (DESIGN §6b.12). No
         allocation, no synchronization: capture-safe. Returns C."""
         h = self._h
         if h is None:
             raise ValueError("plan is closed")
         s = 0 if stream is None else stream_handle(stream)
         ex, dev = self._ex, self.device
-        pa = _ptr(A, ex[0], s, device=dev)
-        pb = _ptr(B, ex[1], s, device=dev)
+        pa = self._no_data(0) if A is None else _ptr(A, ex[0], s, device=dev)
+        pb = self._no_data(1) if B is None else _ptr(B, ex[1], s, device=dev)
         pc = _ptr(C, ex[2], s, True, dev)
         if workspace is None:
             pw, nw = None, 0
@@ -717,6 +828,11 @@ class Plan:
         if st:
             raise self._fail(st, nw)
         return C
+
+    def _no_data(self, x):
+        if not self._packed or self.packs[x] is None:
+            raise ValueError(f"{'AB'[x]} is None, but this plan has no pack of it")
+        return None
 
     def _operands(self, pa, pb, packed, s):
         packed = (None, None) if packed is None else packed

@@ -9,7 +9,7 @@
 #   env: IMMERDINK_ENV (default ~/miniforge3/envs/immerdink: cmake, g++), DECISION_OUT (default <repo>/build/decision-ident),
 #        DECISION_JOBS (default 4)
 # Exit 0 and "IDENTICAL" when the dumps agree; exit 1 and a unified diff when they do not. A PR that means to change a decision
-# names the lines it changes.
+# names the lines it changes. Exit 2, no verdict: a dump had shapes without decisions.
 set -euo pipefail
 [ $# -eq 1 ] || { sed -n '2,12p' "$0"; exit 2; }
 base_ref="$1"
@@ -33,7 +33,7 @@ build() {  # <source dir> <build dir> <tag>
   [ -d "$gen" ] || gen="$src/include"
   nice -n 10 g++ -std=c++20 -O1 -I"$gen" -I"$src/include" -I"$src/src" -I"$src/src/host" "$root/tests/decision_dump.cpp" \
     -L"$bld" -limmerdink_host -Wl,-rpath,"$bld" -o "$bld/decision_dump"
-  "$bld/decision_dump" > "$out/$tag.txt"
+  "$bld/decision_dump" > "$out/$tag.txt" || { echo "decision_dump ($tag) failed: no verdict"; exit 2; }
   echo "$tag: $(wc -l < "$out/$tag.txt") lines"
 }
 build "$out/base-src" "$out/base-build" base

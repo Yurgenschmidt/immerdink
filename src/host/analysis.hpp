@@ -36,6 +36,7 @@ struct Analysis {
   Lowered lowered;
   WorkspaceLayout layout;
   PackedSlots packed;       // v1.7: none unless analyze_packed found packs
+  HwView hw;                // v1.21 §6i.2: HWGEMM's access view (set when the GEMM runs)
 };
 
 // imd_workspace_size's status: null arguments and options (INVALID_VALUE), the §5 legality
@@ -48,6 +49,11 @@ struct Analysis {
 IMD_HOST_INTERNAL imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B,
                                        const imd_tensor_t* C, const imd_options_t* options,
                                        const KAlignSel& sel, Analysis* out);
+// Host API 16 (DESIGN §6i.5): the caller's imd_options_t through its struct_size. INVALID_VALUE
+// below version 16's size (an older caller's struct) or for reserved0 != 0; NOT_SUPPORTED for
+// non-zero bytes beyond this library's struct or a dtype / compute other than F64 / DEFAULT.
+// *out has struct_size = sizeof(imd_options_t). Field values are not range-checked here.
+IMD_HOST_INTERNAL imd_status_t read_options(const imd_options_t* in, imd_options_t* out);
 IMD_HOST_INTERNAL imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B,
                                        const imd_tensor_t* C, const imd_options_t* options,
                                        Analysis* out);
@@ -381,7 +387,8 @@ inline K5Launch k5_launch(bool batch_fast, int64_t b, int64_t m, int64_t n, int 
 // scale launch per operand (K1 of it, or v1.6 KL), then per residue group two packs (+ one
 // launch zeroing the B rows n..n_hat-1 if n_hat > n), except group 1's packs of KF (both
 // operands) or of the KL operands (KL_B zeroes those rows itself), the K4 launches, and K5.
-// v1.7: a packed operand (e.packed) has no scale and no pack launch.
+// v1.7: a packed operand (e.packed) has no scale and no pack launch; v1.24 (§6b.12): a call with
+// one has one more launch after K5 (k5_nan).
 // `fused`, `fused_large` and `resident` are the plan's choices (fused_path, fused_large,
 // vec_mode = IMD_VEC_RESIDENT); `k4_launches` is plan_k4_counts.
 IMD_HOST_INTERNAL int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large,
@@ -425,6 +432,23 @@ IMD_HOST_INTERNAL void pack_exec(const PackLowered& pl, ExecPlan* e);
 IMD_HOST_INTERNAL uint64_t plan_host_bytes(const imd_tensor_t& A, const imd_tensor_t& B,
                                            const imd_tensor_t& C, const Analysis& an,
                                            const ExecPlan& e);
+
+// DESIGN §6j (host API 26 / 27): imd_output_pack_layout's work. The writer's checks (analysis and
+// plan data, the §3.2 RN acceptance), the reader's (pack_lower), the reasons in their order, then
+// on SUCCESS the fields of *r (status and reason are left to the caller: the return value and
+// r->reason). keep receives the writer's analysis and plan data and the reader's lowering (valid on
+// SUCCESS), for imd_perf_predict_to_pack. One K-alignment snapshot `sel` for all. May throw
+// std::bad_alloc.
+struct OutputPackPlan {
+  Analysis an;
+  ExecPlan e;
+  PackLowered pl;
+};
+IMD_HOST_INTERNAL imd_status_t output_pack_query(const imd_tensor_t* A, const imd_tensor_t* B,
+                                                 const imd_tensor_t* C, const imd_options_t* options,
+                                                 const imd_packing_t* packing,
+                                                 const imd_pack_desc_t& reader, const KAlignSel& sel,
+                                                 imd_output_pack_t* r, OutputPackPlan* keep);
 
 // sizeof(K4Plan) and of one std::map entry of its store-mod / add-mod kernel parameter
 // maps, for this build (gemm_k4.cu static_asserts these against the real types).

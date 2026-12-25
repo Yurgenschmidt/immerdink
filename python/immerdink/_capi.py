@@ -11,7 +11,7 @@ import threading
 
 from . import host
 
-API_VERSION = 14  # IMD_HOST_API_VERSION needed: packed operands (§6b)
+API_VERSION = 25  # IMD_HOST_API_VERSION needed: packing in pieces (§6b.12)
 
 
 class Tensor(C.Structure):          # imd_tensor_t
@@ -20,9 +20,16 @@ class Tensor(C.Structure):          # imd_tensor_t
 
 
 class Options(C.Structure):         # imd_options_t
-    _fields_ = [("num_moduli", C.c_int32), ("residue_group", C.c_int32),
-                ("rounding", C.c_int32), ("mode", C.c_int32), ("vec_mode", C.c_int32),
-                ("k4_tune", C.c_int32)]
+    # host API 16 (DESIGN §6i.5): struct_size first; the constructor fills it, so the
+    # positional order stays (N, g, rounding, mode, vec_mode, k4_tune); dtype, compute and
+    # k_slab by keyword.
+    _fields_ = [("struct_size", C.c_uint32), ("num_moduli", C.c_int32),
+                ("residue_group", C.c_int32), ("rounding", C.c_int32), ("mode", C.c_int32),
+                ("vec_mode", C.c_int32), ("k4_tune", C.c_int32), ("dtype", C.c_int32),
+                ("compute", C.c_int32), ("reserved0", C.c_int32), ("k_slab", C.c_int64)]
+
+    def __init__(self, *args, **kw):
+        super().__init__(C.sizeof(type(self)), *args, **kw)
 
 
 class PackDesc(C.Structure):        # imd_pack_desc_t
@@ -40,6 +47,11 @@ class Packing(C.Structure):         # imd_packing_t
 class Operand(C.Structure):         # imd_operand_t
     _fields_ = [("data", C.c_void_p), ("packed", C.c_void_p), ("packed_bytes", C.c_size_t),
                 ("pack", C.c_void_p)]
+
+
+class Piece(C.Structure):           # imd_piece_t (host API 25)
+    _fields_ = [("struct_size", C.c_uint32), ("rank", C.c_int32), ("start", C.POINTER(C.c_int64)),
+                ("extent", C.POINTER(C.c_int64)), ("stride", C.POINTER(C.c_int64))]
 
 
 class DeviceClass(C.Structure):      # imd_device_class_t (host API 14)
@@ -60,7 +72,7 @@ class DeviceInfo(C.Structure):       # imd_device_info_t
                 ("table_id", C.c_int32), ("reserved", C.c_int32)]
 
 
-assert C.sizeof(Tensor) == 32 and C.sizeof(Options) == 24
+assert C.sizeof(Tensor) == 32 and C.sizeof(Options) == 48  # host API 16
 assert C.sizeof(DeviceClass) == 104 and C.sizeof(DeviceSelection) == 24 and C.sizeof(DeviceInfo) == 168
 assert C.sizeof(PackDesc) == 72 and C.sizeof(Packing) == 16 and C.sizeof(Operand) == 32
 
@@ -81,6 +93,8 @@ SIGNATURES = {
     "imd_pack_destroy": (C.c_int, [_P]),
     "imd_pack_bytes": (C.c_int, [_P, _SZ, _SZ]),
     "imd_pack": (C.c_int, [_P, _P, _P, C.c_size_t, _P, C.c_size_t, _P]),
+    "imd_pack_begin": (C.c_int, [_P, _P, C.c_size_t, _P]),
+    "imd_pack_piece": (C.c_int, [_P, C.POINTER(Piece), _P, _P, C.c_size_t, _P, C.c_size_t, _P]),
     "imd_plan_create_packed": (C.c_int, [_P, _T, _T, _T, _O, _P, _P, C.POINTER(C.c_void_p)]),
     "imd_contract_packed": (C.c_int, [_P, C.c_double, C.POINTER(Operand), C.POINTER(Operand),
                                       C.c_double, _P, _P, C.c_size_t, _P]),

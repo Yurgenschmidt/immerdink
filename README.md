@@ -43,6 +43,12 @@ for the g table ([docs/MEMORY_MODEL.md](docs/MEMORY_MODEL.md) §3a has its outpu
 version). Strides default to dense (last mode fastest); pass `strides=(sA, sB, sC)` or raw
 `(extent, stride, label)` descriptors otherwise.
 
+### Operands that arrive in blocks
+
+A large operand does not have to be on the GPU in FP64 all at once. It can be encoded (*packed*)
+block by block as it arrives from the host, and contracted without the FP64 data. See the
+[streaming guide](docs/NOTES-82.md#streaming-guide).
+
 ### Contractions from Python
 
 `immerdink.Plan` / `immerdink.contract` (DESIGN §6d) run contractions on caller-owned float64

@@ -102,6 +102,15 @@ class Compare(unittest.TestCase):
         other = {"sm_100a": {"src/contract.cu": {"kernels": {}, "sass": {"BPT": 2}}}}
         self.assertTrue(any("must not contain BPT" in x for x in ag.compare(other, {"table": other}, rules)))
 
+    def test_hopper_only_fp64_kernels_may_trap_on_sm_89_only(self):
+        # their launches need compute capability 9.x (hwgemm.cu sm90_here); everywhere else, and in any other source, a trap is an error
+        rules = json.load(open(ag.DEFAULT_TABLE))["rules"]
+        self.assertEqual(rules["trap_stubs"], {"sm_89": ["src/hwgemm/hw_sm90.cu", "src/hwgemm/hw_own_sm90.cu"]})
+        for arch, rel, ok in (("sm_89", "src/hwgemm/hw_sm90.cu", True), ("sm_89", "src/hwgemm/hw_sm80.cu", False),
+                              ("sm_90a", "src/hwgemm/hw_sm90.cu", False), ("sm_120a", "src/hwgemm/hw_own_sm90.cu", False)):
+            new = {arch: {rel: {"kernels": {}, "sass": {"BPT": 8}}}}
+            self.assertEqual(not any("must not contain BPT" in x for x in ag.compare(new, {"table": new}, rules)), ok, (arch, rel))
+
 
 if __name__ == "__main__":
     unittest.main()

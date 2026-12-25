@@ -40,6 +40,11 @@ Map to docs/DESIGN.md (v1). Each certificate in CHECKS names its section.
   §3.8  segmented accumulation, the K-segmentation recipe (L7) ...... kseg_gamma(), kseg_unit(),
                                                                      kseg_request(),
                                                                      kseg_wbar_up(), kseg_eta()
+  §6j   residues to a reader's pack (L8, R7): fixed point, exact X,
+        interval test, workspace .................................. to_pack_constants(),
+                                                                     to_pack_decode(),
+                                                                     to_pack_interval_slack(),
+                                                                     to_pack_workspace()
 TLA+ models are scaled-down copies of the same rules; scaled_moduli() and
 scaled_constants() produce their parameters with the same greedy rule.
 """
@@ -1492,6 +1497,209 @@ def cert_crt_f64_ro():
     return f"N={N_MIN}..17 covered (N=18..20 keep the integer finish), delta_N < 2^-39, thr = RD(P/2 - 2^-38 P)"
 
 
+# ---------------------------------------------------------------------------
+# §6j (v1.26): imd_contract_to_pack, a product's residues W written as a reader's pack.
+# K6 recovers each element's integer X from z = sum_l w_l W_l mod 2^64 and decides the row's
+# shift by an interval test (PROOFS L8, R7). spec/to_pack.py is the bit-exact model.
+
+TO_PACK_N_MAX = 8                    # §6j: P < 2^64 up to N = 8, so X fits a signed 64-bit word
+TO_PACK_K_MAX = 2**24                # §6j: the longest reader row (ROW_LENGTH above it)
+TO_PACK_ETA = Fraction(1, 2**35)     # §6j: the interval test's relative slack eta
+TO_PACK_DEPTH_MAX = 2**16 + 64       # §6j: depth of K6's binary64 sum of squares (k / threads + log2 threads)
+TO_PACK_DCAP = 400                   # §6j: d = min(E - E_r, 400) in pass 1
+TO_PACK_E_LO, TO_PACK_E_HI = -960, 1022   # §6j: K6 only if every E = sigma + tau lies here
+TO_PACK_S_MIN_EXP = -700             # §6j: pass 1 decides only if its sum s > 2^-700
+TO_PACK_T_CLAMP = 100                # §6j: t = sigma' - E clamped to [-100, 100] in pass 2
+TO_PACK_J_LO = -2                    # §6j: the decode's window of j is [-2, 252] (j' = j + 2 in [0, 255))
+
+
+def to_pack_constants(N):
+    """§6j per N (2..8): w_l = round(2^64 q_l / p_l), e_l = w_l - 2^64 q_l / p_l (exact), B = the largest
+    |sum_l e_l W_l| over 0 <= W_l < p_l (PROOFS L8a), the no-wrap margin 2^63 - 2^64 T^2 / P, and D = ceil(B P / 2^64),
+    the largest |X - X0| (R7)."""
+    if not (N_MIN <= N <= TO_PACK_N_MAX):
+        raise ValueError(f"N={N}: imd_contract_to_pack serves N = {N_MIN}..{TO_PACK_N_MAX}")
+    c = constants(N)
+    P, T, ps = c["P"], c["T"], c["moduli"]
+    w = [(2 * (q << 64) + p) // (2 * p) for q, p in zip(c["q"], ps)]       # round half up; no tie occurs (p odd or 256)
+    e = [Fraction(wl) - Fraction(q << 64, p) for wl, q, p in zip(w, c["q"], ps)]
+    up = sum((el * (p - 1) for el, p in zip(e, ps) if el > 0), Fraction(0))
+    dn = sum((-el * (p - 1) for el, p in zip(e, ps) if el < 0), Fraction(0))
+    B = max(up, dn)
+    BP = B * P / 2**64
+    return {"N": N, "P": P, "T": T, "moduli": ps, "q": c["q"], "M": c["M"], "w": w, "e": e, "B": B,
+            "margin": Fraction(2**63) - Fraction(T * T << 64, P), "D": -((-BP.numerator) // BP.denominator)}
+
+
+def to_pack_z(W, tc):
+    """z = sum_l w_l W_l mod 2^64, read as a signed 64-bit word."""
+    z = sum(wl * x for wl, x in zip(tc["w"], W)) & (2**64 - 1)
+    return z - 2**64 if z >> 63 else z
+
+
+def to_pack_decode(z, r0, r1, P):
+    """R7: X from z and the residues mod 256 and 255 in 64-bit words, as the kernel computes it:
+    h = floor(z P / 2^64) mod 2^64 (umulhi, minus P for z < 0), u = (r0 - h) mod 256, s = h mod 255 (byte sum minus the
+    sign bit), j' = (r1 + 2552 - s - u) mod 255 by the multiply (v 257 + 257) >> 16, X = h + u + 256 (j' - 2) mod 2^64.
+    Returns (X as a signed word, v)."""
+    M = 2**64 - 1
+    zu = z & M
+    h = ((zu * P) >> 64) - (P if z < 0 else 0)
+    h &= M
+    u = (r0 - h) & 255
+    s = sum((h >> (8 * i)) & 255 for i in range(8)) - (h >> 63)
+    v = r1 + 255 * 10 + 2 - s - u
+    j = v - 255 * ((v * 257 + 257) >> 16)
+    x = (h + u + 256 * (j - 2)) & M
+    return (x - 2**64 if x >> 63 else x), v
+
+
+@check("§6j fixed point and exact X (PROOFS L8a, R7; spec/to_pack.py)")
+def cert_to_pack_fixed():
+    """For N = 2..8: 0 <= w_l < 2^64; B is attained by residues 0 or p_l - 1; the no-wrap margin 2^63 - 2^64 T^2 / P exceeds
+    B + 1 (L8a), so z equals 2^64 X / P + e, |e| <= B, as a signed word; D = ceil(B P / 2^64) <= 257, the decode's window
+    (R7); z = 0 iff X = 0, exhaustively for |X| <= floor(B P / 2^64); the decode equals X on every |X| <= 1100, both
+    extremes +-T^2, values next to multiples of 2^56 and 3000 random X per N; its v stays in [257, 2806] and the mod-255
+    multiply is exact on [0, 65535). N = 9 has P > 2^64 and is refused."""
+    rng = random.Random(6)
+    for v in range(65535):
+        need((v * 257 + 257) >> 16 == v // 255, f"mod 255 multiply at v={v}")
+    out, vlo, vhi = [], 10**9, -10**9
+    for N in range(N_MIN, TO_PACK_N_MAX + 1):
+        tc = to_pack_constants(N)
+        P, T, ps = tc["P"], tc["T"], tc["moduli"]
+        need(P < 2**64 and T < 2**32, f"N={N}: P < 2^64, |a'| <= T < 2^32")
+        need(all(0 <= wl < 2**64 for wl in tc["w"]) and tc["e"][0] == 0, f"N={N}: w_l")
+        need(all(abs(el) < Fraction(1, 2) for el in tc["e"]), f"N={N}: |e_l| < 1/2 (no tie)")
+        for sg in (1, -1):                                   # B attained
+            W = [p - 1 if sg * el > 0 else 0 for el, p in zip(tc["e"], ps)]
+            need(abs(sum(el * x for el, x in zip(tc["e"], W))) <= tc["B"], f"N={N}: B")
+        need(max(abs(sum(el * (p - 1) for el, p in zip(tc["e"], ps) if sg * el > 0)) for sg in (1, -1)) == tc["B"],
+             f"N={N}: B attained")
+        need(tc["margin"] > tc["B"] + 1, f"N={N}: no wrap, margin {float(tc['margin'])} <= B + 1")
+        need(tc["D"] <= -TO_PACK_J_LO * 256 - 255, f"N={N}: D = {tc['D']} outside the decode window")
+        floor_bp = (tc["B"] * P // 2**64)
+        for X in range(-floor_bp, floor_bp + 1):             # beyond B P / 2^64, |z| >= 2^64 |X| / P - B > 0
+            need((to_pack_z([X % p for p in ps], tc) == 0) == (X == 0), f"N={N}: z = 0 iff X = 0 at X={X}")
+        xs = list(range(-1100, 1101)) + [T * T, -T * T, T * T - 1, 1 - T * T]
+        xs += [s * ((t << 56) + d) for s in (1, -1) for t in range(1, 1 + (T * T >> 56)) for d in (-1, 0, 1)
+               if (t << 56) + 1 <= T * T]
+        xs += [rng.randint(-T * T, T * T) for _ in range(3000)]
+        for X in xs:
+            W = [X % p for p in ps]
+            z = to_pack_z(W, tc)
+            need(abs(Fraction(z) - Fraction(X << 64, P)) <= tc["B"], f"N={N}: |z - 2^64 X / P| <= B at X={X}")
+            got, v = to_pack_decode(z, W[0], W[1], P)
+            need(got == X, f"N={N}: decode {got} != {X}")
+            vlo, vhi = min(vlo, v), max(vhi, v)
+        out.append(f"N={N} B={float(tc['B']):.1f} D={tc['D']}")
+    need(257 <= vlo and vhi <= 2806, f"v range [{vlo}, {vhi}]")
+    need(REAL_MODULI[0] * prod(REAL_MODULI[1:9]) > 2**64 and constants(9)["T"] >= 2**32, "N = 9: P > 2^64, refused")
+    return "; ".join(out) + f"; v in [{vlo}, {vhi}]; N=9 refused"
+
+
+def _gamma_up(n):
+    """an upper bound of (1 + u)^n: 1 / (1 - n u), for n u < 1"""
+    return 1 / (1 - n * UNIT_ROUNDOFF)
+
+
+def _gamma_dn(n):
+    """a lower bound of (1 - u)^n: 1 - n u (Bernoulli)"""
+    return 1 - n * UNIT_ROUNDOFF
+
+
+def _floor_log2(x):
+    """floor(log2 x) of a positive rational, exactly"""
+    x = Fraction(x)
+    e = x.numerator.bit_length() - x.denominator.bit_length()
+    return e if x >= Fraction(2)**e else e - 1
+
+
+def to_pack_interval_slack(eta=TO_PACK_ETA, depth=TO_PACK_DEPTH_MAX, kmax=TO_PACK_K_MAX):
+    """PROOFS L8c's four sufficient inequalities, in exact rationals: (inner hi, outer hi, inner lo, outer lo), each > 0
+    iff it holds. With n = depth + 3 roundings in s (the tree, the conversion of z squared, an unfused square):
+      inner hi  (1 + eta)(1 - u)^2 >= (1 - u)^-n + 2^-37        outer hi  (1 + eta)(1 - u)^4 >= (1 + u)^4 (1 + k 2^-60)
+      inner lo  (1 - eta)(1 + u)^2 <= (1 + u)^-n - 2^-37        outer lo  (1 - eta)(1 + u)^4 <= (1 - u)^4
+    (1 - u)^-n bounds (1 - u)^-(n/2); 2^-37 is the clamped elements' share of sqrt(s); the outer terms hold the rounding of
+    rho and of rho / t, (1 +- u)^2, besides those of computing hi and lo."""
+    n = depth + 3
+    ck = Fraction(kmax, 2**60)
+    inner_hi = (1 + eta) * _gamma_dn(2) - (1 / _gamma_dn(n) + Fraction(1, 2**37))
+    outer_hi = (1 + eta) * _gamma_dn(4) - _gamma_up(4) * (1 + ck)
+    inner_lo = (_gamma_dn(n) - Fraction(1, 2**37)) - (1 - eta) * _gamma_up(2)
+    outer_lo = _gamma_dn(4) - (1 - eta) * _gamma_up(4)
+    return inner_hi, outer_hi, inner_lo, outer_lo
+
+
+def to_pack_rho(N, k):
+    """rho = (2T - kappa)^2 / (4 P^2): §3.2's RN shift rule in the scale of z 2^-64 (PROOFS L8c)."""
+    c = constants(N)
+    return Fraction((2 * c["T"] - kappa(k))**2, 4 * c["P"]**2)
+
+
+@check("§6j interval test (PROOFS L8c, L8d; spec/to_pack.py)")
+def cert_to_pack_interval():
+    """eta = 2^-35 satisfies L8c's four inequalities for k <= 2^24 and a summation depth <= 2^16 + 64; 2^-37 does not, and
+    neither does depth 2^18. Pass 1's arithmetic is normal (x in [2^-464, 1/2), x^2 >= 2^-928, A >= 2^-464, s <= k / 4).
+    A clamped element is off by less than 2^-400, k of them by 2^-388 <= 2^-38 sqrt(s) when s > 2^-700. f(lo) = f(hi)
+    implies lo >= 2^-1000: f(hi) <= floor(log4(rho_max 2^702)) < floor(log4(rho_min 2^999)) <= f(lo) when lo < 2^-1000, for
+    N = 2..8 and k = 2..min(2^24, (T - 1)^2), and an infinite rho / lo gives f = 512. L8d: for 1 <= |X| <= T^2 and E in
+    [-960, 1022], |X| 2^-E is a normal binary64 number; 1.5 2^52 + a' lies in [2^52, 2^53) since T + 1/2 < 2^51; a t
+    clamped at -100 still gives |X 2^t| < 1/2, and t > 100 needs X = 0, since |a'| <= T < 2^32."""
+    sl = to_pack_interval_slack()
+    need(all(x > 0 for x in sl), f"eta = 2^-35: slacks {[float(x) for x in sl]}")
+    need(any(x <= 0 for x in to_pack_interval_slack(eta=Fraction(1, 2**37))), "eta = 2^-37 passes: the bound is loose")
+    need(any(x <= 0 for x in to_pack_interval_slack(depth=2**18)), "depth 2^18 passes: the bound is loose")
+    need(math.isqrt(TO_PACK_K_MAX) == 2**12, "sqrt(k) <= 2^12")
+    need(2 * (64 + TO_PACK_DCAP) < 1022 and 12 - 400 <= -38 + TO_PACK_S_MIN_EXP // 2, "pass 1 normal; clamp term")
+    lines = []
+    for N in range(N_MIN, TO_PACK_N_MAX + 1):
+        c = constants(N)
+        T = c["T"]
+        kmax = min(TO_PACK_K_MAX, (T - 1)**2)
+        rmax, rmin = to_pack_rho(N, 2), to_pack_rho(N, kmax)
+        fhi = _floor_log2(rmax * 2**702) >> 1
+        flo = _floor_log2(rmin * 2**999) >> 1
+        need(fhi < flo <= 512, f"N={N}: f(hi) <= {fhi} and f(lo) >= {flo}")
+        need(_floor_log2(rmin) > -1022 and rmax < 1, f"N={N}: rho normal")
+        for E in (TO_PACK_E_LO, TO_PACK_E_HI):
+            need(Fraction(2)**-E >= Fraction(1, 2**1022) and T * T * Fraction(2)**-E < 2**1023, f"N={N} E={E}")
+        need(2 * T + 1 < 2**52 and Fraction(T * T, 2**TO_PACK_T_CLAMP) < Fraction(1, 2) and 2 * T + 1 < 2**33,
+             f"N={N}: element step")
+        lines.append(f"N={N} {fhi}<{flo}")
+    return (f"eta = 2^-35: smallest slack 2^{math.log2(min(sl)):.1f}; 2^-37 and depth 2^18 fail; "
+            f"f(hi) < f(lo) bounds " + ", ".join(lines))
+
+
+def to_pack_workspace(m, n, k, b, N, g, rows, k_r, vec=VEC_GENERATE, packed=(), k_align=None):
+    """§6j workspace of imd_contract_to_pack: the writer plan's §4a / §6b.6 regions (W last), then
+       wg  4                 the guard: the 4 bytes right after W's last byte (in W's alignment gap unless W ends on a
+                             multiple of 256). K6's Shift load reads the aligned word after a group's first word, so
+                             up to these 4 bytes past W; K6P zeroes them
+       tv  24 (rows + k_r)   int64 (W offset, sigma index, tau index) per reader row and per reader k-bar
+       tg  16 ceil(k_r / 4)  int32 (W offset, sigma index, tau index, 0) of the first k-bar of each group of 4: K6's
+                             index where every entry fits int32 (to_pack.py k6_group_records), else unused
+       tm  rows              u8 marks: rows left to K6X
+       ts  16                int32 E_r, E_max, any flag, 0
+    tv, tg, tm and ts at 256-aligned offsets after wg. ([], 0) for an empty output (b m n = rows k_r = 0). The writer is
+    an emulated GEMM (mode EMULATE, k >= 2): §6j refuses every other plan (NO_W)."""
+    need(rows * k_r == b * m * n, "the reader's elements are C's")
+    if b * m * n == 0:
+        return [], 0
+    need(k >= 2 and N <= TO_PACK_N_MAX, "NO_W / MODULI")
+    regs = region_offsets(m, n, k, b, N, g, EMULATE, vec, packed, k_align)
+    wend = regs[-1][2]
+    need(regs[-1][0] == "W" and wend % 16 == 0, "W last, ending on a multiple of 16")
+    regs.append(("wg", wend, wend + 4))
+    off = align_up(wend + 4, REGION_ALIGN)
+    for name, nbytes in (("tv", 24 * (rows + k_r)), ("tg", 16 * ceil_div(k_r, 4)), ("tm", rows), ("ts", 16)):
+        regs.append((name, off, off + nbytes))
+        off = align_up(off + nbytes, REGION_ALIGN)
+    if off > SIZE_T_MAX:
+        raise OverflowError("workspace does not fit size_t")
+    return regs, off
+
+
 @check("§3.4 residues fit int8")
 def cert_residues():
     """smod(x, p) in [-floor(p/2), ceil(p/2)-1] subset of int8, congruent, for every class."""
@@ -2730,6 +2938,71 @@ def cert_design_text():
     return f"log2P OK; kappa/2 slack < 2^-20 at N=8 only for k <= {k_ok} (~2^{math.log2(k_ok):.1f})"
 
 
+def hw_workspace_regions(m, n, k, b, vec, pa, pb, slab=0):
+    """DESIGN §6i.2 / §6i.3: the IMD_HWGEMM workspace of a lowered m, n, k, b: [(name, offset,
+    end)] and the total. vec: the scatter vectors are in the workspace (needed and not
+    plan-resident); pa / pb: the GEMM's A / B is packed. slab: k_slab (0: none); the packs hold
+    one slab of L = min(ceil16(slab), k) columns rounded up to 16 (k-hat of one slab)."""
+    L = k if slab <= 0 else min(align_up(slab, 16), k)
+    sizes = [("vec", 8 * (2 * m + 2 * n + 2 * k + 3 * b) if vec else 0),
+             ("PA", 8 * b * m * align_up(L, 16) if pa else 0),
+             ("PB", 8 * b * n * align_up(L, 16) if pb else 0)]
+    regs, off = [], 0
+    for name, nb in sizes:
+        if nb:
+            regs.append((name, off, off + nb))
+            off += align_up(nb, REGION_ALIGN)
+    return regs, off
+
+
+@check("§6i.2 HWGEMM workspace")
+def cert_hw_workspace():
+    """IMD_HWGEMM (v1.21 §6i.2-§6i.5): regions disjoint, 256-aligned, in order; a slab never
+    grows the workspace (monotone in L); the footprint is affine in L up to the alignment
+    padding (what imd_perf_rank's IMD_PERF_HW_FIT_SLAB relies on: <= 256 bytes per pack from
+    the line through L = 16 and L = 32); k_slab >= k is no slab. Plus worked examples."""
+    n_cases = 0
+    for m in (1, 5, 17, 100):
+        for n in (1, 6, 33):
+            for k in (2, 15, 16, 17, 100, 1000):
+                for b in (1, 3):
+                    for vec in (False, True):
+                        for pa in (False, True):
+                            for pb in (False, True):
+                                prev = None
+                                packs = int(pa) + int(pb)
+                                r16 = hw_workspace_regions(m, n, k, b, vec, pa, pb, 16)[1]
+                                slope = 8 * b * (m * pa + n * pb)  # bytes per K column
+                                for L in range(16, align_up(k, 16) + 16, 16):
+                                    regs, tot = hw_workspace_regions(m, n, k, b, vec, pa, pb, L)
+                                    end = 0
+                                    for _, o, e in regs:
+                                        need(o % REGION_ALIGN == 0 and o >= end, "hw region order")
+                                        end = e
+                                    need(tot == align_up(end, REGION_ALIGN) or not regs, "hw total")
+                                    need(prev is None or tot >= prev, "hw workspace not monotone in L")
+                                    prev = tot
+                                    Lr = min(L, k)
+                                    lin = r16 + slope * (align_up(Lr, 16) - 16) if k > 16 else r16
+                                    need(abs(tot - lin) <= REGION_ALIGN * packs, "hw not affine in L")
+                                    n_cases += 1
+                                need(hw_workspace_regions(m, n, k, b, vec, pa, pb, k + 1)[1] ==
+                                     hw_workspace_regions(m, n, k, b, vec, pa, pb, 0)[1], "slab >= k")
+    # Worked examples (typed by hand from §6i.2): (5, 6, 100, b 1), vectors, A packed:
+    #  vec 8 (10 + 12 + 200 + 3) = 1800 -> 2048; PA 8*5*112 = 4480 at 2048 -> 4608; total 6656
+    #  k_slab 32: PA 8*5*32 = 1280 at 2048 (a multiple of 256); total 3328
+    #  (40, 30, 500, b 2), no vectors, both packed, k_slab 64: PA 8*2*40*64 = 40960 at 0;
+    #   PB 8*2*30*64 = 30720 at 40960; total 71680
+    worked = [((5, 6, 100, 1, True, True, False, 0), 6656, [("vec", 0, 1800), ("PA", 2048, 6528)]),
+              ((5, 6, 100, 1, True, True, False, 32), 3328, [("vec", 0, 1800), ("PA", 2048, 3328)]),
+              ((40, 30, 500, 2, False, True, True, 64), 71680,
+               [("PA", 0, 40960), ("PB", 40960, 71680)])]
+    for args, want, regs_want in worked:
+        regs, tot = hw_workspace_regions(*args)
+        need(tot == want and regs == regs_want, f"hw worked example {args}: {regs} {tot}")
+    return f"{n_cases} HWGEMM layouts (slab lengths), {len(worked)} worked examples"
+
+
 @check("§4a workspace")
 def cert_workspace():
     """Closed form = sum of aligned regions; regions disjoint, 256-aligned, in order;
@@ -2824,8 +3097,52 @@ def cert_workspace():
     need(plan_device_bytes(17, 33, 5, 3, VEC_RESIDENT) == 952, "plan device bytes")
     need(plan_device_bytes(17, 33, 5, 3) == 0 and plan_device_bytes(0, 33, 5, 3, VEC_RESIDENT) == 0,
          "plan device bytes (GENERATE / empty)")
+    # §6j (v1.26) imd_contract_to_pack: the writer's regions, then the guard wg right after W (K6's Shift loads read up
+    # to 4 bytes past W's last byte), then tv, tg, tm, ts at 256-aligned offsets. Hand-computed (DESIGN §6j):
+    #  (17,33,5,3,N=8,g=2), 51 reader rows of 33: writer as cert_workspace's first example with N = 8: W 8*3*17*48 =
+    #   19584 at 8448 (-> 28032); wg 4 at 28032 (W's gap); tv 24*(51+33) = 2016 at 28160 (-> 30208); tg 16*9 = 144
+    #   at 30208 (-> 30464); tm 51 at 30464 (-> 30720); ts 16 at 30720; total 30976
+    #  the same, both operands packed (post-swap A and B), 99 rows of 17: vec 0..952, W 1024..20608; wg at 20608;
+    #   tv 24*116 = 2784 at 20736 (-> 23552); tg 16*5 = 80 at 23552 (-> 23808); tm 99 at 23808 (-> 24064); ts at
+    #   24064; total 24320
+    #  (16,16,2,1,N=8,g=8), 16 rows of 16, both packed: vec 8*(32+32+4+3) = 568 at 0, W 8*16*16 = 2048 at 768, ending
+    #   on a multiple of 256 (2816): wg at 2816 (-> 3072, the one case that adds 256 bytes); tv 24*32 = 768 at 3072
+    #   (-> 3840); tg 16*4 = 64 at 3840 (-> 4096); tm 16 at 4096 (-> 4352); ts at 4352; total 4608
+    tp_worked = [(((17, 33, 5, 3, 8, 2, 51, 33), {}), 30976,
+                  [("wg", 28032, 28036), ("tv", 28160, 30176), ("tg", 30208, 30352), ("tm", 30464, 30515),
+                   ("ts", 30720, 30736)]),
+                 (((17, 33, 5, 3, 8, 2, 99, 17), {"packed": ("A", "B")}), 24320,
+                  [("vec", 0, 952), ("W", 1024, 20608), ("wg", 20608, 20612), ("tv", 20736, 23520), ("tg", 23552, 23632),
+                   ("tm", 23808, 23907), ("ts", 24064, 24080)]),
+                 (((16, 16, 2, 1, 8, 8, 16, 16), {"packed": ("A", "B")}), 4608,
+                  [("vec", 0, 568), ("W", 768, 2816), ("wg", 2816, 2820), ("tv", 3072, 3840), ("tg", 3840, 3904),
+                   ("tm", 4096, 4112), ("ts", 4352, 4368)])]
+    for (args, kw), want, regs_want in tp_worked:
+        regs, total = to_pack_workspace(*args, k_align=16, **kw)
+        need(total == want and all(r in regs for r in regs_want), f"to_pack example {args}: {regs} {total}")
+    tp_cases = 0
+    for N in (2, 8):
+        for vec in (VEC_GENERATE, VEC_RESIDENT):
+            for packed in ((), ("A",), ("B",), ("A", "B")):
+                for m, n, k, b in ((1, 1, 2, 1), (17, 33, 5, 3), (100, 3, 97, 2), (16, 16, 131009, 1), (0, 5, 5, 1)):
+                    bmn = b * m * n
+                    for rows in sorted({d for d in (1, b, m, n, b * m, bmn) if d and bmn % d == 0} or {0}):
+                        regs, total = to_pack_workspace(m, n, k, b, N, 1, rows, bmn // rows if rows else 0, vec, packed)
+                        tp_cases += 1
+                        if bmn == 0:
+                            need(regs == [] and total == 0, "to_pack empty")
+                            continue
+                        wt = workspace_size(m, n, k, b, N, 1, EMULATE, vec, packed)
+                        wend = dict((r[0], r[2]) for r in regs)["W"]
+                        need([r[0] for r in regs[-5:]] == ["wg", "tv", "tg", "tm", "ts"] and regs[-5][1:] == (wend, wend + 4)
+                             and regs[-4][1] == align_up(wend + 4, 256) and regs[-4][1] - wt in (0, 256), "to_pack order")
+                        need(all((r[1] % 256 == 0 or r[0] == "wg") and r[1] >= q[2] for q, r in zip(regs, regs[1:])),
+                             "to_pack aligned (wg: right after W), disjoint")
+                        need(regs[-5][2] <= total, "K6's word loads past W (up to wg's end) stay inside the workspace")
+                        need(total == align_up(regs[-1][2], 256), "to_pack total")
     ex = workspace_size(8192, 8192, 8192, 1, 14, 14)
-    return f"{n_cases} shapes, {len(worked)} hand-computed examples; 8192^3 N=14: {ex / 2**30:.3f} GiB"
+    return (f"{n_cases} shapes, {len(worked)} hand-computed examples; 8192^3 N=14: {ex / 2**30:.3f} GiB; "
+            f"§6j: {tp_cases} imd_contract_to_pack layouts, {len(tp_worked)} hand-computed")
 
 
 @check("§6b.4 packed layout")
@@ -2919,9 +3236,34 @@ def cert_pack_layout():
     for packed in ((), ("A",), ("B",), ("A", "B")):   # DIRECT / k = 0 / K-empty: unchanged
         for args in ((17, 33, 5, 3, 9, 2, DIRECT), (17, 33, 0, 3, 9, 0), (17, 33, 1, 3, 9, 0)):
             need(workspace_size(*args, packed=packed) == workspace_size(*args), "vec-only rule")
+    # §6j (v1.26): imd_contract_to_pack writes every byte of [0, pack_bytes) exactly once: K6P the bytes of no row (the
+    # gaps, the tail) and each row's K padding [k, k_hat) in every plane; K6 or K6X a row's sigma, flag and k residues per
+    # plane. The two sets partition the pack.
+    tp = 0
+    for fmt in sorted(PACK_FORMATS):
+        for N in (2, 8):
+            for b, r, k in ((1, 1, 2), (3, 17, 5), (2, 16, 97), (1, 33, 130), (4, 3, 64)):
+                regs, total = pack_layout(b, r, k, N, fmt)
+                off = {nm: st for nm, st, _ in regs}
+                kh = k_hat_of(k, PACK_FORMATS[fmt])
+                cnt = bytearray(total)
+                rows_b = set()
+                for q in range(b * r):
+                    rows_b |= {off["sig"] + 2 * q, off["sig"] + 2 * q + 1, off["flag"] + q}
+                    for l in range(N):
+                        base = off["res"] + (l * b * r + q) * kh
+                        rows_b |= set(range(base, base + k))
+                for x in rows_b:
+                    cnt[x] += 1
+                prep = [x for x in range(total) if x not in rows_b]
+                for x in prep:
+                    cnt[x] += 1
+                need(all(c == 1 for c in cnt), f"to_pack partition {(b, r, k, N, fmt)}")
+                need(len(prep) == total - b * r * (3 + N * k), "K6P's bytes")
+                tp += 1
     ex = workspace_size(8192, 8192, 8192, 1, 14, 14, packed=("A", "B"))
     return (f"{n_cases} (b, r, k, N) layouts, {len(worked) + len(pw)} hand-computed examples; "
-            f"8192^3 N=14 both packed: {ex / 2**30:.3f} GiB workspace")
+            f"8192^3 N=14 both packed: {ex / 2**30:.3f} GiB workspace; §6j: K6P and the rows partition {tp} packs")
 
 
 @check("§6g footprint monotone")
@@ -3346,6 +3688,34 @@ def build_header():
     w("    },")
     w(f"    /* Pinv */ {row([f64[N]['Pinv'] if N in f64 else 0.0 for N in range(N_MAX + 1)], dbl)},")
     w(f"    /* thr */ {row([f64[N]['thr'] if N in f64 else 0.0 for N in range(N_MAX + 1)], dbl)},")
+    w("};")
+    w("")
+    tp = {N: to_pack_constants(N) for N in range(N_MIN, TO_PACK_N_MAX + 1)}
+    w("// v1.26 §6j (to_pack_constants, cert_to_pack_fixed, cert_to_pack_interval): imd_contract_to_pack's K6. Per N")
+    w("// (rows below kNMin are 0): the fixed-point weights w_l = round(2^64 q_l / p_l) (z = sum_l w_l W_l mod 2^64,")
+    w("// PROOFS L8a) and B = b_num / b_den, the bound |e| <= B of z's error (Ahat >= B sqrt(k) 2^-64, computed on the host).")
+    w(f"inline constexpr int kToPackNMax = {TO_PACK_N_MAX};")
+    w(f"inline constexpr int64_t kToPackKMax = {TO_PACK_K_MAX};")
+    w(f"inline constexpr int kToPackEtaExp = {-(TO_PACK_ETA.denominator.bit_length() - 1)};   // eta = 2^-35")
+    w(f"inline constexpr int kToPackDCap = {TO_PACK_DCAP};           // d = min(E - E_r, 400)")
+    w(f"inline constexpr int kToPackELo = {TO_PACK_E_LO};          // K6 only if every E lies in [ELo, EHi]")
+    w(f"inline constexpr int kToPackEHi = {TO_PACK_E_HI};")
+    w(f"inline constexpr int kToPackSMinExp = {TO_PACK_S_MIN_EXP};       // pass 1 decides only if s > 2^-700")
+    w(f"inline constexpr int kToPackTClamp = {TO_PACK_T_CLAMP};        // t = sigma' - E clamped to [-100, 100]")
+    w(f"inline constexpr int kToPackDepthMax = {TO_PACK_DEPTH_MAX};   // depth of K6's sum of squares")
+    w("struct ToPack {")
+    w("  uint64_t w[kToPackNMax + 1][kToPackNMax];")
+    w("  uint64_t b_num[kToPackNMax + 1];")
+    w("  uint64_t b_den[kToPackNMax + 1];")
+    w("};")
+    w("inline constexpr ToPack kToPack = {")
+    w("    /* w */ {")
+    for N in range(TO_PACK_N_MAX + 1):
+        ws_ = tp[N]["w"] if N in tp else []
+        w(f"      {row(ws_ + [0] * (TO_PACK_N_MAX - len(ws_)), u64, 4)},  // N = {N}")
+    w("    },")
+    w(f"    /* b_num */ {row([tp[N]['B'].numerator if N in tp else 0 for N in range(TO_PACK_N_MAX + 1)], u64, 5)},")
+    w(f"    /* b_den */ {row([tp[N]['B'].denominator if N in tp else 0 for N in range(TO_PACK_N_MAX + 1)], u64, 5)},")
     w("};")
     w("")
     w("}  // namespace imd::constants")
