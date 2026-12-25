@@ -49,7 +49,7 @@ if re.search(r"return hw_kernel_versions\(index - \d+,", contract):
     # the k8 loop (src/hwgemm/hw_k8.cuh, issue 75 step 5): HwK8::versions queries hw_k8_kernel<HwK8>, called from
     # hw_own_sm90_versions (src/hwgemm/hw_own_sm90.cu)
     k8 = read("src/hwgemm/hw_k8.cuh")
-    if "HwK8<TM, AK, BK>::versions" in k8 and "cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8>)" in k8 and \
+    if "HwK8<TM, TN, AK, BK>::versions" in k8 and "cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8>)" in k8 and \
             re.search(r"hw_own_sm90_versions\([^)]*\)\s*\{[^}]*K8<\d+, (?:true|false), (?:true|false)>::versions\(", read("src/hwgemm/hw_own_sm90.cu")):
         checked.add("hw_k8_kernel")
 if "return permute_kernel_versions(" in contract:   # src/permute.cu

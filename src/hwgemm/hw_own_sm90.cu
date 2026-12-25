@@ -15,7 +15,7 @@ using O = imd::kernels::HwOwn<cutlass::arch::Sm90, cutlass::gemm::GemmShape<TM, 
                               cutlass::gemm::GemmShape<WM, WN, 16>,
                               cutlass::gemm::GemmShape<16, 8, 4>, 4, LA, LB>;
 template <int TM, bool AK, bool BK>
-using K8 = imd::kernels::HwK8<TM, AK, BK>;
+using K8 = imd::kernels::HwK8<TM, 128, AK, BK>;
 template <int TM, int TN, int WM, int WN>
 imd_status_t run_tile(const HwOwnCall& c, cudaStream_t s) {
   if constexpr (TN == 128) {

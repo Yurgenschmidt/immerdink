@@ -121,16 +121,16 @@ IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: with
 #define IMD_K8_DV inline
 #endif  // IMD_K8_EMU
 
-template <int TM_, bool AK, bool BK>
+template <int TM_, int TN_, bool AK, bool BK>
 struct HwK8 {
-  static constexpr int TM = TM_, TN = 128, ST = 3, IK = 8;
+  static constexpr int TM = TM_, TN = TN_, ST = 3, IK = 8;
   static constexpr int WM = 32, WN = 64, MI = WM / 16, NJ = WN / 8;  // warp tile; mma tiles in it
-  static constexpr int kThreads = TM / WM * (TN / WN) * 32;           // 256 (128x128), 128 (64x128)
+  static constexpr int kThreads = TM / WM * (TN / WN) * 32;           // 256 (128x128), 128 (64x128, 128x64)
   static constexpr int KH = IK / 4, GR = 16 / IK;   // h per thread and mma row; groups per step
   static constexpr int STAGE = (TM + TN) * 16;      // one ring buffer, in doubles
   static constexpr int kOff = ST * STAGE;           // A's and B's offsets for this lambda (2 x int64)
   static constexpr int kSmemBytes = (kOff + 2) * 8;
-  static_assert(TM == 64 || TM == 128, "the 64x128 and 128x128 tiles");
+  static_assert((TM == 64 || TM == 128) && (TN == 128 || (TN == 64 && TM == 128)), "the 128x128, 64x128 and 128x64 tiles");
 
   struct Params {
     const double *A, *B;                // this lambda's operand: base + offset (in run)
@@ -316,6 +316,7 @@ struct HwK8 {
                                     Copies& cp, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
     constexpr int r0 = U * STAGE, r1 = (U + 1) % 3 * STAGE, w2 = (U + 2) % 3 * STAGE;
     constexpr int A0 = (3 - U) % 3, A1 = (4 - U) % 3, A0n = (5 - U) % 3, A1n = A0;  // half-sets, this and next step
+    constexpr int NCP = (NA + NB) / 4;
     if (!Edge) k8::count_interior();
 #pragma unroll
     for (int c = 0; c < NJ; ++c) {
@@ -328,10 +329,13 @@ struct HwK8 {
         load_bc(bc[k2], c + 2 - NJ, r1 + wb, g, t);
         load_ah(ah[A0n], 0, c == NJ - 1 ? 2 : 0, c == NJ - 1 ? SH : 2, r1 + wa, g, t);
       }
-      if (!Edge && c < 4) cp.copy(2 * c, w2);
+      if (!Edge && c < 4) {  // all copies go out before column 4: NCP = 2 (128x128) or 3 (128x64) per column
+        cp.copy(NCP * c, w2);
+        if (NCP == 3) cp.copy(3 * c + 2, w2);
+      }
       if (!Edge && c == 4) k8::commit(), cp.next();
       k8::mma16(acc[c][1], ah[A1], bc[k0]);
-      if (!Edge && c < 4) cp.copy(2 * c + 1, w2);
+      if (!Edge && c < 4) cp.copy(NCP * c + 1, w2);
       if (c == NJ - 3) k8::wait_group<ST - 2>(), k8::sync();
       if (c == NJ - 1 && more) load_ah(ah[A1n], 1, 0, SH, r1 + wa, g, t);
     }
@@ -339,7 +343,7 @@ struct HwK8 {
   template <class F>
   IMD_K8_DV static void stream(const Params& p, double (&acc)[NJ][MI][4], int wa, int wb, int g, int t, int& sf,
                                const F& fetch_step) {
-    static_assert(ST == 3 && NJ == 8 && (TM != 128 || (NA == 4 && NB == 4 && MI == 2)), "one copy after each of 8 mma");
+    static_assert(ST == 3 && NJ == 8 && (TM != 128 || (MI == 2 && (NA + NB == 8 || NA + NB == 12))), "two or three copies per column of four");
     double ah[3][2 * SH], bc[3][SH];
     load_ah(ah[0], 0, 0, SH, wa, g, t), load_ah(ah[1], 1, 0, SH, wa, g, t);
     load_bc(bc[0], 0, wb, g, t), load_bc(bc[1], 1, wb, g, t);
@@ -493,8 +497,8 @@ __global__ void __launch_bounds__(K::kThreads) hw_k8_kernel(typename K::Params p
   K::run(p);
 }
 
-template <int TM, bool AK, bool BK>
-cudaError_t HwK8<TM, AK, BK>::versions(int32_t* binary, int32_t* ptx) {
+template <int TM, int TN, bool AK, bool BK>
+cudaError_t HwK8<TM, TN, AK, BK>::versions(int32_t* binary, int32_t* ptx) {
   cudaFuncAttributes a{};
   const cudaError_t e = cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8>);
   if (e != cudaSuccess) return e;
@@ -502,8 +506,8 @@ cudaError_t HwK8<TM, AK, BK>::versions(int32_t* binary, int32_t* ptx) {
   return cudaSuccess;
 }
 
-template <int TM, bool AK, bool BK>
-cudaError_t HwK8<TM, AK, BK>::occupancy(int32_t* out, int32_t* binary, int32_t* ptx) {
+template <int TM, int TN, bool AK, bool BK>
+cudaError_t HwK8<TM, TN, AK, BK>::occupancy(int32_t* out, int32_t* binary, int32_t* ptx) {
   cudaFuncAttributes a{};
   cudaError_t e = cudaFuncGetAttributes(&a, hw_k8_kernel<HwK8>);
   if (e != cudaSuccess) return e;
@@ -526,8 +530,8 @@ inline bool hw_k8_vec(const imd::detail::HwOwnOperand& o) {
 }
 
 // One call, chunked as HwOwn::launch (<= 65535 batches on grid.z, column chunks of 65535 x 64).
-template <int TM, bool AK, bool BK>
-imd_status_t HwK8<TM, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaStream_t stream) {
+template <int TM, int TN, bool AK, bool BK>
+imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaStream_t stream) {
   static const cudaError_t attr = cudaFuncSetAttribute(
       hw_k8_kernel<HwK8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
   if (attr != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
