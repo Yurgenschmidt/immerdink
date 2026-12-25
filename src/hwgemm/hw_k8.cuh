@@ -29,7 +29,7 @@
 #include <cstdint>
 
 // The main loop (experiment, issue 75): 0 = the plain loop; 1 = its interior steps interleaved; 2 = m16n8k16 as a
-// stream (128x128 only; 64x128 takes 1). All give the same bits. "Interior" is explained at interior_interleaved.
+// stream (128x128 and 128x64; 64x128 takes 0). All give the same bits. "Interior" is explained at interior_interleaved.
 #ifndef IMD_K8_LOOP
 #define IMD_K8_LOOP 0
 #endif
@@ -424,7 +424,7 @@ struct HwK8 {
     load_group(0, 0);
     fetch_step();  // buffer ST - 1 is still unused
     int s = 0;
-#if IMD_K8_LOOP != 0
+#if IMD_K8_LOOP == 1
     // The interleaved interior. The plain loop below does all of a step's boundary work (copies, loads, index
     // arithmetic) in one run without an mma, in which the FP64 unit idles. Interior steps (those whose copy, step
     // s + 3, is a full step that exists) spread it between single mma and have no branch. The order around the

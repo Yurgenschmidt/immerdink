@@ -64,6 +64,8 @@ def setup_hooks(lib):
     L.imd_test_plan_hw_stage.restype = C.c_int
     L.imd_test_set_hw_stage_rows.argtypes = [C.c_int64]
     L.imd_test_set_hw_stage_rows.restype = None
+    L.imd_test_set_hw_exchange.argtypes = [C.c_int32]
+    L.imd_test_set_hw_exchange.restype = None
     L.imd_test_set_hw_k8.argtypes = [C.c_int32]
     L.imd_test_set_hw_k8.restype = None
     L.imd_test_set_hw_route.argtypes = [C.c_int64]
@@ -1129,6 +1131,26 @@ def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
     return n
 
 
+def suite_exchange(lib, cuda, rng, ab, quick, verbose, cc_major):
+    """The transpose hook (hw_exchange, issue 75): every call that is not fully affine runs as C^T = B^T A^T. The
+    suites with packs, scattered C, batches, slabs and plan-owned tables again: still DIRECT's bits."""
+    lib.lib.imd_test_set_hw_exchange(1)
+    try:
+        # A scattered C, 300 x 40: as its transpose 40 x 300, so the tile rule sees other sides
+        A = Desc([1, 2, 3], [20, 15, 700], strides([20, 15, 700], [2, 1, 0]))
+        B = Desc([4, 3], [40, 700], [700, 1])
+        Cd = Desc([1, 2, 4], [20, 15, 40], strides([20, 15, 40], [1, 2, 0]))
+        n = run_case(lib, cuda, "exchange 300x40x700", A, B, Cd, ab, rng, affine=False, tiles=(0, 1, 2) if cc_major == 9
+                     else (2,), verbose=verbose)
+        for f in (suite_tensor, lambda *a: suite_stage2(*a, cc_major=cc_major), lambda *a: suite_orders(*a, cc_major=cc_major),
+                  lambda *a: suite_batches(*a, cc_major=cc_major), lambda *a: suite_resident(*a, cc_major=cc_major),
+                  lambda *a: suite_slabs(*a, cc_major=cc_major)):
+            n += f(lib, cuda, rng, AB_QUICK, True, verbose)
+    finally:
+        lib.lib.imd_test_set_hw_exchange(0)
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--lib", default=hz.default_lib())
@@ -1160,7 +1182,8 @@ def main():
               ("orders", lambda *a: suite_orders(*a, cc_major=cc)),
               ("batches", lambda *a: suite_batches(*a, cc_major=cc)),
               ("resident", lambda *a: suite_resident(*a, cc_major=cc)),
-              ("slabs", lambda *a: suite_slabs(*a, cc_major=cc))]
+              ("slabs", lambda *a: suite_slabs(*a, cc_major=cc)),
+              ("exchange", lambda *a: suite_exchange(*a, cc_major=cc))]
     for name, fn in suites:
         try:
             got = fn(lib, cuda, rng, ab, args.quick, args.verbose)

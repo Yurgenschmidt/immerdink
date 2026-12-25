@@ -160,6 +160,11 @@ imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B, const imd_ten
     static_assert(kHwMaxK % kHwQ == 0);
     hw_orders(&out->lowered);
     out->hw = hw_view(lw);
+    if (hw_exchange_override() == 1 && !out->hw.fully_affine()) {
+      if (!out->unmoved) out->unmoved = out->lowered;  // a pack's key has the roles of before
+      hw_exchange(&out->lowered);
+      out->hw = hw_view(lw);
+    }
     // §6i.2 staged C: the batches per group, 0 for the direct store (hw_store = 1: never)
     if (out->options.hw_store == 0)
       out->hw.stage = hw_stage_group(lw, out->hw, slab, &out->hw.stage_rows);
