@@ -67,8 +67,7 @@ __global__ void tc05_kernel(const int32_t* acc, uint8_t* plane, int l, int m, in
     for (int j = 0; j < 32; ++j) r[j] = acc[row * kN + 32 * c + j];
     const int col = 32 * c;
     imd::kernels::Tc05RowEpilogue::store32<kAdd>(r, plane + int64_t(row) * kN + col, row < m && col < n, row < m && col + 16 < n,
-                                                 mod, imd::device::c_tables.epi_bias[l], imd::device::c_tables.epi_magic[l],
-                                                 imd::device::c_fold.f[l]);
+                                                 mod, imd::device::c_tables.epi_bias[l], imd::device::c_tables.epi_magic[l]);
   }
 }
 

@@ -873,7 +873,8 @@ typedef struct {
 IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
 /* Host API 17 (DESIGN §6c.11). The version of the H100 / H200 encode and GEMM kernels as far as
  * their speed goes: raised by every change that makes a measured table out of date. */
-#define IMD_PERF_SM90_KERNELS 1 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86) */
+#define IMD_PERF_SM90_KERNELS 2 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86);
+                                   2: the INT8 GEMM reduces mod p by Barrett again (mod_p_fold removed) */
 /* What to know about a table or a prediction (bits). A marked prediction is still a prediction:
  * nothing is refused. */
 enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
