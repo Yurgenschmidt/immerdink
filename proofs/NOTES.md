@@ -192,6 +192,10 @@ a statement that the formalization proves in a more general form.
      `K`, so `epi_input_int32` (chunks of length `≤ 131056`) covers it unchanged. Issue
      #12 re-instantiates it at 131008 with DESIGN §3.5's exact range
      (`Moduli.epilogue_range_v113`).
+   - DESIGN v1.28 adds `J W` instead of `W` (`J = 2^32 mod p`, 1 for p = 256). For p = 256
+     nothing changes. For odd p the input is at most `K_c'·127² + (p − 1) J`, below the
+     p = 256 maximum; this is checked by `spec/params.py` cert_pair_epilogue and
+     `spec/apalache/Epilogue.tla`, not in Lean.
    - It also holds for `K = K_c = 131071`.
 
    PROOFS states the concrete numbers, so its claim is correct as written.
