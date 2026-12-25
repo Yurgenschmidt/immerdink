@@ -130,13 +130,6 @@ IMD_HOST_INTERNAL void hw_orders(Lowered* lw);
 // `before`: set to the lowering without the moves if there are any.
 IMD_HOST_INTERNAL void hw_batches(Lowered* lw, std::optional<Lowered>* before = nullptr);
 
-// Experiment (issue 75): run a lowered call as its transpose, C^T = B^T A^T: the operand roles, I and J
-// change places. Every label order stays, K's included, so the bits stay too. A narrow scattered C (n <= 64)
-// is then 64 rows high and fits the 64x128 tile. hw_exchange_override: 0 never (default), 1 every
-// call that is not fully affine (for those stage 1 already picks the side). To be called after hw_orders.
-IMD_HOST_INTERNAL void hw_exchange(Lowered* lw);
-IMD_HOST_INTERNAL int32_t& hw_exchange_override();
-
 // DESIGN v1.21 §6i.2 (spec/IndexMap.tla HwFm, HwAcc, HwView): IMD_HWGEMM's per-tensor access,
 // a pure function of the lowering (post-swap roles, the orders of hw_orders). X's view of a group
 // is the group's label order fused over X's strides ALONE (a label X lacks has stride

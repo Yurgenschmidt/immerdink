@@ -541,27 +541,6 @@ void hw_orders(Lowered* lw) {
   }
 }
 
-int32_t& hw_exchange_override() {
-  static int32_t v = 0;
-  return v;
-}
-
-void hw_exchange(Lowered* lw) {
-  constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J);
-  std::swap(lw->m, lw->n);
-  std::swap(lw->order[I], lw->order[J]);
-  std::swap(lw->fused[I], lw->fused[J]);
-  for (std::vector<FusedMode>& group : lw->fused)
-    for (FusedMode& f : group) std::swap(f.stride[kA], f.stride[kB]);
-  for (LabelInfo& li : lw->labels) {
-    std::swap(li.count[kA], li.count[kB]);
-    std::swap(li.stride[kA], li.stride[kB]);
-    if (li.cls == LabelClass::I) li.cls = LabelClass::J;
-    else if (li.cls == LabelClass::J) li.cls = LabelClass::I;
-  }
-  lw->swapped = !lw->swapped;
-}
-
 HwView hw_view(const Lowered& lw) {
   constexpr int I = static_cast<int>(LabelClass::I), J = static_cast<int>(LabelClass::J),
                 K = static_cast<int>(LabelClass::K), L = static_cast<int>(LabelClass::L);
