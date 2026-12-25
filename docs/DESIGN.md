@@ -4856,7 +4856,9 @@ only from 4.0 to 2.5 %, and a prediction would first have to solve for the clock
 **File keys** (format 2, all or none): `sm90.wave`, `sm90.wave_k`, `sm90.slot`, `sm90.slot_mod`, `sm90.reread` (ns per
 unit; `slot` must be > 0, and `wave_k` too unless `wave` = `wave_k` = 0: the encode form alone, host API 29), `sm90.kernels` and `band.sm90`. `sm90.kernels` names the kernel set the table was
 measured with. The library's own is `IMD_PERF_SM90_KERNELS`; **raise it with every change to the H100 / H200 encode or
-GEMM kernels that changes their speed.** `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
+GEMM kernels that changes their speed.** It is 2 since the wgmma GEMM's epilogue reduces mod p with the 64-bit Barrett of §3.5
+again; the shipped tables are of set 1 and marked `OTHER_KERNELS` until they are measured again (their GEMM phase is about
+3 to 13 % too fast). The predicted B200 table has the encode form alone, which set 2 does not change: it says 2. `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
 hold it.
 
 **API (host API 17).**

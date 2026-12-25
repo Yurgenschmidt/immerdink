@@ -919,6 +919,9 @@ int main(void) {
       size_t hn = 0;
       int32_t mk = -1;
       imd_perf_calib_error_t e;
+      /* the shipped H100 and H200 tables were measured with kernel set 1; the library has set 2 */
+      const int32_t kH90 = IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_KERNELS;
+      CHECK(IMD_PERF_SM90_KERNELS == 2);
       memset(&card, 0, sizeof card);
       card.struct_size = sizeof card, card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
       strcpy(card.name, "NVIDIA H200");
@@ -926,18 +929,18 @@ int main(void) {
       hc.struct_size = sizeof hc;
       CHECK(IMD_HOST_API_VERSION >= 17 && offsetof(imd_perf_calib_t, sm90_kernels) == 12);
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
-            mk == IMD_PERF_MARK_APPROXIMATE && hc.sm90_kernels == IMD_PERF_SM90_KERNELS &&
+            mk == kH90 && hc.sm90_kernels == 1 &&
             hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0 &&
             hc.param[IMD_PERF_PARAM_KL_DROP_SLOT] == 0);
       CHECK(strcmp(hc.gpu, "NVIDIA H200") == 0);
       /* the H100 table: picked by the card's full name, no OTHER_CARD; another sm_90 name keeps the H200 table */
       strcpy(card.name, "NVIDIA H100 80GB HBM3");
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
-            mk == IMD_PERF_MARK_APPROXIMATE && strcmp(hc.gpu, "NVIDIA H100 80GB HBM3") == 0 &&
-            hc.sm90_kernels == IMD_PERF_SM90_KERNELS && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0);
+            mk == kH90 && strcmp(hc.gpu, "NVIDIA H100 80GB HBM3") == 0 &&
+            hc.sm90_kernels == 1 && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0);
       strcpy(card.name, "NVIDIA H100 PCIe");
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
-            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_CARD) && strcmp(hc.gpu, "NVIDIA H200") == 0);
+            mk == (kH90 | IMD_PERF_MARK_OTHER_CARD) && strcmp(hc.gpu, "NVIDIA H200") == 0);
       /* compute capability 12.0: the RTX PRO 6000 Blackwell table, no sm90 class; OTHER_CARD for another 12.0 card */
       card.cc_major = 12, card.sm_count = 188;
       strcpy(card.name, "NVIDIA RTX PRO 6000 Blackwell Server Edition");
@@ -958,11 +961,11 @@ int main(void) {
         size_t i, touched = 0;
         memset(&h17, 0x5a, sizeof h17);
         h17.struct_size = (uint32_t)v17;
-        CHECK(imd_perf_calib_for_device(&card, &h17, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE &&
+        CHECK(imd_perf_calib_for_device(&card, &h17, &mk) == IMD_STATUS_SUCCESS && mk == kH90 &&
               h17.struct_size == v17 && h17.sm90_kernels == hc.sm90_kernels);
         for (i = v17; i < sizeof h17; ++i) touched += ((const unsigned char*)&h17)[i] != 0x5a;
         CHECK(touched == 0);
-        CHECK(imd_perf_marks(&h17, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
+        CHECK(imd_perf_marks(&h17, NULL, &mk) == IMD_STATUS_SUCCESS && mk == kH90);
         {  /* uncalibrated_phases is read only from a prediction that has it */
           static imd_perf_t pr;
           pr.struct_size = sizeof pr, pr.uncalibrated_phases = 1;
@@ -973,7 +976,7 @@ int main(void) {
         h17.struct_size = (uint32_t)v17 - 8;
         CHECK(imd_perf_calib_for_device(&card, &h17, &mk) == IMD_STATUS_INVALID_VALUE);
       }
-      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == kH90);
       CHECK(imd_perf_marks(NULL, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
       /* host API 29 (issue 109): compute capability 10.0 takes the predicted B200 table: the encode form alone */
       CHECK(IMD_PERF_MARK_PREDICTED == 32 && IMD_HOST_API_VERSION >= 29);
