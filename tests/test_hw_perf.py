@@ -211,14 +211,14 @@ def test_route(lib):
 
 
 def rule_tile(m, n, b, sms):
-    """DESIGN §6i.7's tile rule, from its text."""
-    cost = []
-    for tm, tn, clock, power in ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22)):
+    """DESIGN §6i.7's tile rule, from its text (a call that can run on the own kernel)."""
+    cost = {}
+    for t, tm, tn, clock, power in ((0, 128, 128, 10, 16), (1, 64, 128, 10, 18), (3, 128, 64, 10, 20), (2, 64, 64, 11, 22)):
         tiles = -(-m // tm) * -(-n // tn) * b
         x = -(-tiles // sms) * sms * tm * tn * 1024 // (m * n * b)
         y = tiles * tm * tn * 1024 // (m * n * b)
-        cost.append(x * max(2 * clock * x, power * (y + 1024)))
-    return cost.index(min(cost))
+        cost[t] = x * max(2 * clock * x, power * (y + 1024))
+    return min(cost, key=cost.get)  # a tie: the first of this order, the larger tile
 
 
 def test_tiles(lib):
@@ -236,7 +236,7 @@ def test_tiles(lib):
         return host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib).hw_tile
 
     for m, n, b, want in ((1536, 1536, 1, 1), (1024, 1024, 1, 1), (256, 256, 1, 2), (4096, 4096, 1, 0),
-                          (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 2), (1024, 1024, 16, 0),
+                          (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 3), (8192, 64, 1, 2), (1024, 1024, 16, 0),
                           (89, 85, 463, 0)):
         check(tile(m, n, b) == want, f"tile of {m} x {n} ({b}): {tile(m, n, b)}, want {want}")
     check(tile(589824, 64, spec="ik,jk->ji") == 1, "C stored by columns: the GEMM is 64 x 589824")
@@ -249,7 +249,7 @@ def test_tiles(lib):
         check(got == rule_tile(m, n, b, 132), f"tile of {m} x {n} ({b}): {got}")
     # n = 1: j is dropped, C's fastest index is i, so the lowering swaps the operands
     check(tile(704, 1, 44, k=16) == rule_tile(1, 704, 44, 132) != rule_tile(704, 1, 44, 132), "n = 1")
-    check(seen == {0, 1, 2}, f"random shapes reach every tile: {seen}")
+    check(seen == {0, 1, 2, 3}, f"random shapes reach every tile: {seen}")
     print("ok    tile rule")
 
 

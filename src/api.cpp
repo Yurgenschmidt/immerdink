@@ -656,7 +656,7 @@ IMD_API int imd_prof_plan_hw_tile(imd_plan_t plan, int32_t* tile) {
   return 0;
 }
 IMD_API int imd_prof_set_hw_tile(int32_t tile) {
-  if (tile < -1 || tile >= imd::detail::kHwTileAll) return 1;
+  if (tile < -1 || tile >= imd::detail::kHwTileCount) return 1;
   imd::detail::hw_tile_override() = tile;
   return 0;
 }

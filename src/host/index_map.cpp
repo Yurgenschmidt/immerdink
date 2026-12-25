@@ -426,7 +426,7 @@ constexpr int kCostColumnStore = 30; // ... if C's neighbours are p columns apar
 constexpr int kCostReread = 32;      // one element read from memory once more (estimate)
 constexpr int kCostTile = 128;       // a tile's fixed work, in steps of k (estimate)
 constexpr int64_t kCostCache = int64_t{24} << 20;  // an operand up to this size stays in L2
-constexpr int kTileWeight[kHwTileCount] = {24, 25, 28};  // per flop, over 24
+constexpr int kTileWeight[kHwTileCount] = {24, 25, 28, 26};  // per flop, over 24
 i128 hw_cost(Lowered lw) {
   hw_orders(&lw);
   const HwView v = hw_view(lw);

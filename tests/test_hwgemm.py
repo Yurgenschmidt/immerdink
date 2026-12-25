@@ -982,6 +982,13 @@ def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
     if got != want:
         raise Fail(f"plan tile on compute capability {cc_major}: {got}, want {want}")
     n += run_case(lib, cuda, "the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
+    # C 64 columns wide and long: 128x64 (issue 75), on the own kernel whatever k is
+    A, B, Cd = gemm_case(65536, 64, 40, 1, "r", "c", "r")
+    if (got := plan_route(lib, A, B, Cd, -1)) != (1 if cc_major == 9 else 0):
+        raise Fail(f"65536 x 64 on compute capability {cc_major}: route {got}")
+    n += run_case(lib, cuda, "65536x64x40, the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
+    if NARROW_SEEN[-1][1] != (3 if cc_major == 9 else 2):
+        raise Fail(f"65536 x 64 on compute capability {cc_major}: tile {NARROW_SEEN[-1][1]}")
     for shape in ((130, 260, 77, 2), (300, 129, 1000, 1)):
         A, B, Cd = gemm_case(*shape, "c", "r", "r", batch=shape[3] > 1)
         n += run_case(lib, cuda, f"tiles {shape}", A, B, Cd, ab, rng, tiles=tiles, verbose=verbose)

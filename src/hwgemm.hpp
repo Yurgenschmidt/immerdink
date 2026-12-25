@@ -27,7 +27,7 @@ struct HwView2 {
   int64_t bstride = 0;           // batch stride (any sign)
 };
 
-// Tile configurations (§6i.7). sm_90 (Sm90 16x8x4 kernel): all three; sm_80 / sm_89 (Sm80
+// Tile configurations (§6i.7). sm_90 (Sm90 16x8x4 kernel): 128x128, 64x128, 64x64, and on the own kernel 128x64; sm_80 / sm_89 (Sm80
 // 8x8x4): kHw64x64 only (correctness, not tuned). Bit-identical to each other and to DIRECT
 // without slabs (§6i.4; bench/hwgemm_bitid.cu).
 // HwTile, kHw*: host/hw_rules.hpp (shared with the host library's performance model)

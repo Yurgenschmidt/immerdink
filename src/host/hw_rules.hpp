@@ -10,9 +10,10 @@
 namespace imd::detail {
 
 // The GEMM tiles (src/hwgemm/): 128x128 and 64x128 need the Sm90 kernel family; Sm80 has 64x64.
-// 128x64 is an experiment (issue 75): the k8 loop with half the columns, so two blocks fit on an SM. The rule never
-// takes it (it looks at the first kHwTileCount tiles); only the tile hook does, for calls that run the own kernel.
-enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHwTileCount = 3, kHw128x64 = 3, kHwTileAll = 4 };
+// 128x64 (issue 75) is the k8 loop with half the columns, so two blocks fit on an SM: for a C at most 64 columns
+// wide past a multiple of 128. Only the own kernel has it (stage 1's CUTLASS GEMM does not).
+enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHw128x64 = 3, kHwTileCount = 4 };
+constexpr int32_t kHwTileCutlass = 3;  // the tiles before this one exist on stage 1 and have a row of their own in the kernel tables
 
 // The tile rule: the tile with the smallest predicted time, for the GEMM's own m and n (a
 // column-major C on stage 1: after the C^T swap, hw_plan_tile). The card works in rounds of one
@@ -53,21 +54,24 @@ constexpr bool hw_route_rule(bool fully_affine, bool c_row, bool sm90, int32_t t
 struct HwTileShape {
   int32_t m, n, clock, power;
 };
-// The last row's weights are 64x128's, not fitted; no rule reads them.
-constexpr HwTileShape kHwTiles[kHwTileAll] = {{128, 128, 10, 16}, {64, 128, 10, 18}, {64, 64, 11, 22}, {128, 64, 10, 18}};
-constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, bool sm90, int sms) {
+// 128x64's weights are fitted to 22 H200 cases with k = 16 to 8192 (issue 75, 2026-12-25); clock 8 to 10 with
+// power 19 to 22 picks the same tiles there.
+constexpr HwTileShape kHwTiles[kHwTileCount] = {{128, 128, 10, 16}, {64, 128, 10, 18}, {64, 64, 11, 22}, {128, 64, 10, 20}};
+// own: the call can run on the own kernel, which has the 128x64 tile.
+constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, bool sm90, int sms, bool own = true) {
   if (!sm90 || m <= 0 || n <= 0 || b <= 0 || sms <= 0) return kHw64x64;
   const i128 useful = i128{m} * n * b;  // C's elements: fits int64 in a valid call
   int32_t best = kHw128x128;
   i128 least = 0;
-  for (int32_t t = 0; t < kHwTileCount; ++t) {
+  for (const int32_t t : {kHw128x128, kHw64x128, kHw128x64, kHw64x64}) {
+    if (t == kHw128x64 && !own) continue;
     const HwTileShape& s = kHwTiles[t];
     const i128 tiles = i128{(m - 1) / s.m + 1} * ((n - 1) / s.n + 1) * b, area = s.m * s.n;
     const i128 rounds = (tiles + sms - 1) / sms;
     const i128 x = rounds * sms * area * 1024 / useful, y = tiles * area * 1024 / useful;
     const i128 clock = 2 * s.clock * x, power = s.power * (y + 1024);
     const i128 cost = x * (clock > power ? clock : power);
-    if (t == 0 || cost < least) best = t, least = cost;
+    if (t == kHw128x128 || cost < least) best = t, least = cost;
   }
   return best;
 }
@@ -79,7 +83,12 @@ static_assert(hw_tile_rule(2048, 2048, 1, true, 132) == kHw128x128);
 static_assert(hw_tile_rule(3000, 3000, 1, true, 132) == kHw128x128);
 static_assert(hw_tile_rule(4096, 4096, 1, true, 132) == kHw128x128);
 static_assert(hw_tile_rule(8192, 8192, 1, true, 132) == kHw128x128);
-static_assert(hw_tile_rule(589824, 64, 1, true, 132) == kHw64x64);
+static_assert(hw_tile_rule(589824, 64, 1, true, 132) == kHw128x64);
+static_assert(hw_tile_rule(589824, 64, 1, true, 132, false) == kHw64x64);  // stage 1
+static_assert(hw_tile_rule(589824, 32, 1, true, 132) == kHw128x64);
+static_assert(hw_tile_rule(589824, 96, 1, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(64, 589824, 1, true, 132) == kHw64x128);
+static_assert(hw_tile_rule(8192, 64, 1, true, 132) == kHw64x64);  // one round: 128 tiles of 64x64
 // 16 x 1024^3: with a permuted C 64x128 was 1-6 % faster (its stores), otherwise 128x128 is.
 static_assert(hw_tile_rule(1024, 1024, 16, true, 132) == kHw128x128);
 static_assert(hw_tile_rule(1, 1, INT64_MAX, true, 132) == kHw64x64);  // no overflow
@@ -102,7 +111,7 @@ static_assert(hw_tile_rule(8192, 8192, 1, hw_sm90_class(9), 132) == kHw128x128);
 // The columns a narrow launch could take: r = n mod 128 if the tile is 128 wide, n >= 128 and
 // 0 < r <= 64; else 0. (The benchmark hook hw_narrow_override = 1 takes them whatever the model says.)
 constexpr int64_t hw_narrow_cols(int64_t n, int32_t tile) {
-  if (tile < 0 || tile >= kHwTileAll || kHwTiles[tile].n != 128 || n < 128) return 0;
+  if (tile < 0 || tile >= kHwTileCount || kHwTiles[tile].n != 128 || n < 128) return 0;
   const int64_t r = n % 128;
   return r <= 64 ? r : 0;
 }

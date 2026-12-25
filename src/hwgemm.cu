@@ -338,7 +338,7 @@ imd_status_t hwgemm_enqueue(const HwGemmCall& call, cudaStream_t stream) {
     std::swap(c.m, c.n);
     std::swap(c.A, c.B);
   }
-  if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms);
+  if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms, false);
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
   const int64_t r = call.narrow >= 0 ? call.narrow : hw_narrow_rule(c.m, c.n, c.b, c.tile, di.sms);
   if (!hw_narrow_ok(c.n, r)) return IMD_STATUS_INVALID_VALUE;
@@ -434,7 +434,7 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   const bool sm90 = sm90_here(di);
   if (!hw_fp64_class(di.major)) return IMD_STATUS_NOT_SUPPORTED;
   HwOwnCall c = call;
-  if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms);
+  if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, sm90, di.sms, hw_k8());
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
   const int64_t r = c.narrow >= 0 ? c.narrow : hw_narrow_rule(c.m, c.n, c.b, c.tile, di.sms);
   if (c.j_begin != 0 || !hw_narrow_ok(c.n, r)) return IMD_STATUS_INVALID_VALUE;

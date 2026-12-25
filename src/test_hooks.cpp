@@ -523,7 +523,7 @@ IMD_API int imd_test_plan_hw_route(imd_plan_t plan, int32_t* route) {
 }
 
 IMD_API int imd_test_set_hw_tile(int32_t tile) {
-  if (tile < -1 || tile >= imd::detail::kHwTileAll) return 1;
+  if (tile < -1 || tile >= imd::detail::kHwTileCount) return 1;
   imd::detail::hw_tile_override() = tile;
   return 0;
 }

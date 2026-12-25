@@ -177,10 +177,10 @@ IMD_HOST_INTERNAL int64_t& hw_stage_override();
 IMD_HOST_INTERNAL int64_t& hw_stage_rows_override();
 
 // The tile of a plan, for the device library and the performance model alike. m, n, b: the
-// lowering's. A fully affine call with a column-major C runs as C^T, with m and n swapped.
+// lowering's. A fully affine call with a column-major C runs as C^T, with m and n swapped, and always on stage 1.
 constexpr bool hw_swaps(const HwView& v) { return v.fully_affine() && !v.acc[2].row; }
 constexpr int32_t hw_plan_tile(const HwView& v, int64_t m, int64_t n, int64_t b, bool sm90, int sms) {
-  return hw_swaps(v) ? hw_tile_rule(n, m, b, sm90, sms) : hw_tile_rule(m, n, b, sm90, sms);
+  return hw_swaps(v) ? hw_tile_rule(n, m, b, sm90, sms, false) : hw_tile_rule(m, n, b, sm90, sms);
 }
 // §6i.7 the narrow last columns (hw_narrow_rule) of the GEMM's own n, for the plan's tile.
 constexpr int64_t hw_plan_narrow(const HwView& v, int64_t m, int64_t n, int64_t b, int32_t tile,

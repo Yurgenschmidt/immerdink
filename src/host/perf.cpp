@@ -196,7 +196,7 @@ static_assert(IMD_PERF_CLASS_COUNT <= IMD_PERF_CLASS_CAPACITY, "band rows");
 static_assert(IMD_PERF_KERNEL_COUNT <= IMD_PERF_KERNEL_CAPACITY, "kernel rows");
 static_assert(IMD_PERF_KERNEL_K5 + 4 * (c::kNMax - c::kNMin + 1) == IMD_PERF_KERNEL_HW_PACK,
               "K5 kernels: 4 variants per N");
-static_assert(IMD_PERF_KERNEL_HW_GEMM + kHwTileCount == IMD_PERF_KERNEL_COUNT, "HW kernels");
+static_assert(IMD_PERF_KERNEL_HW_GEMM + kHwTileCutlass == IMD_PERF_KERNEL_COUNT, "HW kernels");
 static_assert(IMD_PERF_CLASS_HW_GEMM * kP + kP <= IMD_PERF_PARAM_KL_DROP_SLOT, "HW param slots");
 static_assert(IMD_PERF_CLASS_K4_128x256 + IMD_K4_64x64 == IMD_PERF_CLASS_K4_64x64,
               "K4 classes follow the IMD_K4_* order");
@@ -610,7 +610,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   // Smaller tiles draw more power per flop: time per flop against 128x128 at full rounds (H100,
   // 2048^3 to 8192^3). The time feature only, not the phase's work. Sm80 has one tile. Per launch
   // (the narrow one: 64x64 tiles over the last `narrow` columns) its tiles and its last round.
-  constexpr double kTileTime[kHwTileAll] = {1.0, 1.061, 1.172, 1.061};  // the last: 64x128's, not measured
+  constexpr double kTileTime[kHwTileCount] = {1.0, 1.061, 1.172, 1.064};  // 128x64: H200, 512 x 4096 x 8192
   const double sms = std::max(1, cal.sm_count);
   double flop = 0, idle = 0, flop_time = 0;
   for (const auto& [t, cols] : {std::pair{tile, gn - narrow}, std::pair{int32_t{kHw64x64}, narrow}}) {

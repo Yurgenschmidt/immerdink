@@ -6977,16 +6977,20 @@ not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carr
 `ptxVersion` ≥ 90), `arch::Sm80` 8×8×4 on sm_80 / sm_89 (a different kernel). One instantiation
 per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
 C^T = B^T A^T, the same K order). Tiles on sm_90: 128×128 (warp 32×64), 64×128 (warp 32×64),
-64×64 (warp 32×32), 4 stages; sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
+64×64 (warp 32×32), 4 stages; on the own kernel also 128×64 (4 warps, two blocks per SM; the k8 loop below); sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
 fixed at plan creation (reproducibility): the rule below, or the benchmark hook `imd_prof_set_hw_tile`.
 Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
 Tile rule (`hw_tile_rule`, `src/host/hw_rules.hpp`; planner and device call it through `hw_plan_tile`): the
 tile with the smallest predicted time. The card works in rounds of one tile per SM: 144 tiles on 132 SMs
 take as long as 264. With u = m·n·b, x = ⌈tiles / SMs⌉ · SMs · tm · tn / u (whole rounds) and
 y = tiles · tm · tn / u (whole tiles), the squared time is proportional to x · max(2 · clock · x, power · (y + 1)),
-with clock = 10, 10, 11 and power = 16, 18, 22 for 128×128, 64×128 and 64×64. The first arm is the
+with clock = 10, 10, 11, 10 and power = 16, 18, 22, 20 for 128×128, 64×128, 64×64 and 128×64. The first arm is the
 top clock; the second the power limit, where the clock falls: idle SMs save power, a partly empty tile
-does not. Integers only (x and y with 10 fraction bits); a tie keeps the larger tile. On 52 measured cases
+does not. Integers only (x and y with 10 fraction bits); a tie keeps the larger tile (order: 128×128, 64×128, 128×64, 64×64).
+128×64 is left out where only stage 1 can run the call (fully affine with a column-major C). It is for a C at most 64
+columns wide past a multiple of 128, which leaves half of every 128-wide tile empty and on 64×64 tiles does twice the
+shared-memory loads per flop: on an H200 a 589824 × 64 C ran 12 to 19 % faster than on 64×64 for k = 128 to 4096, and with the
+fourth tile the mean loss over 22 cases (k = 16 to 8192) fell from 4.0 to 0.3 %. On 52 measured cases
 (H100 and H200, 9 different m × n × b) the time lost against the best of the three tiles falls from 8.5 / 11.2 %
 with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 and 256 × 256. Not measured:
 cards without 132 SMs, and partly empty tiles except for one shape; below k = 512 there is hardly any data.
