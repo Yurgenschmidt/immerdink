@@ -357,7 +357,7 @@ ResiduesFit ==
 ChunkFits ==
     step = 0 => \A l \in Ls, c \in Cs : ChunkAbs(l, c) <= AccMax
 
-\* Since DESIGN v1.28 the device stores J^-1 W mod p and adds J times it
+\* Since DESIGN v1.30 the device stores J^-1 W mod p and adds J times it
 \* (J = 2^32 mod p, a unit): the same recurrence up to a bijection of
 \* 0..p-1. The real width of acc + J W is spec/apalache/Epilogue.tla's claim.
 \* §3.5: the continuation add W + acc (W in 0..p-1) stays in the

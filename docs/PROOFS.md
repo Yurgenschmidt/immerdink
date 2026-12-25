@@ -189,7 +189,7 @@ constant rows.
 - `Q·K ≤ A_max`, where `A_max = 2³¹ − 1`.
 - The accumulator saturates: any partial sum in any order is clamped to `[−A_max−1, A_max]`.
 - Epilogue: `W_0 = acc_0 mod p` and `W_c = (W_{c−1} + acc_c) mod p`, with mod in `[0, p)`.
-- **[DESIGN v1.28]** The device stores `Ŵ_c = J⁻¹ W_c mod p` with `J = 2³² mod p` (1 for p = 256), from `v = acc_c + J Ŵ_{c−1}`.
+- **[DESIGN v1.30]** The device stores `Ŵ_c = J⁻¹ W_c mod p` with `J = 2³² mod p` (1 for p = 256), from `v = acc_c + J Ŵ_{c−1}`.
   Multiplying by the unit J maps one recurrence to the other, so L4b holds as `J Ŵ_{n−1} ≡ Σ r_h s_h`.
 
 **Claim L4a (no saturation, any order).** For every chunk and every accumulation order,
@@ -206,7 +206,7 @@ So saturation never triggers, and `acc_c = Σ_{h∈C_c} r_h s_h` exactly. ∎
 2146435327, which is ≤ 2³¹ − 1. (With the earlier `K = 131056` it was 2147221759. The bound
 is monotone in K, and Lean's `epi_input_int32` is stated for chunks of length ≤ 131056.) ∎
 
-**[DESIGN v1.28]** With the stored bytes the input is `acc_c + J Ŵ_{c−1} ≤ Q_p·K + (p − 1)J`. For p = 256, J = 1: as above. For odd p,
+**[DESIGN v1.30]** With the stored bytes the input is `acc_c + J Ŵ_{c−1} ≤ Q_p·K + (p − 1)J`. For p = 256, J = 1: as above. For odd p,
 `Q_p = ((p − 1)/2)² ≤ 127²` and `(p − 1)J < 2¹⁶`, so the maximum is below `127²·131008 + 2¹⁶ = 2113093568 < 2³¹` (`cert_kc`).
 
 The hypothesis `Q·K ≤ A_max` must hold for **every** order (a bound on `Σ|products|`), not
@@ -384,7 +384,7 @@ claims show that its fast kernel K6 gives the bytes of K5 followed by `imd_pack`
   (L1c, L2c) and a shift `E = σ_i + τ_j ∈ [−960, 1022]`; no writer flag is set.
 - `D = RN53(X·2^{−E})` (K5, §3.7). The row's shift σ' is §3.2's RN rule over the D: `γ = ⌊log2 max|D|⌋`,
   `S = Σ⌈D²·4^{−γ}·2^60⌉`, σ' = u − γ for the largest u with `4S·4^u ≤ (2T − κ)²·2^60`, κ = ⌈√k⌉.
-- `w_l = round(2^64 q_l/p_l)`, `e_l = w_l − 2^64 q_l/p_l` (**[DESIGN v1.28]** with `q'_l = q_l J_l mod p_l` for `q_l`, because the
+- `w_l = round(2^64 q_l/p_l)`, `e_l = w_l − 2^64 q_l/p_l` (**[DESIGN v1.30]** with `q'_l = q_l J_l mod p_l` for `q_l`, because the
   stored byte is `J_l⁻¹` times the residue, R8: `q'_l Ŵ_l ≡ q_l W_l (mod p_l)`, which is all that L8a uses), and
   `B = max(Σ_{e_l>0} e_l(p_l − 1), Σ_{e_l<0} |e_l|(p_l − 1))`.
 
@@ -501,7 +501,7 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
 - The device's 64-bit `umulhi` is built from 32-bit pieces (`src/device/modp.hpp`). That
   decomposition is not modelled; Lean models `⌊n·m/2⁶⁴⌋` directly.
 
-**R8 (the epilogue's pair reduction, DESIGN §3.5 v1.28).** Let p be odd, `128 < p < 256`, `c = 256 − p`, `g = −p⁻¹ mod 2³²`,
+**R8 (the epilogue's pair reduction, DESIGN §3.5 v1.30).** Let p be odd, `128 < p < 256`, `c = 256 − p`, `g = −p⁻¹ mod 2³²`,
 `B = βp`, and let v be an integer with `0 ≤ B − v` and `B − v + 255c·2¹⁶ < 2³²`. With `f = (v g + β) mod 2³²` and its bytes
 `b3 = ⌊f/2²⁴⌋`, `b2 = ⌊f/2¹⁶⌋ mod 256`, let `t = ⌊f/2¹⁶⌋ − c·b3`. Then `0 ≤ t < 2¹⁶`, `k := ⌊t/256⌋` is in `[0, p)`, and
 `k ≡ v·2⁻³² (mod p)`.

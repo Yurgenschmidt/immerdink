@@ -10,7 +10,7 @@
 (* order). Then the epilogue reads the stored byte W in [0, p), forms      *)
 (* v = acc + J*W and stores v * J^-1 mod p: the byte k in [0, p) with      *)
 (* J*k = v (mod p). J = 2^32 mod p for odd p and 1 for p = 256 (DESIGN     *)
-(* v1.28), so J*W carries on the sum of the chunks before. The first       *)
+(* v1.30), so J*W carries on the sum of the chunks before. The first       *)
 (* chunk is the same with W = 0.                                           *)
 (*                                                                         *)
 (* v must be exact in int32. For p = 256 residues are in [-128, 127] and   *)

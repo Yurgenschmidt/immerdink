@@ -13,9 +13,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -28,6 +31,7 @@
 #include "immerdink/immerdink_host.h"
 #include "k4_launches.hpp"
 #include "k4_wgmma.hpp"
+#include "seq_config.hpp"
 
 namespace imd::detail {
 namespace {
@@ -117,6 +121,10 @@ constexpr int kKlL2Byte = IMD_PERF_CLASS_KL * kP + 3;  // its rate
 constexpr const char* kSm90Prefix = "sm90";
 constexpr const char* kSm90KernelsKey = "sm90.kernels";
 constexpr int32_t kSm90KernelsMax = 1000000;
+// Host API 30 (§6c.12): the user-table keys, optional, format 2 only.
+constexpr const char* kUserKeys[4] = {"cc", "kernels", "library", "scope"};
+constexpr int32_t kKernelsMax = 1000000;
+constexpr const char* kScopeFull = "full";
 constexpr const char* kSm90BandKey = "band.sm90";
 static_assert(IMD_PERF_CLASS_COUNT <= IMD_PERF_CLASS_SM90 && IMD_PERF_CLASS_SM90 < IMD_PERF_CLASS_CAPACITY,
               "sm90 is past the classes every calibration has");
@@ -199,7 +207,8 @@ constexpr uint32_t kCalibV12Size = offsetof(imd_perf_calib_t, clock_boost_mhz);
 constexpr uint32_t kCalibV13Size = offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s);
 constexpr uint32_t kCalibV16Size = offsetof(imd_perf_calib_t, to_pack);  // v16..v26
 constexpr uint32_t kCalibV27Size = offsetof(imd_perf_calib_t, dram_stream_bytes_per_s);
-constexpr uint32_t kCalibV28Size = sizeof(imd_perf_calib_t);
+constexpr uint32_t kCalibV28Size = offsetof(imd_perf_calib_t, kernels);  // v28, v29
+constexpr uint32_t kCalibV30Size = sizeof(imd_perf_calib_t);
 constexpr uint32_t kRequestV1Size = offsetof(imd_perf_request_t, regime);
 constexpr uint32_t kPerfV1Size = offsetof(imd_perf_t, regime);
 constexpr uint32_t kRankRequestV1Size = offsetof(imd_perf_rank_request_t, regime);
@@ -235,7 +244,10 @@ static_assert(kCandidateV8Size == 192, "v8 candidate");
 static_assert(kCalibV16Size == kCalibV13Size + 16, "v16 calib");
 static_assert(kCalibV27Size == kCalibV16Size + 8 * IMD_PERF_TO_PACK_CAPACITY, "v27 calib");
 static_assert(kCalibV28Size == kCalibV27Size + 16, "v28 calib");
-static_assert(sizeof(imd_perf_t) == kPerfV8Size + 24, "v16 prediction");
+// v30 (DESIGN §6c.12): appended the user-table keys and the source only.
+static_assert(kCalibV28Size == 3904 && kCalibV30Size == kCalibV28Size + 16 + 96 + 8, "v30 calib");
+static_assert(offsetof(imd_perf_t, floor_s) == kPerfV8Size + 24, "v16 prediction");
+static_assert(sizeof(imd_perf_t) == offsetof(imd_perf_t, floor_s) + 8, "v30 prediction");
 static_assert(sizeof(imd_perf_candidate_t) == kCandidateV8Size + 40, "v16 candidate");
 static_assert(kRankRequestV16Size == kRankRequestV8Size + 24, "v16 rank request");
 static_assert(sizeof(imd_err_request_t) == 64 && sizeof(imd_err_t) == 72, "v8 error structs");
@@ -364,6 +376,7 @@ void to_format1_params(imd_perf_calib_t* cal) {
   for (int j = 0; j < kSm90Params; ++j) cal->param[kSm90 + j] = 0;  // host API 17
   cal->sm90_kernels = 0;
   for (double& v : cal->to_pack) v = 0;  // host API 27: format 2 keys
+  cal->l2_physical_bytes = 0;  // v30 (§6c.14): a format-2 key, so format 1 has no DRAM floor
 }
 
 // ---- features -----------------------------------------------------------------------------
@@ -1251,6 +1264,39 @@ struct StrField {
 
 bool finite_nonneg(double v) { return std::isfinite(v) && v >= 0; }
 
+// Host API 30 (§6c.12): the kernel set's number for a compute capability.
+// The number follows the table set imd_device_select gives the card (the kernels a set runs);
+// -1 below 8.0. A new table set needs its own number.
+int32_t table_set(int32_t cc_major, int32_t cc_minor) {
+  imd_device_class_t d;
+  std::memset(&d, 0, sizeof d);
+  d.struct_size = sizeof d, d.cc_major = cc_major, d.cc_minor = cc_minor, d.sm_count = 1;
+  imd_device_selection_t sel;
+  std::memset(&sel, 0, sizeof sel);
+  sel.struct_size = sizeof sel;
+  if (cc_major < 0 || cc_minor < 0 || imd_device_select(&d, &sel) != IMD_STATUS_SUCCESS ||
+      sel.match == IMD_MATCH_UNSUPPORTED || sel.table_id < 0 || sel.table_id >= IMD_TABLE_COUNT)
+    return -1;
+  return sel.table_id;
+}
+int32_t kernels_id(int32_t cc_major, int32_t cc_minor) {
+  static_assert(IMD_TABLE_COUNT == 2, "a new table set needs its own kernel number (DESIGN §6c.12)");
+  constexpr int32_t kIds[IMD_TABLE_COUNT] = {IMD_PERF_KERNELS, IMD_PERF_SM90_KERNELS};
+  const int32_t t = table_set(cc_major, cc_minor);
+  return t < 0 ? 0 : kIds[t];
+}
+// v30 (§6c.12): a table that records its kernel set describes the kernels of that set: the sm90
+// class exactly when the set is IMD_TABLE_SM90, with the same number in sm90.kernels. The encode form
+// alone (host API 29) only for a card outside that set that runs its instruction-sequence kernels (B200).
+bool user_keys_consistent(const imd_perf_calib_t& c) {
+  if (c.kernels == 0) return true;
+  const int32_t t = table_set(c.cc_major, c.cc_minor);
+  if (t < 0 || has_sm90(c) != (t == IMD_TABLE_SM90)) return false;
+  if (has_sm90_encode(c) && !has_sm90(c) && seq_default_for(c.cc_major, c.cc_minor) != seq_default_for(9, 0))
+    return false;
+  return !has_sm90(c) || c.sm90_kernels == c.kernels;
+}
+
 bool calib_valid(const imd_perf_calib_t& c) {
   if ((c.format != 1 && c.format != 2) || c.sm_count < 1) return false;
   for (const double pk : {c.peak_dram_bytes_per_s, c.peak_int8_ops_per_s, c.peak_fp64_flops_per_s,
@@ -1286,8 +1332,24 @@ bool calib_valid(const imd_perf_calib_t& c) {
   if (c.dram_gather_ratio != 0 && !(c.dram_gather_ratio >= 1)) return false;  // v28
   if (c.pack_l2_planes != 0 && c.pack_l2_planes != 1) return false;  // v1.18
   if (!finite_nonneg(c.peak_fp64_tc_flops_per_s)) return false;     // v16
+  if (!finite_nonneg(c.l2_physical_bytes)) return false;            // v30 (§6c.14)
   if (c.hw_family != 0 && c.hw_family != 80 && c.hw_family != 90) return false;
   if (c.reserved16 != 0) return false;
+  // v30 (§6c.12): cc and kernels both or neither; NUL-terminated strings; a known source
+  if ((c.kernels != 0) != (c.cc_major != 0) || c.kernels < 0 || c.kernels > kKernelsMax ||
+      c.cc_major < 0 || c.cc_major > 99 || c.cc_minor < 0 || c.cc_minor > 9 ||
+      (c.cc_major == 0 && c.cc_minor != 0) || c.source < 0 || c.source > IMD_PERF_SOURCE_DEFAULT)
+    return false;
+  if (memchr(c.library, '\0', sizeof c.library) == nullptr ||
+      memchr(c.scope, '\0', sizeof c.scope) == nullptr || !user_keys_consistent(c))
+    return false;
+  // the parser's grammar (so format then parse gives the struct back): scope a word, library
+  // without the blanks the parser trims
+  if (std::strpbrk(c.scope, " \t#=\n\r") != nullptr) return false;
+  if (const size_t ll = std::strlen(c.library);
+      ll > 0 && (c.library[0] == ' ' || c.library[0] == '\t' || c.library[ll - 1] == ' ' ||
+                 c.library[ll - 1] == '\t'))
+    return false;
   if (c.clock_boost_mhz > 0 && !(c.clock_boost_mhz >= c.clock_eff_mhz)) return false;
   if (c.power_cap_w > 0 && !(c.clock_eff_mhz > 0 && c.clock_min_mhz > 0 &&
                              c.clock_min_mhz <= c.clock_eff_mhz))
@@ -1421,7 +1483,9 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
   constexpr int kHwSlot = kRetiredSlot + kRetiredKeyCount;  // v16: peak_fp64_tc, hw_family
   constexpr int kSm90BandSlot = kHwSlot + 2;  // band.sm90, sm90.kernels
   constexpr int kToPackSlot = kSm90BandSlot + 2;  // host API 27: to_pack.*
-  constexpr int kSeen = kToPackSlot + IMD_PERF_TO_PACK_COUNT;
+  constexpr int kUserSlot = kToPackSlot + IMD_PERF_TO_PACK_COUNT;  // v30: cc, kernels, library, scope
+  constexpr int kL2PhysSlot = kUserSlot + 4;  // v30 (§6c.14): l2_physical_bytes
+  constexpr int kSeen = kL2PhysSlot + 1;
   int32_t seen[kSeen] = {};   // the line of each key seen (0: not seen)
   int32_t first_v2_line = 0;  // the first line of a format-2-only key
   std::string first_v2_key;
@@ -1441,6 +1505,8 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       return std::string(kSm90Prefix) + "." + kSm90Names[slot - kFixed - kSm90];
     if (slot == kSm90BandSlot) return kSm90BandKey;
     if (slot == kSm90BandSlot + 1) return kSm90KernelsKey;
+    if (slot == kL2PhysSlot) return "l2_physical_bytes";
+    if (slot >= kUserSlot) return kUserKeys[slot - kUserSlot];
     if (slot < kKernelSlot) {
       const int cl = (slot - kFixed) / kP, j = (slot - kFixed) % kP;
       return std::string(kClassNames[cl]) + "." + kParamNames[cl][j];
@@ -1497,10 +1563,41 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       double d = 0;
       if (!parse_number(val, &d) || d < 0) return bad("a finite number >= 0");
       r.peak_fp64_tc_flops_per_s = d, slot = kHwSlot, v2 = true;
+    } else if (key == "l2_physical_bytes") {  // v30 (§6c.14), format 2, optional
+      double d = 0;
+      if (!parse_number(val, &d) || d < 0) return bad("a finite number >= 0");
+      r.l2_physical_bytes = d, slot = kL2PhysSlot, v2 = true;
     } else if (key == "hw_family") {
       int64_t f = 0;
       if (!parse_int(val, &f) || (f != 0 && f != 80 && f != 90)) return bad("0, 80 or 90");
       r.hw_family = static_cast<int32_t>(f), slot = kHwSlot + 1, v2 = true;
+    } else if (key == "cc") {  // v30 (§6c.12): "major.minor"
+      const size_t dot = val.find('.');
+      int64_t mj = 0, mn = 0;
+      if (dot == std::string_view::npos || !parse_int(val.substr(0, dot), &mj) ||
+          !parse_int(val.substr(dot + 1), &mn) || mj < 1 || mj > 99 || mn < 0 || mn > 9)
+        return bad("'major.minor', major in [1, 99], minor in [0, 9]");
+      r.cc_major = static_cast<int32_t>(mj), r.cc_minor = static_cast<int32_t>(mn);
+      slot = kUserSlot, v2 = true;
+    } else if (key == "kernels") {
+      int64_t v = 0;
+      if (!parse_int(val, &v) || v < 1 || v > kKernelsMax) return bad("an integer in [1, 1000000]");
+      r.kernels = static_cast<int32_t>(v), slot = kUserSlot + 1, v2 = true;
+    } else if (key == "library" || key == "scope") {
+      const bool lib = key == "library";
+      char* dst = lib ? r.library : r.scope;
+      const size_t cap = lib ? sizeof r.library : sizeof r.scope;
+      // scope: a token ("full"; other scopes are kept and skipped by the lookup, §6c.12)
+      if (!lib && (val.empty() || val.find_first_of(" \t#=") != std::string_view::npos))
+        return bad("a word such as full");
+      if (val.empty()) return bad("a commit, not empty");
+      if (val.size() >= cap)
+        return calib_fail(err, line, IMD_PERF_CALIB_ERR_TOO_LONG, key,
+                          "value is " + std::to_string(val.size()) +
+                              " bytes, the field holds " + std::to_string(cap - 1));
+      std::memcpy(dst, val.data(), val.size());
+      dst[val.size()] = '\0';
+      slot = kUserSlot + (lib ? 2 : 3), v2 = true;
     } else if (key.substr(0, 7) == "kernel.") {
       const std::string_view nm = key.substr(7);
       for (int k = 0; k < IMD_PERF_KERNEL_COUNT && slot < 0; ++k) {
@@ -1663,6 +1760,9 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       return calib_fail(err, 0, IMD_PERF_CALIB_ERR_INCONSISTENT, "power.clock_boost_mhz",
                         "must be 0 or >= power.clock_eff_mhz");
     for (int k = IMD_PERF_KERNEL_COUNT; k < IMD_PERF_KERNEL_CAPACITY; ++k) r.kernel[k] = {};
+    // v30 (§6c.12): cc and kernels, both or neither (a kernel number means nothing without its set)
+    if ((seen[kUserSlot] != 0) != (seen[kUserSlot + 1] != 0))
+      return missing(seen[kUserSlot] != 0 ? kUserSlot + 1 : kUserSlot);
     // host API 17 (§6c.11): the sm90 keys, all or none
     int sm90_keys = 0;
     for (int j = 0; j < kSm90Params; ++j) sm90_keys += seen[kFixed + kSm90 + j] != 0;
@@ -1686,6 +1786,11 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
       if (cl != IMD_PERF_CLASS_SM90 || sm90_keys == 0)
         r.band_class[cl][0] = r.band_class[cl][1] = 1;
     hw_defaults(&r);
+    if (!user_keys_consistent(r))  // v30 (§6c.12)
+      return calib_fail(err, seen[kUserSlot + 1], IMD_PERF_CALIB_ERR_INCONSISTENT, "kernels",
+                        "a table for compute capability 9.0 needs the sm90 class with sm90.kernels "
+                        "equal to kernels; any other card's table must not have it (10.0 may have "
+                        "its encode form alone)");
   } else {
     migrate_v7_fields(&r);
   }
@@ -1741,6 +1846,17 @@ std::string format_calib(const imd_perf_calib_t& c) {
     s += '\n';
   }
   if (f2 && c.hw_family != 0) s += "hw_family = " + std::to_string(c.hw_family) + "\n";
+  if (f2 && c.kernels != 0) {  // v30 (§6c.12): only when set (old texts unchanged)
+    s += "cc = " + std::to_string(c.cc_major) + "." + std::to_string(c.cc_minor) + "\n";
+    s += "kernels = " + std::to_string(c.kernels) + "\n";
+  }
+  if (f2 && c.library[0] != '\0') str("library", c.library, sizeof c.library);
+  if (f2 && c.scope[0] != '\0') str("scope", c.scope, sizeof c.scope);
+  if (f2 && c.l2_physical_bytes != 0) {  // v30 (§6c.14): only when set
+    s += "l2_physical_bytes = ";
+    append_number(&s, c.l2_physical_bytes);
+    s += '\n';
+  }
   for (int cl = 0; cl < IMD_PERF_CLASS_COUNT; ++cl)
     for (int j = 0; j < kP; ++j) {
       if (kParamNames[cl][j] == nullptr || (!f2 && kFormat2Param[cl][j])) continue;
@@ -1881,10 +1997,15 @@ const imd_perf_calib_t* shipped_calib() { return &shipped().cal; }
 // Host API 29 (issue 109): a predicted table (is_predicted) is marked so; the encode form alone counts as
 // the sm90 class here (its rates are the H200 table's, scaled).
 int32_t calib_marks(const imd_perf_calib_t& cal) {
-  const int32_t m = is_predicted(cal) ? IMD_PERF_MARK_PREDICTED : 0;
-  if (!has_sm90_encode(cal)) return m;
-  return m | IMD_PERF_MARK_APPROXIMATE |
+  int32_t m = is_predicted(cal) ? IMD_PERF_MARK_PREDICTED : 0;
+  if (has_sm90_encode(cal))
+    m |= IMD_PERF_MARK_APPROXIMATE |
          (cal.sm90_kernels != IMD_PERF_SM90_KERNELS ? IMD_PERF_MARK_OTHER_KERNELS : 0);
+  // v30 (§6c.12): a table that records its kernel set, measured with another one
+  if (cal.kernels != 0 && cal.kernels != kernels_id(cal.cc_major, cal.cc_minor))
+    m |= IMD_PERF_MARK_OTHER_KERNELS;
+  if (cal.source == IMD_PERF_SOURCE_USER) m |= IMD_PERF_MARK_USER_TABLE;
+  return m;
 }
 
 // The calibration a function uses: the shipped one (NULL; no copy), or the caller's,
@@ -2015,6 +2136,111 @@ imd_status_t calib_load(const char* path, imd_perf_calib_t* out, CalibErr* e) {
   return parse_calib(text, out, e);
 }
 
+// Host API 30 (§6c.12): the table for a card, a user's first. A user directory that cannot be
+// read, and every file in it that is not chosen, goes to on_skip; neither is an error.
+imd_status_t calib_for_device_ex(const imd_device_class_t* d, const char* user_dir,
+                                 imd_perf_calib_t* out, int32_t* marks, int32_t* source,
+                                 imd_perf_skip_fn on_skip, void* ctx) {
+  namespace fs = std::filesystem;
+  if (marks != nullptr) *marks = 0;
+  if (source != nullptr) *source = 0;
+  if (d == nullptr || out == nullptr || out->struct_size < kCalibV30Size) return IMD_STATUS_INVALID_VALUE;
+  imd_device_selection_t sel;
+  std::memset(&sel, 0, sizeof sel);
+  sel.struct_size = sizeof sel;
+  if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
+  if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
+  const auto skip = [&](const std::string& path, int32_t reason) {
+    if (on_skip != nullptr) on_skip(ctx, path.c_str(), reason);
+  };
+  // The user directory: the caller's ("" = none), else IMMERDINK_CALIB_DIR; no default.
+  std::string dir;
+  if (user_dir != nullptr) {
+    dir = user_dir;
+  } else if (const char* env = std::getenv("IMMERDINK_CALIB_DIR"); env != nullptr) {
+    dir = env;
+  }
+  const int32_t want_kernels = kernels_id(d->cc_major, d->cc_minor);
+  if (!dir.empty()) {
+    std::error_code ec;
+    std::vector<std::string> files;  // *.calib in the directory, not its subdirectories
+    fs::directory_iterator it(fs::path(dir), ec), end;
+    const bool open_failed = static_cast<bool>(ec);
+    if (open_failed) skip(dir, IMD_PERF_SKIP_UNREADABLE);
+    for (; !ec && it != end; it.increment(ec)) {
+      const fs::path& p = it->path();
+      if (p.extension() != ".calib") continue;
+      // regular files, through links; a directory is not a table, anything else (a FIFO, a
+      // device, a broken link) is never opened, so the lookup cannot block on it
+      std::error_code ec2;
+      const fs::file_status fst = it->status(ec2);
+      if (fs::is_directory(fst)) continue;
+      if (ec2 || !fs::is_regular_file(fst)) {
+        skip(p.string(), IMD_PERF_SKIP_UNREADABLE);
+        continue;
+      }
+      files.push_back(p.string());
+    }
+    if (ec && !open_failed) skip(dir, IMD_PERF_SKIP_UNREADABLE);  // stopped part-way
+    std::sort(files.begin(), files.end());
+    auto best = std::make_unique<imd_perf_calib_t>();
+    auto cand = std::make_unique<imd_perf_calib_t>();
+    std::string best_path;
+    std::vector<std::string> superseded;
+    for (const std::string& f : files) {
+      std::memset(cand.get(), 0, sizeof *cand);
+      cand->struct_size = sizeof *cand;
+      CalibErr e;
+      if (calib_load(f.c_str(), cand.get(), &e) != IMD_STATUS_SUCCESS) {
+        skip(f, e.reason == IMD_PERF_CALIB_ERR_FILE ? IMD_PERF_SKIP_UNREADABLE : IMD_PERF_SKIP_INVALID);
+        continue;
+      }
+      const imd_perf_calib_t& c = *cand;
+      int32_t why = 0;
+      if (c.format != 2 || c.kernels == 0) why = IMD_PERF_SKIP_NO_KEYS;
+      else if (c.cc_major != d->cc_major || c.cc_minor != d->cc_minor ||
+               std::strcmp(c.gpu, d->name) != 0 || c.sm_count != d->sm_count)
+        why = IMD_PERF_SKIP_OTHER_CARD;
+      else if (c.kernels != want_kernels ||  // the encode rates have the sm_90 kernels' own number
+               (has_sm90_encode(c) && c.sm90_kernels != IMD_PERF_SM90_KERNELS))
+        why = IMD_PERF_SKIP_OTHER_KERNELS;
+      else if (c.scope[0] != '\0' && std::strcmp(c.scope, kScopeFull) != 0) why = IMD_PERF_SKIP_SCOPE;
+      if (why != 0) {
+        skip(f, why);
+        continue;
+      }
+      // the greatest date wins; ties go to the later file (files are in name order)
+      if (best_path.empty() || std::strcmp(c.date, best->date) >= 0) {
+        if (!best_path.empty()) superseded.push_back(best_path);
+        std::swap(best, cand);
+        best_path = f;
+      } else {
+        superseded.push_back(f);
+      }
+    }
+    for (const std::string& f : superseded) skip(f, IMD_PERF_SKIP_SUPERSEDED);
+    if (!best_path.empty()) {
+      best->source = IMD_PERF_SOURCE_USER;
+      const uint32_t size = out->struct_size;
+      std::memcpy(out, best.get(), std::min<size_t>(size, sizeof *best));
+      out->struct_size = size;
+      if (marks != nullptr) *marks = calib_marks(*best);
+      if (source != nullptr) *source = IMD_PERF_SOURCE_USER;
+      return IMD_STATUS_SUCCESS;
+    }
+  }
+  int32_t m = 0;
+  const imd_status_t st = calib_for_device(d, out, &m);
+  if (st != IMD_STATUS_SUCCESS) return st;
+  // the shipped table measured on this card, or a stand-in from another card
+  const int32_t src = (m & IMD_PERF_MARK_OTHER_CARD) != 0 ? IMD_PERF_SOURCE_DEFAULT
+                                                          : IMD_PERF_SOURCE_SHIPPED_CARD;
+  out->source = src;
+  if (marks != nullptr) *marks = m;
+  if (source != nullptr) *source = src;
+  return IMD_STATUS_SUCCESS;
+}
+
 // The functions without _ex: the status and error line of f's CalibErr (unchanged results).
 template <class F>
 imd_status_t with_line(int32_t* error_line, F&& f) {
@@ -2117,7 +2343,7 @@ double call_seconds(const imd_perf_calib_t& cal, const PerfPhases& P, double sca
                     const CacheTerms& c = CacheTerms()) {
   double t = 0;
   for (int i = 0; i < P.n; ++i) t += phase_seconds(cal, P.ph[i], scale, c);
-  return t;
+  return std::max(t, P.floor_s);  // v30 (§6c.14): clock-free, so t(f) stays non-increasing
 }
 
 // The call's average power at clock f (DESIGN §6c.1 "Clock regimes", v1.15 §6c.7): idle +
@@ -2236,13 +2462,15 @@ void fill_prediction(const imd_perf_calib_t& cal, const PerfPhases& P, const Req
     t += o.time_s;
     bound += o.bound_s;
   }
+  t = std::max(t, P.floor_s);  // v30 (§6c.14): the DRAM floor (0 without l2_physical_bytes)
+  r->floor_s = P.floor_s;
   r->time_s = t;
   r->bound_s = bound;
   r->eps_s = 0;  // v1.15 (§6c.1): no eps path, the fields are always 0
   r->eps_fraction = 0;
   r->tflops_eq = t > 0 ? r->flops_eq / t * 1e-12 : 0;
   const double* bc = cal.band_call[band_class_of(t)];
-  lo = t * bc[0], hi = t * bc[1];
+  lo = std::max(t * bc[0], P.floor_s), hi = std::max(t * bc[1], lo);  // §6c.14: never inverted
   r->time_lo_s = lo, r->time_hi_s = hi;
   r->regime = regime;
   r->cache = q.cache;
@@ -2261,6 +2489,39 @@ int32_t dispatch_of(const ExecPlan& e) {
                                : IMD_DISPATCH_DIRECT;
 }
 
+// v30 (DESIGN §6c.14): the bytes of a tensor view's distinct elements: each label once (a repeated
+// label is a diagonal), a stride-0 label not at all (broadcast), and never more than the view's span
+// (overlapping strides). A lower bound of what the view's reads or writes move.
+double distinct_bytes(const imd_tensor_t& t) {
+  if (t.rank <= 0) return 8;
+  double elems = 1, span = 1;
+  for (int32_t i = 0; i < t.rank; ++i) {
+    const double ext = static_cast<double>(t.extent[i]);
+    if (ext <= 0) return 0;
+    span += std::fabs(static_cast<double>(t.stride[i])) * (ext - 1);
+    if (t.stride[i] == 0) continue;
+    bool seen = false;
+    for (int32_t j = 0; j < i; ++j) seen = seen || (t.label[j] == t.label[i] && t.stride[j] != 0);
+    if (!seen) elems *= ext;
+  }
+  return 8 * std::min(elems, span);
+}
+
+// v30 (§6c.14): the DRAM floor of a call moving `in` distinct input bytes and `out` output bytes: what
+// does not fit in the physical L2 crosses DRAM at most at the peak rate. 0 without the key.
+double dram_floor(const imd_perf_calib_t& cal, double in, double out) {
+  const double l2 = cal.l2_physical_bytes, peak = cal.peak_dram_bytes_per_s;
+  if (!(l2 > 0) || !(peak > 0)) return 0;
+  return (std::max(0.0, in - l2) + std::max(0.0, out - l2)) / peak;
+}
+
+// The distinct bytes of the operands a contraction reads as FP64: a packed one counts none (its bytes are the
+// pack call's).
+double operand_bytes(const imd_tensor_t& A, const imd_tensor_t& B, const imd_packing_t* packing) {
+  return (packing != nullptr && packing->A != nullptr ? 0.0 : distinct_bytes(A)) +
+         (packing != nullptr && packing->B != nullptr ? 0.0 : distinct_bytes(B));
+}
+
 // The contract prediction of a lowered packing: status, and on SUCCESS *r filled.
 imd_status_t predict_contract(const imd_tensor_t* A, const imd_tensor_t* B, const imd_tensor_t* C,
                               const imd_options_t* options, const imd_packing_t* packing,
@@ -2274,6 +2535,14 @@ imd_status_t predict_contract(const imd_tensor_t* A, const imd_tensor_t* B, cons
   if (const imd_status_t st = plan_data(an, &e); st != IMD_STATUS_SUCCESS) return st;
   PerfPhases P;
   perf_contract_phases(an, e, q.flags, emulates(e) ? q.k4 : -1, cal, &P);
+  if (e.path != Path::kNoop) {  // v30 (§6c.14): distinct inputs (a packed operand: none), the output
+    // the beta-only call (alpha = 0 or k = 0, §3.7) reads neither A nor B
+    const bool beta_read = (q.flags & IMD_PERF_BETA_NONZERO) != 0;
+    const bool ab = (q.flags & IMD_PERF_ALPHA_ZERO) == 0 && e.k != 0;
+    const double out = distinct_bytes(*C);
+    const double in = (ab ? operand_bytes(*A, *B, packing) : 0.0) + (beta_read ? out : 0.0);
+    P.floor_s = dram_floor(cal, in, out);
+  }
   r->dispatch = dispatch_of(e);
   r->workspace_bytes = an.layout.total;
   r->plan_device_bytes = e.device_bytes;
@@ -2298,6 +2567,7 @@ imd_status_t predict_pack(const imd_pack_desc_t& d, const KAlignSel& sel, const 
   if (const imd_status_t st = pack_lower(d, sel, &pl); st != IMD_STATUS_SUCCESS) return st;
   PerfPhases P;
   perf_pack_phases(pl, cal, &P);
+  P.floor_s = dram_floor(cal, distinct_bytes(*d.tensor), static_cast<double>(pl.layout.total));  // §6c.14
   r->dispatch = IMD_DISPATCH_EMULATE;
   r->pack_bytes = pl.layout.total;
   r->pack_ws_bytes = pl.ws_bytes;
@@ -2320,6 +2590,10 @@ imd_status_t predict_pack_piece(const imd_pack_desc_t& d, const imd_piece_t* pie
     if (const imd_status_t st = piece_lower(*d.tensor, pl, piece, &pc); st != IMD_STATUS_SUCCESS) return st;
     if (pc.rows > 0) ws = pc.view.ws_bytes;
     perf_pack_piece_phases(pc, cal, &P);
+    // §6c.14: the piece's distinct elements in, its rows out (sigma, flag and the N residue planes)
+    if (pc.rows > 0)
+      P.floor_s = dram_floor(cal, distinct_bytes({d.tensor->rank, piece->extent, piece->stride, d.tensor->label}),
+                             static_cast<double>(pc.rows) * (3 + pl.N * static_cast<double>(pl.k_hat)));
   }
   r->dispatch = IMD_DISPATCH_EMULATE;
   r->pack_bytes = pl.layout.total;
@@ -2345,6 +2619,9 @@ imd_status_t predict_to_pack(const imd_tensor_t* A, const imd_tensor_t* B, const
   PerfPhases P;
   perf_contract_phases(pp.an, e, 0, q.k4, cal, &P);
   perf_to_pack_phases(e, pp.pl, op.load, op.ws_bytes, pp.an.layout.total, cal, &P);
+  if (e.path != Path::kNoop)  // §6c.14: the output is the reader's pack, not C
+    P.floor_s = dram_floor(cal, e.k != 0 ? operand_bytes(*A, *B, packing) : 0.0,
+                           static_cast<double>(op.pack_bytes));
   r->dispatch = dispatch_of(e);
   r->workspace_bytes = op.ws_bytes;
   r->plan_device_bytes = e.device_bytes;
@@ -2443,6 +2720,18 @@ imd_status_t imd_perf_calib_for_device(const imd_device_class_t* device, imd_per
   return imd::detail::guarded([&] { return imd::detail::calib_for_device(device, out, marks); });
 }
 
+int32_t imd_perf_kernels_id(int32_t cc_major, int32_t cc_minor) {
+  return imd::detail::kernels_id(cc_major, cc_minor);
+}
+
+imd_status_t imd_perf_calib_for_device_ex(const imd_device_class_t* device, const char* user_dir,
+                                          imd_perf_calib_t* out, int32_t* marks, int32_t* source,
+                                          imd_perf_skip_fn on_skip, void* ctx) {
+  return imd::detail::guarded([&] {
+    return imd::detail::calib_for_device_ex(device, user_dir, out, marks, source, on_skip, ctx);
+  });
+}
+
 imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* prediction,
                             int32_t* marks) {
   if (marks == nullptr) return IMD_STATUS_INVALID_VALUE;
@@ -2460,6 +2749,11 @@ imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* pre
     if (prediction != nullptr && imd::detail::has_sm90_encode(*cal))  // host API 29: the encode form alone too
       for (int i = 0; i < prediction->num_phases; ++i) {
         const int32_t c = prediction->phase[i].cls;
+        // v30 (§6c.12): a user's full table fitted this class on the card itself (rates present); beta stays
+        // marked, its rates are K5's
+        if (c != IMD_PERF_CLASS_BETA && cal->kernels != 0 && std::strcmp(cal->scope, imd::detail::kScopeFull) == 0 &&
+            imd::detail::class_calibrated(*cal, c))
+          continue;
         if (c == IMD_PERF_CLASS_PACK || c == IMD_PERF_CLASS_DIRECT || c == IMD_PERF_CLASS_BETA ||
             (c >= IMD_PERF_CLASS_K4_128x256 && c <= IMD_PERF_CLASS_K4_64x64))
           m |= IMD_PERF_MARK_NOT_MEASURED;
@@ -2534,7 +2828,9 @@ imd_status_t imd_perf_calib_format(const imd_perf_calib_t* calib, char* buf, siz
                                {c.date, sizeof c.date},
                                {c.version, sizeof c.version},
                                {c.clocks, sizeof c.clocks},
-                               {c.notes, sizeof c.notes}}) {
+                               {c.notes, sizeof c.notes},
+                               {c.library, sizeof c.library},  // v30 (§6c.12)
+                               {c.scope, sizeof c.scope}}) {
     const size_t len = strnlen(p, cap);
     if (len == cap || std::memchr(p, '\n', len) != nullptr || std::memchr(p, '\r', len) != nullptr)
       return IMD_STATUS_INVALID_VALUE;  // unterminated, or not one line

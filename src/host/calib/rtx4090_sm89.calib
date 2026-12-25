@@ -11,6 +11,7 @@ peak_dram_bytes_per_s = 1.008e+12
 peak_int8_ops_per_s = 6.606e+14
 peak_fp64_flops_per_s = 1.29e+12
 l2_bytes = 22649241.599999998
+l2_physical_bytes = 75497472
 k0.launch = 3082.053136765507
 k0.byte = 0.000538070919765819
 k0.chain = 0
