@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 29 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 30 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -86,7 +86,7 @@ extern "C" {
                                   19: 16 and 17 in one library, nothing else new. A version of 19
                                       does not mean that packing in pieces exists;
                                   20-23: not in this library (issue 75's batch index and staged C,
-                                      the user-table line; 23 was kept for the B200 line, now 29);
+                                      the user-table line, now 30; 23 was kept for the B200 line, now 29);
                                   24: 19 plus contracting a packed operand without its FP64 data
                                       (§6b.12: imd_contract_packed accepts data = NULL for a packed
                                       slot of an IMD_EMULATE plan; flags 1 and 2 give NaN there),
@@ -117,7 +117,13 @@ extern "C" {
                                       IMD_PERF_MARK_PREDICTED, the sm90 encode form alone
                                       (sm90.wave = sm90.wave_k = 0), compute capability 10.0 in
                                       imd_perf_calib_for_device. A version of 29 does not mean that
-                                      20-22's features exist */
+                                      20-22's features exist;
+                                  30: 29 plus time tables made by users (§6c.12): calibration keys cc,
+                                      kernels, library, scope (imd_perf_calib_t grows by a
+                                      version-30 tail), the DRAM floor of a call (§6c.14: key l2_physical_bytes, imd_perf_t floor_s), IMD_PERF_KERNELS, imd_perf_kernels_id,
+                                      imd_perf_calib_for_device_ex, IMD_PERF_SOURCE_*,
+                                      IMD_PERF_SKIP_*, IMD_PERF_MARK_USER_TABLE. A version of 30
+                                      does not mean that 20-22's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -644,8 +650,9 @@ enum {
      (per slot and modulus), reread (per slot of a gathered operand that is read again). x[5] of an
      encode phase = the bytes of a directly loaded operand that are read again; their rate is the
      class kl's l2byte (0 in the H200 table). A phase uses the GEMM features or the encode features;
-     the others are 0. A calibration with these keys is predicted with the H100 / H200 kernel rules,
-     one without them as before.                                                                 */
+     the others are 0. A calibration with wave_k > 0 is predicted with the H100 / H200 kernel rules.
+     With wave = wave_k = 0 (host API 29, the B200 table) only the encode is priced by this class.
+     One without these keys is predicted as before.                                              */
   IMD_PERF_CLASS_SM90 = 15,
   /* Host API 27 (§6c.13), past IMD_PERF_CLASS_CAPACITY: (to_pack) imd_contract_to_pack's K6P, K6
      and K6X. It has no param[] slots and no band row: its rates are imd_perf_calib_t.to_pack[], and
@@ -865,6 +872,19 @@ typedef struct {
                                read along k-bar whose K indices start with a run of fewer
                                than 4 contiguous values (one 32-byte sector), over that of a
                                unit-stride one at the same bytes; 0: 1                       */
+  /* ---- v30 (DESIGN §6c.12, time tables made by users). Optional keys, 0 / "" when absent. A
+   *      caller with a smaller struct_size gets the calibration without them. ---- */
+  int32_t kernels;          /* the kernel set's number the table was measured with (key kernels;
+                               imd_perf_kernels_id of its cc); 0: not recorded                 */
+  int32_t cc_major;         /* the card's compute capability (key cc, "12.0"); with kernels,  */
+  int32_t cc_minor;         /* both or neither                                                */
+  int32_t source;           /* IMD_PERF_SOURCE_* of imd_perf_calib_for_device_ex; not a key,
+                               0 from every other function                                    */
+  char library[48];         /* the commit that measured it (key library); information only     */
+  char scope[48];           /* "full" (key scope) or "": every class fitted                    */
+  double l2_physical_bytes; /* the card's physical L2 (key l2_physical_bytes, DESIGN §6c.14): with
+                               it every prediction but imd_pack_begin's is at least its DRAM floor (floor_s);
+                               0: no floor. Not l2_bytes, which is a fitted effective size      */
 } imd_perf_calib_t;
 
 /* The shipped calibration (RTX 4090, sm_89). out->struct_size must be set; SUCCESS. A
@@ -882,8 +902,11 @@ enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wide
        IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
        IMD_PERF_MARK_NOT_MEASURED = 8,  /* with the sm90 class (host API 29: or its encode form alone): a phase of class pack, k4_*, direct
                                            or beta, whose rates come from another card (K0's few
-                                           microseconds do not set it); with any table: a phase in
+                                           microseconds do not set it), unless a user's full table (host API
+                                           30) has rates for the class (beta stays marked); with any table: a phase in
                                            imd_perf_t.uncalibrated_phases, which has no rates   */
+       IMD_PERF_MARK_USER_TABLE = 16,   /* host API 30: a table made by a user (§6c.12), chosen
+                                           by imd_perf_calib_for_device_ex                      */
        IMD_PERF_MARK_PREDICTED = 32     /* host API 29: derived from other cards' tables and a model,
                                            no measurement on this card (version text "predicted...");
                                            expect errors beyond its bands                        */ };
@@ -896,6 +919,45 @@ enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wide
 struct imd_device_class_s;
 IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* device,
                                                imd_perf_calib_t* out, int32_t* marks);
+/* Host API 30 (DESIGN §6c.12). The number of the kernels of table set IMD_TABLE_SM89 (every card
+ * imd_device_select does not give IMD_TABLE_SM90), the hardware GEMM kernels on those cards
+ * included. Raised by every change to those kernels, or to a kernel the set shares with
+ * another, that makes a measured table out of date; IMD_PERF_SM90_KERNELS is IMD_TABLE_SM90's.
+ * A B200 (10.0) is in the first set but runs the sm_90 pack and CRT kernels: a change to those raises both.
+ * A new table set gets its own number. */
+#define IMD_PERF_KERNELS 1
+/* The kernel number of the table set imd_device_select gives a compute capability
+ * (IMD_PERF_KERNELS or IMD_PERF_SM90_KERNELS); 0 if the card is not supported (below 8.0). */
+IMD_API int32_t imd_perf_kernels_id(int32_t cc_major, int32_t cc_minor);
+/* Where the table of imd_perf_calib_for_device_ex came from (*source and imd_perf_calib_t.source). */
+enum { IMD_PERF_SOURCE_USER = 1,         /* a user's table from the user directory               */
+       IMD_PERF_SOURCE_SHIPPED_CARD = 2, /* the shipped table for this card: measured on it, or
+                                            (B200) predicted, marked IMD_PERF_MARK_PREDICTED */
+       IMD_PERF_SOURCE_DEFAULT = 3       /* no table for this card: a shipped one of another
+                                            card, marked IMD_PERF_MARK_OTHER_CARD   */ };
+/* Why a file of the user directory was not chosen (on_skip of imd_perf_calib_for_device_ex). */
+enum { IMD_PERF_SKIP_UNREADABLE = 1,    /* the directory or the file cannot be read           */
+       IMD_PERF_SKIP_INVALID = 2,       /* not a calibration (imd_perf_calib_load_ex says why) */
+       IMD_PERF_SKIP_NO_KEYS = 3,       /* format 1, or no cc and kernels: an older file      */
+       IMD_PERF_SKIP_OTHER_CARD = 4,    /* cc, gpu or sm_count is not the device's            */
+       IMD_PERF_SKIP_OTHER_KERNELS = 5, /* kernels is not imd_perf_kernels_id of the device   */
+       IMD_PERF_SKIP_SCOPE = 6,         /* scope is set and is not "full"                     */
+       IMD_PERF_SKIP_SUPERSEDED = 7     /* a candidate, but a newer one was chosen            */ };
+typedef void (*imd_perf_skip_fn)(void* ctx, const char* path, int32_t reason);
+/* The table for a card, a user's first (DESIGN §6c.12): the newest table in the user directory
+ * (user_dir; NULL: the environment variable IMMERDINK_CALIB_DIR if set and not empty; "": none;
+ * there is no default directory) whose cc, gpu, sm_count and kernels are the device's and the
+ * library's; else imd_perf_calib_for_device's table. *source (may be NULL) and out->source =
+ * IMD_PERF_SOURCE_*; *marks (may be NULL) = the table's IMD_PERF_MARK_* bits (USER_TABLE for a
+ * user's table). Every .calib entry of the directory not chosen (other names and subdirectories are
+ * ignored), and a directory that cannot be read, is
+ * reported to on_skip (may be NULL) with an IMD_PERF_SKIP_* reason; neither is an error. Reads the
+ * directory on every call: call it once per device. Statuses as imd_perf_calib_for_device, and
+ * INVALID_VALUE for an out whose struct_size is below host API 30's. */
+IMD_API imd_status_t imd_perf_calib_for_device_ex(const struct imd_device_class_s* device,
+                                                  const char* user_dir, imd_perf_calib_t* out,
+                                                  int32_t* marks, int32_t* source,
+                                                  imd_perf_skip_fn on_skip, void* ctx);
 /* Parse calibration text (format 1 or 2: "key = value" lines, '#' comments; every key of the
  * format required, no unknown or repeated key; format 2 adds the chain parameters and the
  * kernel., power., warm. and band. keys, DESIGN §6c.2; format 1 is migrated: built-in
@@ -1012,7 +1074,7 @@ typedef struct {
   int32_t k4_config;     /* the K4 configuration predicted (IMD_K4_128x256 without K4)      */
   int32_t sm_count;      /* the calibration's                                               */
   int32_t num_phases;    /* entries of phase[] in launch order (the call term last)         */
-  double time_s;         /* predicted time: the sum of the phases                           */
+  double time_s;         /* predicted time: the sum of the phases (v30: at least floor_s)    */
   double bound_s;        /* sum of the phase bounds                                         */
   double flops_eq;       /* 2 b m n k (imd_pack: 0)                                         */
   double tflops_eq;      /* flops_eq / time_s / 1e12 (0 when time_s is 0)                   */
@@ -1049,6 +1111,11 @@ typedef struct {
   int32_t hw_tile;       /* HWGEMM: the tile predicted (0 128x128, 1 64x128, 2 64x64); else -1 */
   int64_t hw_slab;       /* HWGEMM: the slab length L (k without slabs); else 0             */
   int64_t hw_slabs;      /* HWGEMM: the number of slabs S; else 0                           */
+  /* ---- v30 (§6c.14) ---- */
+  double floor_s;        /* the call's DRAM floor: (max(0, I - L2) + max(0, O - L2)) / peak_dram,
+                            I its distinct input bytes, O its output (a pack: the pack buffer),
+                            L2 the calibration's l2_physical_bytes. time_s and time_lo_s are at
+                            least this; 0 without l2_physical_bytes                          */
 } imd_perf_t;
 
 /* Predicted imd_contract (packing != NULL: imd_contract_packed of that packed plan). Returns
@@ -1096,7 +1163,7 @@ IMD_API imd_status_t imd_perf_predict_to_pack(const imd_tensor_t* A, const imd_t
                                               const imd_perf_calib_t* calib, imd_perf_t* out);
 
 /* Host API 17 (DESIGN §6c.11): the marks of a prediction made with `calib` (NULL: the default one):
- * APPROXIMATE, OTHER_KERNELS and NOT_MEASURED. prediction NULL: those of the calibration alone.
+ * APPROXIMATE, OTHER_KERNELS, NOT_MEASURED, PREDICTED (host API 29) and USER_TABLE (30). prediction NULL: those of the calibration alone.
  * OTHER_CARD comes from imd_perf_calib_for_device only. */
 IMD_API imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* prediction,
                                     int32_t* marks);

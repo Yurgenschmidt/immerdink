@@ -13,6 +13,7 @@ peak_fp64_flops_per_s = 3.4e+13
 l2_bytes = 52428800
 peak_fp64_tc_flops_per_s = 6.7e+13
 hw_family = 90
+l2_physical_bytes = 62914560
 k0.launch = 3082.053136765507
 k0.byte = 0.00011299489315082199
 k0.chain = 0
