@@ -52,7 +52,8 @@ struct HwGemmCall {
 bool hw_sm90_usable();
 
 // Test / benchmark hook (imd_test_set_hw_tile, imd_prof_set_hw_tile): the tile of HWGEMM plans created afterwards,
-// -1 = the rule. sm_80 / sm_89 have kHw64x64 only (another tile: INVALID_VALUE per call).
+// -1 = the rule. sm_80 / sm_89 have kHw64x64 only (another tile: INVALID_VALUE per call). kHw128x64 needs sm_90, the
+// k8 loop and a call that runs the own kernel (not fully affine, or C row-major), else INVALID_VALUE per call.
 int& hw_tile_override();
 // Test / benchmark hook (imd_test_set_hw_narrow, imd_prof_set_hw_narrow) for plans created
 // afterwards: -1 the rule (hw_narrow_rule), 0 never, 1 whenever possible (hw_narrow_cols),

@@ -610,7 +610,7 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   // Smaller tiles draw more power per flop: time per flop against 128x128 at full rounds (H100,
   // 2048^3 to 8192^3). The time feature only, not the phase's work. Sm80 has one tile. Per launch
   // (the narrow one: 64x64 tiles over the last `narrow` columns) its tiles and its last round.
-  constexpr double kTileTime[kHwTileCount] = {1.0, 1.061, 1.172};
+  constexpr double kTileTime[kHwTileAll] = {1.0, 1.061, 1.172, 1.061};  // the last: 64x128's, not measured
   const double sms = std::max(1, cal.sm_count);
   double flop = 0, idle = 0, flop_time = 0;
   for (const auto& [t, cols] : {std::pair{tile, gn - narrow}, std::pair{int32_t{kHw64x64}, narrow}}) {

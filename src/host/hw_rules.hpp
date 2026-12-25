@@ -10,7 +10,9 @@
 namespace imd::detail {
 
 // The GEMM tiles (src/hwgemm/): 128x128 and 64x128 need the Sm90 kernel family; Sm80 has 64x64.
-enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHwTileCount = 3 };
+// 128x64 is an experiment (issue 75): the k8 loop with half the columns, so two blocks fit on an SM. The rule never
+// takes it (it looks at the first kHwTileCount tiles); only the tile hook does, for calls that run the own kernel.
+enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHwTileCount = 3, kHw128x64 = 3, kHwTileAll = 4 };
 
 // The tile rule: the tile with the smallest predicted time, for the GEMM's own m and n (a
 // column-major C on stage 1: after the C^T swap, hw_plan_tile). The card works in rounds of one
@@ -44,13 +46,15 @@ constexpr bool hw_fp64_class(int cc_major) { return cc_major >= 8; }
 // (aqb) was even on H200 and +1 to +4 % on H100, left out until both cards gain.
 constexpr int64_t kHwRouteKmin = 1024;
 constexpr bool hw_route_rule(bool fully_affine, bool c_row, bool sm90, int32_t tile, int64_t k, int64_t kmin) {
+  if (tile == kHw128x64) return fully_affine && c_row && sm90;  // stage 1 has no such tile
   return kmin >= 0 && fully_affine && c_row && sm90 && (tile == kHw128x128 || tile == kHw64x128) && k >= kmin;
 }
 
 struct HwTileShape {
   int32_t m, n, clock, power;
 };
-constexpr HwTileShape kHwTiles[kHwTileCount] = {{128, 128, 10, 16}, {64, 128, 10, 18}, {64, 64, 11, 22}};
+// The last row's weights are 64x128's, not fitted; no rule reads them.
+constexpr HwTileShape kHwTiles[kHwTileAll] = {{128, 128, 10, 16}, {64, 128, 10, 18}, {64, 64, 11, 22}, {128, 64, 10, 18}};
 constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, bool sm90, int sms) {
   if (!sm90 || m <= 0 || n <= 0 || b <= 0 || sms <= 0) return kHw64x64;
   const i128 useful = i128{m} * n * b;  // C's elements: fits int64 in a valid call
@@ -98,7 +102,7 @@ static_assert(hw_tile_rule(8192, 8192, 1, hw_sm90_class(9), 132) == kHw128x128);
 // The columns a narrow launch could take: r = n mod 128 if the tile is 128 wide, n >= 128 and
 // 0 < r <= 64; else 0. (The benchmark hook hw_narrow_override = 1 takes them whatever the model says.)
 constexpr int64_t hw_narrow_cols(int64_t n, int32_t tile) {
-  if (tile < 0 || tile >= kHwTileCount || kHwTiles[tile].n != 128 || n < 128) return 0;
+  if (tile < 0 || tile >= kHwTileAll || kHwTiles[tile].n != 128 || n < 128) return 0;
   const int64_t r = n % 128;
   return r <= 64 ? r : 0;
 }

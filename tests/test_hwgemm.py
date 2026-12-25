@@ -37,7 +37,7 @@ import oracle  # noqa: E402
 
 HWGEMM = 2
 DISPATCH = {0: "NOOP", 1: "EMULATE", 2: "DIRECT", 3: "SCALE", 4: "HWGEMM"}
-TILES = {0: "128x128", 1: "64x128", 2: "64x64"}
+TILES = {0: "128x128", 1: "64x128", 2: "64x64", 3: "128x64"}
 
 
 class Fail(Exception):
@@ -799,12 +799,17 @@ def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
                 A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
                 n += run_case(lib, cuda, f"k8 {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb} C{lc}", A, B,
                               Cd, ab, rng, tiles=(0, 1), own=True, verbose=verbose)
+                if lc == "r":  # 128x64 (tile 3): stage 1 has no such tile, so against DIRECT
+                    n += run_case(lib, cuda, f"k8 128x64 {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb}", A, B, Cd, ab, rng,
+                                  tiles=(3,), verbose=verbose)
     # K past every special first and last step of the main loop, full tiles and edge tiles
     for k_ in (48, 64, 80, 96, 112, 128, 145, 240):
         for (la, lb) in ("rr", "rc", "cr", "cc"):
             A, B, Cd = gemm_case(130, 258, k_, 1, la, lb, "r", gap=k_ % 2)
             n += run_case(lib, cuda, f"k8 130x258x{k_} A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(0, 1),
                           own=True, verbose=verbose)
+            n += run_case(lib, cuda, f"k8 128x64 130x258x{k_} A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(3,),
+                          verbose=verbose)
     # two batch modes that do not fuse, both operands in place: their offsets come from tables. All offsets even
     # (16-byte copies), and one mode with an odd stride (8-byte copies: a 16-byte copy would be misaligned)
     I1, J1, K1, L1, L2 = 1, 2, 3, 4, 5
@@ -815,7 +820,7 @@ def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
         B = Desc([K1, J1, L1, L2], [k_, j_, 3, 2], strides([k_, j_, 3, 2], [0, 1, 2, 3]))
         Cd = Desc([I1, J1, L1, L2], [i_, j_, 3, 2], strides([i_, j_, 3, 2], [1, 0, 2, 3]))
         n += run_case(lib, cuda, f"k8 batch tables, {'odd' if odd else 'even'} offsets", A, B, Cd, ab, rng,
-                      affine=False, tiles=(0, 1), verbose=verbose)
+                      affine=False, tiles=(0, 1, 3), verbose=verbose)
     lib.lib.imd_test_set_hw_k8(0)
     try:
         A, B, Cd = gemm_case(129, 127, 17, 2, "r", "c", "r", batch=True)
