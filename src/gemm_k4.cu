@@ -31,6 +31,8 @@
 #include "host/analysis.hpp"  // kK4*Bytes, k4_tune_bytes: libimmerdink_host's sizing
 #include "host/k4_wgmma.hpp"  // issue 22: the Hopper backend's legality, choice and device-class table (CUDA-free)
 #include "k4/hopper/k4_wgmma_ops.hpp"
+#include "host/k4_tc05.hpp"  // issue 109: the B200 tcgen05 backend's device gate, legality and forced-only pick (CUDA-free)
+#include "k4/sm100/k4_tc05_ops.hpp"
 #include "k4/k4_ops.hpp"
 #include "plan.hpp"
 #include "profile.hpp"
@@ -66,12 +68,26 @@ const K4WgmmaOps* k4_wgmma_ops(int variant) {
   return nullptr;
 }
 
+// Issue 109: the B200 tcgen05 K4 backend (src/k4/sm100/, sm_100a). Built only with IMMERDINK_K4_TCGEN05 (IMD_K4_TCGEN05).
+#ifdef IMD_K4_TCGEN05
+const K4Tc05Ops& k4_tc05_ops_v0();
+#endif
+const K4Tc05Ops* k4_tc05_ops(int variant) {
+#ifdef IMD_K4_TCGEN05
+  if (variant == 0) return &k4_tc05_ops_v0();
+#else
+  (void)variant;
+#endif
+  return nullptr;
+}
+
 namespace {
 
 LaunchLimits g_limits = production_launch_limits();
 
 // Issue 22: the process-wide backend override (hooks only), and counters of the launches the Hopper backend served / declined
-// (tests and benchmark records: a forced-wgmma run that served nothing is not a wgmma run).
+// (tests and benchmark records: a forced-wgmma run that served nothing is not a wgmma run). Issue 109: the tcgen05 backend counts
+// in the same two counters (a plan has one backend, so the counts are its backend's).
 std::atomic<int> g_backend_override{kK4BackendAuto};
 std::atomic<int64_t> g_wgmma_launched{0}, g_wgmma_declined{0};
 
@@ -99,9 +115,32 @@ WgmmaDevice wgmma_probe(int device) {
     const K4WgmmaOps* ops = k4_wgmma_ops(0);
     const bool had_pending = cudaPeekAtLastError() != cudaSuccess;
     int clusters = 0, binary = 0;
-    // the sm_90a image must be the one the device runs (binaryVersion 90) and the persistent grid needs a cluster count
-    if (ops != nullptr && ops->setup(&clusters, &binary) == cudaSuccess && binary == 90 && clusters >= 1 && clusters <= 255)
+    // the sm_90a image must be the one the device runs (binaryVersion kK4WgmmaBinary) and the persistent grid needs a cluster count
+    if (ops != nullptr && ops->setup(&clusters, &binary) == cudaSuccess && binary == kK4WgmmaBinary && clusters >= 1 && clusters <= 255)
       d.ok = true, d.clusters = clusters;
+    if (!d.ok) clear_own_error(had_pending);
+  }
+  return d;
+}
+
+// Issue 109: what the current device offers the tcgen05 backend, probed once per device (plan creation is the only caller): its
+// sm_100a image must be the one the device loads (binaryVersion kK4Tc05Binary) and the shared-memory attribute must take.
+struct Tc05Device {
+  bool probed = false, ok = false;
+};
+std::mutex g_tc05_mutex;
+Tc05Device g_tc05_dev[kMaxWgmmaDevices];
+
+Tc05Device tc05_probe(int device) {
+  if (device < 0 || device >= kMaxWgmmaDevices) return {true, false};
+  std::lock_guard<std::mutex> lock(g_tc05_mutex);
+  Tc05Device& d = g_tc05_dev[device];
+  if (!d.probed) {
+    d.probed = true;
+    const K4Tc05Ops* ops = k4_tc05_ops(0);
+    const bool had_pending = cudaPeekAtLastError() != cudaSuccess;
+    int binary = 0;
+    if (ops != nullptr && ops->setup(&binary) == cudaSuccess && binary == kK4Tc05Binary) d.ok = true;
     if (!d.ok) clear_own_error(had_pending);
   }
   return d;
@@ -196,8 +235,10 @@ bool run_group(const K4Plan& k, const int8_t* RA, const int8_t* RB, uint8_t* W, 
                int gsize, cudaStream_t stream, bool prof, int64_t batch_a = 0,
                int64_t batch_b = 0) {
   const K4Ops& ops = k4_ops(k.config);
-  const bool try_wgmma = k.backend != kK4BackendMma;
+  // explicit values: a backend byte the code does not know runs mma.sync
+  const bool try_wgmma = k.backend == kK4BackendWgmma || k.backend == kK4BackendWgmmaForced;
   const bool force = k.backend == kK4BackendWgmmaForced;  // a property of the plan (fixed at creation), not of the process-wide override
+  const bool try_tc05 = k.backend == kK4BackendTc05Forced;  // issue 109: forced-only
   bool ok = true;
   k.for_each_launch(gsize, [&](const Launch& L) {
     if (!ok) return;
@@ -209,7 +250,7 @@ bool run_group(const K4Plan& k, const int8_t* RA, const int8_t* RB, uint8_t* W, 
       const K4WgmmaLaunch wl{k.m, L.nc, L.kc, L.zc, k.k_hat, k.n_hat, call.batch_a, call.batch_b, call.plane_w,
                              reinterpret_cast<uintptr_t>(call.A), reinterpret_cast<uintptr_t>(call.B),
                              reinterpret_cast<uintptr_t>(call.W), k.sms};
-      const K4WgmmaPick pick = k4_wgmma_pick(wl, force);
+      const K4WgmmaPick pick = k4_wgmma_pick(wl, force, k4_wgmma_table());
       const K4WgmmaOps* wops = pick.variant >= 0 ? k4_wgmma_ops(pick.variant) : nullptr;
       if (wops != nullptr) {
         const K4WgmmaArgs wa{static_cast<int>(k.m), static_cast<int>(L.nc), static_cast<int>(L.kc), static_cast<int>(L.zc),
@@ -226,6 +267,28 @@ bool run_group(const K4Plan& k, const int8_t* RA, const int8_t* RB, uint8_t* W, 
         }
       }
       g_wgmma_declined.fetch_add(1, std::memory_order_relaxed);  // not served (illegal, unprofitable by the class rule, or refused): mma.sync runs it
+    }
+    if (try_tc05) {  // issue 109: the same, for the tcgen05 backend (forced plans only; add-mod launches are declined in v0)
+      const K4WgmmaLaunch tl{k.m, L.nc, L.kc, L.zc, k.k_hat, k.n_hat, call.batch_a, call.batch_b, call.plane_w,
+                             reinterpret_cast<uintptr_t>(call.A), reinterpret_cast<uintptr_t>(call.B),
+                             reinterpret_cast<uintptr_t>(call.W), k.sms};
+      const K4Tc05Pick pick = k4_tc05_pick(tl, L.k0 != 0, true);
+      const K4Tc05Ops* tops = pick.variant >= 0 ? k4_tc05_ops(pick.variant) : nullptr;
+      if (tops != nullptr) {
+        const K4Tc05Args ta{static_cast<int>(k.m), static_cast<int>(L.nc), static_cast<int>(L.kc), static_cast<int>(L.zc),
+                            k.k_hat, k.n_hat, call.plane_w, k.sms};
+        const int r = tops->launch(ta, call, stream);  // can_implement is its first step: a refusal queued nothing
+        if (r == K4Tc05Ops::kLaunched) {
+          g_wgmma_launched.fetch_add(1, std::memory_order_relaxed);
+          if (prof) IMD_PROF(stream, "K4 gemm store");
+          return;
+        }
+        if (r == K4Tc05Ops::kLaunchError) {
+          ok = false;
+          return;
+        }
+      }
+      g_wgmma_declined.fetch_add(1, std::memory_order_relaxed);
     }
     ok = it != map.end() && ops.launch(it->second, L.k0 != 0, call, stream);
     if (prof) IMD_PROF(stream, L.k0 == 0 ? "K4 gemm store" : "K4 gemm add");
@@ -270,6 +333,48 @@ bool k4_wgmma_available(int32_t table_id, int32_t cc_major, int32_t cc_minor) {
   return wgmma_probe(device).ok;
 }
 
+bool k4_tc05_available(int32_t cc_major, int32_t cc_minor) {
+  // The device first: no CUDA call at all on any device but compute capability 10.0
+  if (!k4_tc05_device_ok(cc_major, cc_minor) || k4_tc05_ops(0) == nullptr) return false;
+  const bool had_pending = cudaPeekAtLastError() != cudaSuccess;
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    clear_own_error(had_pending);
+    return false;
+  }
+  return tc05_probe(device).ok;
+}
+
+bool k4_tc05_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_hat, int64_t n_hat, int64_t batch_a, int64_t batch_b,
+                     int sms, bool add, int32_t* out) {
+  const K4Tc05Ops* ops = k4_tc05_ops(0);
+  if (ops == nullptr) return false;
+  void* buf = nullptr;  // never read or written: the TMA encoder wants 16-byte aligned, plausible addresses
+  if (cudaMalloc(&buf, 4096) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  const auto base = reinterpret_cast<uintptr_t>(buf);
+  const K4WgmmaLaunch L{m, nc, kc, zc, k_hat, n_hat, batch_a, batch_b, m * n_hat, base, base, base, sms};
+  const K4Tc05Pick pick = k4_tc05_pick(L, add, true);
+  out[0] = pick.variant, out[1] = out[2] = out[3] = out[4] = 0;
+  bool ok = true;
+  if (pick.variant >= 0) {
+    const K4Call call{static_cast<const int8_t*>(buf), static_cast<const int8_t*>(buf), static_cast<uint8_t*>(buf), batch_a, batch_b, m * n_hat, 0, 1, 0};
+    const K4Tc05Args a{static_cast<int>(m), static_cast<int>(nc), static_cast<int>(kc), static_cast<int>(zc), k_hat, n_hat, m * n_hat, sms};
+    int gx = 0, gy = 0, gz = 0;
+    int device = 0, major = 0;  // the driver refuses to encode a tensor map below sm_90 (CUDA_ERROR_NOT_SUPPORTED, and CUTLASS only prints)
+    if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
+      cudaGetLastError();
+      major = 0;
+    }
+    ok = ops->dry_run(a, call, major >= 9, &gx, &gy, &gz);
+    out[1] = ok ? 1 : 0, out[2] = gx, out[3] = gy, out[4] = gz;
+  }
+  cudaFree(buf);
+  return ok;
+}
+
 int32_t k4_backend_of(const K4Plan& k) { return k.backend; }
 
 void k4_wgmma_counts(bool reset, int64_t* out) {
@@ -288,7 +393,7 @@ bool k4_wgmma_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_h
   }
   const auto base = reinterpret_cast<uintptr_t>(buf);
   const K4WgmmaLaunch L{m, nc, kc, zc, k_hat, n_hat, batch_a, batch_b, m * n_hat, base, base, base, sms};
-  const K4WgmmaPick pick = k4_wgmma_pick(L, force);
+  const K4WgmmaPick pick = k4_wgmma_pick(L, force, k4_wgmma_table());
   out[0] = pick.variant, out[1] = pick.swizzle, out[2] = pick.raster, out[3] = out[4] = out[5] = out[6] = 0;
   bool ok = true;
   if (pick.variant >= 0) {
@@ -313,14 +418,25 @@ imd_status_t k4_prepare(const ExecPlan& p, int cfg, std::shared_ptr<const K4Plan
   auto k = std::make_shared<K4Plan>();
   k->m = p.m, k->n_hat = p.n_hat, k->k_hat = p.k_hat, k->b = p.b;
   k->sms = static_cast<uint16_t>(p.sms > 0 && p.sms < 65536 ? p.sms : 0);
-  if (backend != kK4BackendMma && k->sms > 0) {  // issue 22: the caller decided (k4_wgmma_available); the probe is cached
+  if (backend == kK4BackendTc05Forced && k->sms > 0) {  // issue 109: the caller decided (k4_tc05_available); the probe is cached
+    const bool had_pending = cudaPeekAtLastError() != cudaSuccess;
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      int binary = 0;  // like the mma.sync setup below, the shared-memory attribute is set on every plan creation
+      const bool again = tc05_probe(device).ok && k4_tc05_ops(0)->setup(&binary) == cudaSuccess && binary == kK4Tc05Binary;
+      if (again)
+        k->backend = static_cast<uint8_t>(backend);
+      else
+        clear_own_error(had_pending);
+    }
+  } else if ((backend == kK4BackendWgmma || backend == kK4BackendWgmmaForced) && k->sms > 0) {  // issue 22: the caller decided (k4_wgmma_available); the probe is cached
     const bool had_pending = cudaPeekAtLastError() != cudaSuccess;
     int device = 0;
     if (cudaGetDevice(&device) == cudaSuccess) {
       const WgmmaDevice d = wgmma_probe(device);
       // Like the mma.sync setup below, the per-device function attributes (dynamic shared memory) are set on every plan creation
       int clusters = 0, binary = 0;
-      const bool again = d.ok && k4_wgmma_ops(0)->setup(&clusters, &binary) == cudaSuccess && binary == 90 && clusters == d.clusters;
+      const bool again = d.ok && k4_wgmma_ops(0)->setup(&clusters, &binary) == cudaSuccess && binary == kK4WgmmaBinary && clusters == d.clusters;
       if (d.ok && !again) clear_own_error(had_pending);
       if (again) k->backend = static_cast<uint8_t>(backend), k->wgmma_clusters = static_cast<uint8_t>(d.clusters);
     }

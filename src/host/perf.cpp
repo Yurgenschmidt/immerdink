@@ -42,6 +42,7 @@ namespace c = imd::constants;
 #include "perf_calib_h200.inc"
 #include "perf_calib_h100.inc"
 #include "perf_calib_rtxpro6000.inc"
+#include "perf_calib_b200.inc"
 #pragma GCC diagnostic pop
 
 constexpr int kP = IMD_PERF_MAX_PARAMS;
@@ -120,8 +121,18 @@ constexpr const char* kSm90BandKey = "band.sm90";
 static_assert(IMD_PERF_CLASS_COUNT <= IMD_PERF_CLASS_SM90 && IMD_PERF_CLASS_SM90 < IMD_PERF_CLASS_CAPACITY,
               "sm90 is past the classes every calibration has");
 static_assert(kSm90 + kSm90Params <= IMD_PERF_PARAM_KL_DROP_SLOT, "sm90 slots end before warm.kl_drop");
-// Does the calibration describe the H100 / H200 kernels?
+// Does the calibration describe the H100 / H200 kernels: the wgmma GEMM and the sm_90 plan rules?
 bool has_sm90(const imd_perf_calib_t& cal) { return cal.param[kSm90 + kSm90WaveK] > 0; }
+// Issue 109 (host API 29): does it price KL with the encode form of the sm90 class (value slots)? Every
+// sm90 table does; a table with sm90.slot > 0 and sm90.wave = sm90.wave_k = 0 does that only: a card that
+// runs the sm_90 instruction-sequence set's KL kernels (the direct loads are a sequence bit, not a table
+// set) beside the reference table set's mma.sync GEMM and rules, i.e. B200's predicted table.
+bool has_sm90_encode(const imd_perf_calib_t& cal) { return cal.param[kSm90 + kSm90Slot] > 0; }
+// Issue 109 (host API 29): a table derived without measurements on its card (its version text starts so).
+constexpr const char* kPredictedVersion = "predicted";
+bool is_predicted(const imd_perf_calib_t& cal) {
+  return std::strncmp(cal.version, kPredictedVersion, std::strlen(kPredictedVersion)) == 0;
+}
 bool any_sm90(const imd_perf_calib_t& cal) {
   for (int j = 0; j < kSm90Params; ++j)
     if (cal.param[kSm90 + j] != 0) return true;
@@ -665,7 +676,7 @@ void add_k4_sm90(PerfPhases* P, const imd_perf_calib_t& cal, const ExecPlan& e, 
           const int64_t kc = ks[ik].size, zc = zs[iz].size, nc = ns[in].size;
           const double cnt = dbl(gs[ig].count) * dbl(ks[ik].count) * dbl(zs[iz].count) * dbl(ns[in].count);
           const K4WgmmaLaunch L{e.m, nc, kc, zc, e.k_hat, e.n_hat, batch_a, batch_b, e.m * e.n_hat, 0, 0, 0, sms};
-          const bool fast = wgmma && k4_wgmma_pick(L, false).variant >= 0;
+          const bool fast = wgmma && k4_wgmma_pick(L, false, IMD_TABLE_SM90).variant >= 0;
           const int q = fast ? 0 : 1;
           const int64_t k64 = (kc + kK4TileK - 1) / kK4TileK * kK4TileK;
           launches[q] += cnt;
@@ -791,7 +802,7 @@ void perf_contract_phases(const Analysis& an, const ExecPlan& e, int32_t flags, 
           .in_bytes = in;
     } else {  // KL per operand of fl (v1.6: every in-line operand without KF; issue 21: less the dropped)
       for (int x = 0; x < 2; ++x)
-        if ((fl & (1 << x)) && sm90)
+        if ((fl & (1 << x)) && has_sm90_encode(cal))
           add_kl_sm90(&P, cal, x == 0 ? IMD_PERF_PHASE_KL_A : IMD_PERF_PHASE_KL_B, e, x, rows[x],
                       pad[x], g, -1, x == 0 ? e.m : e.n);
         else if (fl & (1 << x))
@@ -976,7 +987,7 @@ void pack_rows_phases(const PackLowered& v, double zeros, int64_t zero_words,
   add_phase(&P, IMD_PERF_PHASE_PACK_PREP, IMD_PERF_CLASS_K0, 1,
             {1, prep, grid_chain(cal, IMD_PERF_KERNEL_PACK_PREP, work, 1)}, prep);
   const int32_t lg_rows = pack_kl_lg_rows_for(e.pack_along_rows[0], v.k_hat);
-  if (has_sm90(cal))
+  if (has_sm90_encode(cal))
     add_kl_sm90(&P, cal, IMD_PERF_PHASE_PACK_KL, e, 0, b * r, b * r, N, lg_rows, v.r);
   else add_kl(&P, cal, IMD_PERF_PHASE_PACK_KL, b * r, b * r, k, kh, N, e.pack_along_rows[0], v.k_hat,
          lg_rows, v.b, v.r, e.pack_radix[0], kl_gathered(e, 0));
@@ -1253,7 +1264,10 @@ bool calib_valid(const imd_perf_calib_t& c) {
   if (!(c.param[kKlDropIdx] >= 0 && c.param[kKlDropIdx] <= 1)) return false;  // v1.19, NaN too
   for (int j = 0; j < kSm90Params; ++j)  // host API 17
     if (!finite_nonneg(c.param[kSm90 + j])) return false;
-  if (any_sm90(c) && !(c.format == 2 && c.param[kSm90 + kSm90WaveK] > 0 && c.param[kSm90 + kSm90Slot] > 0 &&
+  // host API 29: wave_k > 0 (the H100 / H200 GEMM), or wave = wave_k = 0 (the encode form only)
+  if (any_sm90(c) && !(c.format == 2 && c.param[kSm90 + kSm90Slot] > 0 &&
+                       (c.param[kSm90 + kSm90WaveK] > 0 ||
+                        (c.param[kSm90 + kSm90WaveK] == 0 && c.param[kSm90 + kSm90Wave] == 0)) &&
                        c.sm90_kernels >= 0 && c.sm90_kernels <= kSm90KernelsMax))
     return false;
   if (c.format == 1) return c.param[kKlDropIdx] == 0;  // the v7 fields are migrated (resolve_calib)
@@ -1286,7 +1300,7 @@ bool calib_valid(const imd_perf_calib_t& c) {
     if (!band_ok(b)) return false;
   for (int cl = 0; cl < IMD_PERF_CLASS_COUNT; ++cl)
     if (!band_ok(c.band_class[cl])) return false;
-  if (has_sm90(c) && !band_ok(c.band_class[IMD_PERF_CLASS_SM90])) return false;
+  if (has_sm90_encode(c) && !band_ok(c.band_class[IMD_PERF_CLASS_SM90])) return false;
   for (int i = 0; i < IMD_PERF_TO_PACK_CAPACITY; ++i) {  // host API 27: 0 = absent
     const double v = c.to_pack[i];
     if (!finite_nonneg(v) || (i >= IMD_PERF_TO_PACK_COUNT && v != 0)) return false;
@@ -1560,7 +1574,7 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
         }
       for (int j = 0; j < kSm90Params && slot < 0; ++j)
         if (key.substr(0, 5) == "sm90." && key.substr(5) == kSm90Names[j]) {
-          const bool positive = j == kSm90WaveK || j == kSm90Slot;
+          const bool positive = j == kSm90Slot;  // host API 29: wave_k may be 0 (calib_valid)
           double d = 0;
           if (!parse_number(val, &d) || d < 0 || (positive && d == 0))
             return bad(positive ? "a finite number > 0" : "a finite number >= 0");
@@ -1658,6 +1672,10 @@ imd_status_t parse_calib(std::string_view text, imd_perf_calib_t* out, CalibErr*
         if (seen[kFixed + kSm90 + j] == 0) return missing(kFixed + kSm90 + j);
       for (int i = 0; i < 2; ++i)
         if (seen[kSm90BandSlot + i] == 0) return missing(kSm90BandSlot + i);
+      // host API 29: no wgmma GEMM (wave_k = 0, the encode form alone) means no GEMM rate at all
+      if (r.param[kSm90 + kSm90WaveK] == 0 && r.param[kSm90 + kSm90Wave] != 0)
+        return calib_fail(err, 0, IMD_PERF_CALIB_ERR_INCONSISTENT, "sm90.wave_k",
+                          "0 (the encode form alone) only with sm90.wave = 0");
       // a version-6 struct cannot hold the class's band or occupancy, and its format-1 view has no
       // encode or GEMM rates for these kernels
       if (out->struct_size < kCalibV7Size)
@@ -1735,7 +1753,7 @@ std::string format_calib(const imd_perf_calib_t& c) {
       s += '\n';
     }
   if (!f2) return s;
-  if (has_sm90(c)) {  // host API 17 (§6c.11)
+  if (has_sm90_encode(c)) {  // host API 17 (§6c.11); 29: also the encode form alone
     s += "# H100 / H200 kernels (§6c.11): GEMM per wave and per wave and k; encode per value slot,\n"
          "# per slot and modulus, and per slot read again; kernels = the kernel set measured.\n";
     for (int j = 0; j < kSm90Params; ++j) {
@@ -1797,7 +1815,7 @@ std::string format_calib(const imd_perf_calib_t& c) {
       continue;  // v16: an absent HW band
     band(std::string("band.") + kClassNames[cl], c.band_class[cl]);
   }
-  if (has_sm90(c)) band(kSm90BandKey, c.band_class[IMD_PERF_CLASS_SM90]);
+  if (has_sm90_encode(c)) band(kSm90BandKey, c.band_class[IMD_PERF_CLASS_SM90]);
   if (any_to_pack(c)) {  // host API 27 (§6c.13): only the keys present
     s += "# imd_contract_to_pack (§6c.13): K6P, K6 and K6X in ns per call, row or element.\n";
     for (int i = 0; i < IMD_PERF_TO_PACK_COUNT; ++i) {
@@ -1850,13 +1868,22 @@ const Shipped& shipped_rtxpro6000() {
       parse_shipped(std::string_view(kPerfCalibRtxPro6000, sizeof kPerfCalibRtxPro6000 - 1));
   return kShipped;
 }
+// Issue 109 (host API 29): the predicted B200 table (no B200 measurement), for compute capability 10.0.
+const Shipped& shipped_b200() {
+  static const Shipped kShipped =
+      parse_shipped(std::string_view(kPerfCalibB200, sizeof kPerfCalibB200 - 1));
+  return kShipped;
+}
 const imd_perf_calib_t* shipped_calib() { return &shipped().cal; }
 
 // Host API 17 (§6c.11): what a calibration says about itself: provisional constants, and whether it
 // was measured with this library's kernels.
+// Host API 29 (issue 109): a predicted table (is_predicted) is marked so; the encode form alone counts as
+// the sm90 class here (its rates are the H200 table's, scaled).
 int32_t calib_marks(const imd_perf_calib_t& cal) {
-  if (!has_sm90(cal)) return 0;
-  return IMD_PERF_MARK_APPROXIMATE |
+  const int32_t m = is_predicted(cal) ? IMD_PERF_MARK_PREDICTED : 0;
+  if (!has_sm90_encode(cal)) return m;
+  return m | IMD_PERF_MARK_APPROXIMATE |
          (cal.sm90_kernels != IMD_PERF_SM90_KERNELS ? IMD_PERF_MARK_OTHER_KERNELS : 0);
 }
 
@@ -1912,9 +1939,29 @@ imd_status_t calib_default(imd_perf_calib_t* out, CalibErr* e) {
   return IMD_STATUS_SUCCESS;
 }
 
-// Host API 17 (§6c.11): the shipped table for a card. compute capability 9.0: the H100 table if its gpu
-// is the card's name, else the H200 table; 12.0: the RTX PRO 6000 Blackwell table; every other card:
-// the 4090 table (the default). The marks say what does not fit.
+// Issue 109: the shipped calibration of a card, by its table set (the registry's selection) and, within a
+// set fitted on more than one card, by the card's full name. The sm_90 set: the H100 table if its gpu is
+// the card's name, else the H200 table, for compute capability 9.0 only (the tables describe sm_90a
+// kernels; a generation match keeps the default). Every other set: the 4090 table (the default).
+// A new table set adds its case here (the assert makes that a compile error, not a silent default).
+static_assert(IMD_TABLE_COUNT == 2, "a new IMD_TABLE_* needs its case in shipped_for");
+const Shipped& shipped_for(const imd_device_class_t& d, int32_t table_id) {
+  // host API 29: B200 takes its predicted table whatever set the registry gives it (it has no row, so the
+  // reference set today); B300 (10.3) and every other card go by the set
+  if (d.cc_major == 10 && d.cc_minor == 0) return shipped_b200();
+  // sm_120: the RTX PRO 6000 table for every 12.0 card (the same kernels; marked OTHER_CARD by the caller
+  // unless it is the card the table was measured on); 12.0 has no table set of its own either
+  if (d.cc_major == 12 && d.cc_minor == 0) return shipped_rtxpro6000();
+  switch (table_id) {
+    case IMD_TABLE_SM90:
+      if (d.cc_major != 9 || d.cc_minor != 0) return shipped();
+      return std::strcmp(d.name, shipped_h100().cal.gpu) == 0 ? shipped_h100() : shipped_h200();
+    default:
+      return shipped();
+  }
+}
+
+// Host API 17 (§6c.11): the shipped table for a card (shipped_for). The marks say what does not fit.
 imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out, int32_t* marks) {
   if (marks != nullptr) *marks = 0;
   if (d == nullptr || out == nullptr || out->struct_size < kCalibV13Size)  // host API 17's size
@@ -1924,16 +1971,7 @@ imd_status_t calib_for_device(const imd_device_class_t* d, imd_perf_calib_t* out
   sel.struct_size = sizeof sel;
   if (const imd_status_t st = imd_device_select(d, &sel); st != IMD_STATUS_SUCCESS) return st;
   if (sel.match == IMD_MATCH_UNSUPPORTED) return IMD_STATUS_NOT_SUPPORTED;
-  const bool hopper = d->cc_major == 9 && d->cc_minor == 0;
-  const bool sm120 = d->cc_major == 12 && d->cc_minor == 0;
-  // sm_90: by the card's full name; every other sm_90 card keeps the H200 table it had before.
-  // sm_120: the RTX PRO 6000 table for every 12.0 card (the same kernels; marked OTHER_CARD below
-  // unless it is the card the table was measured on).
-  const Shipped& sh =
-      sm120    ? shipped_rtxpro6000()
-      : !hopper ? shipped()
-      : std::strcmp(d->name, shipped_h100().cal.gpu) == 0 ? shipped_h100()
-                                                          : shipped_h200();
+  const Shipped& sh = shipped_for(*d, sel.table_id);
   if (sh.cal.format == 0) return IMD_STATUS_INVALID_VALUE;
   const uint32_t size = out->struct_size;
   std::memcpy(out, &sh.cal, std::min<size_t>(size, sizeof sh.cal));
@@ -2419,7 +2457,7 @@ imd_status_t imd_perf_marks(const imd_perf_calib_t* calib, const imd_perf_t* pre
         st != IMD_STATUS_SUCCESS)
       return st;
     int32_t m = imd::detail::calib_marks(*cal);
-    if (prediction != nullptr && imd::detail::has_sm90(*cal))
+    if (prediction != nullptr && imd::detail::has_sm90_encode(*cal))  // host API 29: the encode form alone too
       for (int i = 0; i < prediction->num_phases; ++i) {
         const int32_t c = prediction->phase[i].cls;
         if (c == IMD_PERF_CLASS_PACK || c == IMD_PERF_CLASS_DIRECT || c == IMD_PERF_CLASS_BETA ||

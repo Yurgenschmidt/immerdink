@@ -2,7 +2,7 @@
 """The offline gates of the campaign kit: everything that must pass before a run is submitted (docs/CAMPAIGN.md).
 
     gates.py g1 MANIFEST... [--src DIR]                  manifest lint: schema, pins, decisions hash, budget, no placeholders
-    gates.py g2 --build-dir DIR                          architecture gate: sm_89, sm_90a, sm_120a compile checks and facts
+    gates.py g2 --build-dir DIR                          architecture gate: sm_89, sm_90a, sm_100a, sm_120a compile checks and facts
     gates.py g3 MANIFEST --src DIR --build DIR [...]     runner rehearsal on this machine's GPU: kill -9, resume, copy-back
     gates.py g4 [--python PY]                            analyzer + runner + manifest + statistics tests, golden test on the issue-11 folders
     gates.py g5 FOLDER                                   bit identity of every variant record in a result folder

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile src/contract.cu alone for sm_89 and for sm_90a (a cross-compile, nothing runs) and write the normalised per-kernel SASS hashes
+# Compile src/contract.cu alone for sm_89, sm_90a, sm_100a and sm_120 (a cross-compile, nothing runs) and write the normalised per-kernel SASS hashes
 # (tools/sass_hash.py) and ptxas resource usage (cuobjdump --dump-resource-usage) to $out/<tag>_<arch>.{hash,res}. Compare two tags with
 #   diff <(grep -v '^TOTAL' a.hash | cut -d' ' -f1,2- ) ...   or just: tools/sass_ident.sh --cmp tagA tagB
 # Used for the issue 23 claim "the knob off changes no shipped kernel's SASS" (docs/NOTES-23.md).
@@ -10,7 +10,7 @@ env_dir="${IMMERDINK_ENV:-$HOME/miniforge3/envs/immerdink}"
 export PATH="$env_dir/bin:$PATH"
 out="${SASS_OUT:-$root/build-sass23}"; mkdir -p "$out"
 if [ "${1:-}" = --cmp ]; then
-  for a in 89 90a 120; do
+  for a in 89 90a 100a 120; do
     ta="$out/$2_$a.hash"; tb="$out/$3_$a.hash"
     if diff <(grep -v '^TOTAL' "$ta" | cut -d' ' -f1 | sort) <(grep -v '^TOTAL' "$tb" | cut -d' ' -f1 | sort) > /dev/null; then
       echo "sm_$a: IDENTICAL  $(grep '^TOTAL' "$ta")  /  $(grep '^TOTAL' "$tb")"
@@ -34,5 +34,6 @@ one() {
 }
 one 89 "$@" &
 one 90a "$@" &
+one 100a "$@" &   # issue 109: B200
 one 120 "$@" &
 wait

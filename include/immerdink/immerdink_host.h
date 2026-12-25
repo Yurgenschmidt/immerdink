@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 28 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 29 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -86,7 +86,7 @@ extern "C" {
                                   19: 16 and 17 in one library, nothing else new. A version of 19
                                       does not mean that packing in pieces exists;
                                   20-23: not in this library (issue 75's batch index and staged C,
-                                      the user-table line, the B200 line);
+                                      the user-table line; 23 was kept for the B200 line, now 29);
                                   24: 19 plus contracting a packed operand without its FP64 data
                                       (§6b.12: imd_contract_packed accepts data = NULL for a packed
                                       slot of an IMD_EMULATE plan; flags 1 and 2 give NaN there),
@@ -112,7 +112,12 @@ extern "C" {
                                       dram_stream_bytes_per_s and dram_gather_ratio with the
                                       optional calibration keys dram.stream_bytes_per_s and
                                       dram.gather_ratio. A version of 28 does not mean that
-                                      20-23's features exist */
+                                      20-23's features exist;
+                                  29: 28 plus the predicted B200 table (issue 109, §6c.11; planned as 23):
+                                      IMD_PERF_MARK_PREDICTED, the sm90 encode form alone
+                                      (sm90.wave = sm90.wave_k = 0), compute capability 10.0 in
+                                      imd_perf_calib_for_device. A version of 29 does not mean that
+                                      20-22's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -874,14 +879,18 @@ IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
 enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
        IMD_PERF_MARK_OTHER_CARD = 2,    /* the table was measured on another card               */
        IMD_PERF_MARK_OTHER_KERNELS = 4, /* the table was measured with other kernels            */
-       IMD_PERF_MARK_NOT_MEASURED = 8   /* with the sm90 class: a phase of class pack, k4_*, direct
+       IMD_PERF_MARK_NOT_MEASURED = 8,  /* with the sm90 class (host API 29: or its encode form alone): a phase of class pack, k4_*, direct
                                            or beta, whose rates come from another card (K0's few
                                            microseconds do not set it); with any table: a phase in
-                                           imd_perf_t.uncalibrated_phases, which has no rates   */ };
+                                           imd_perf_t.uncalibrated_phases, which has no rates   */
+       IMD_PERF_MARK_PREDICTED = 32     /* host API 29: derived from other cards' tables and a model,
+                                           no measurement on this card (version text "predicted...");
+                                           expect errors beyond its bands                        */ };
 /* The shipped table for a card: with compute capability 9.0 the H100 table for the card it was
  * measured on (name "NVIDIA H100 80GB HBM3"), the H200 table for every other one; with 12.0 the
- * RTX PRO 6000 Blackwell table; else the default one. *marks (may be NULL) = its IMD_PERF_MARK_*
- * bits. Pass the result to the imd_perf_* functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or
+ * RTX PRO 6000 Blackwell table; with 10.0 (host API 29) the predicted B200 table (marked
+ * PREDICTED); else the default one. *marks (may be NULL) = its IMD_PERF_MARK_* bits. Pass the
+ * result to the imd_perf_* functions. NOT_SUPPORTED below compute capability 8.0; INVALID_VALUE as imd_device_select, or
  * for an out whose struct_size is below host API 17's. */
 struct imd_device_class_s;
 IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* device,
