@@ -46,7 +46,7 @@ downloaded, never built from source.
 | R2 (u by one compare) | `Scaling.shift_estimate`, `u_eq_estimate` | `Proofs/ShiftRule.lean` |
 | R3 (S width) | `Scaling.S_le`, `S_lt_two_pow_128`, `S_shift_lt` (the device's `L = 4·S < 2¹²⁷` for k < 2⁶³) | `Proofs/ShiftRule.lean` |
 | R4 (SMod, int8, table, sign, byte weights) | `Residue.smod`, `smod_modEq`, `smod_congr`, `smod_range`, `smod_int8`, `smod_mul_abs_le`, `int8_mul_ge`, `smod_mul_ge`, `smod_table`, `smod_neg_odd`, `smod_neg_byte`, `byte_weights_modEq`, `byte_weights_le` | `Proofs/Residue.lean` |
-| R5 (multiply-high reductions) | `Residue.mulhi_div_eq` (generic), `mod_p_bytes32` (packs), `crt_y_small32` (CRT digit, `mod_p_small32`), `barrett_epilogue` (epilogue), `residue_mul_reduction` (`residue()`'s `r·(2^ε mod p)`); `Moduli.barrett_epilogue_v113` (the epilogue hypothesis holds on every reachable input) | `Proofs/Residue.lean`, `Proofs/Moduli.lean` |
+| R5 (multiply-high reductions) | `Residue.mulhi_div_eq` (generic), `mod_p_bytes32` (packs), `crt_y_small32` (CRT digit, `mod_p_small32`), `barrett_epilogue` (the epilogue until DESIGN v1.27; its successor R8 is a hand proof), `residue_mul_reduction` (`residue()`'s `r·(2^ε mod p)`); `Moduli.barrett_epilogue_v113` (the epilogue hypothesis holds on every reachable input) | `Proofs/Residue.lean`, `Proofs/Moduli.lean` |
 | R6 (the CRT word) | `CRT.R_dvd_x`, `x_le_P_sub_R`, `xp_le_peak`, `xp_le_crtPeak`, `peak_attained`, `crtPeak_attained` (the exact peak); `xp_ne_P`, `le_xp_iff_lt` (≥ vs >); `xp_mod_word` (no wrap); `center_word`, `z_word` (the DESIGN / TLA+ word form: sign bit set iff the subtraction is taken); `center_signmag`, `z_signmag` (the device's sign-magnitude form, `crt_finish`) | `Proofs/CRTWord.lean` |
 | R6 (the design instance) | `Moduli.pm_pos`, `pm_le_256`, `pm_coprime`, `P_even`, `exists_q_design`, `T_ge_180`, `L32_exact`, `peak_needs_every_limb`, `chunk_constants`, `chunk_sum_range`, `epilogue_range_v113` (tight at p = 256), `qd`, `qd_inv` (the multipliers) | `Proofs/Moduli.lean` |
 | capstone with SMod residues | `Residue.emulated_product_exact_smod` | `Proofs/Residue.lean` |
@@ -192,6 +192,10 @@ a statement that the formalization proves in a more general form.
      `K`, so `epi_input_int32` (chunks of length `≤ 131056`) covers it unchanged. Issue
      #12 re-instantiates it at 131008 with DESIGN §3.5's exact range
      (`Moduli.epilogue_range_v113`).
+   - DESIGN v1.30 adds `J W` instead of `W` (`J = 2^32 mod p`, 1 for p = 256). For p = 256
+     nothing changes. For odd p the input is at most `K_c'·127² + (p − 1) J`, below the
+     p = 256 maximum; this is checked by `spec/params.py` cert_pair_epilogue and
+     `spec/apalache/Epilogue.tla`, not in Lean.
    - It also holds for `K = K_c = 131071`.
 
    PROOFS states the concrete numbers, so its claim is correct as written.

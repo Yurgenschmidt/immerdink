@@ -53,7 +53,7 @@ class F64Crt:
         assert N * MAX_W * ((1 << self.w) - 1) < TWO53, "limb sums would not be exact"
         self.J = -(-bits // self.w)
         self.B = 1 << self.w
-        self.K = [pl.q[l] * pl.M[l] for l in range(N)]
+        self.K = [pl.qs[l] * pl.M[l] for l in range(N)]
         assert all(0 < k < pl.P for k in self.K)
         self.k = [self._limbs(k) for k in self.K]            # k[l][j]
         self.Pj = self._limbs(pl.P)

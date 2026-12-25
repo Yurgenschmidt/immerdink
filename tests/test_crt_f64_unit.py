@@ -8,7 +8,7 @@ x in [0, P) BEFORE crt_finish / round_scaled, so errors in the low bits of the 1
 doubles and its random data never reaches the edges below). Inputs, for every N = 2..20 and each of the 4 byte positions e of the plane word:
 
   * the edge vectors of spec/test_crt_f64.py: z in {0, 1, 2, 3, 255, 256, 65535, H-1, H, H+1, P-1, P-2, P-3, P-256, P//2, P//3, P//255}, the 300 smallest and 300
-    largest z, W_l = p_l - 1 (z = P - 1), W = 0;
+    largest z, W_l = p_l - 1 (the largest limb sums), W = 0;
   * exponentially spaced offsets from 0 and from P - 1: z = floor(P 2^-b) + {-2..2} and P - 1 - floor(P 2^-b) + {-2..2} for b = 1..46 (the quotient estimate's
     edge: z0 within ~2^-30 P of 0 or P, where t = -1 or the estimate is one low; 2^-30 is b = 30), and random z of every bit length near both ends;
   * random z in [0, P), and random z within a few multiples of P 2^-30 of both ends;
@@ -16,7 +16,7 @@ doubles and its random data never reaches the edges below). Inputs, for every N 
   * vectors found by a differential search ON THE DEVICE: 100,000 each of three families (z within 2^-s P of P for s = 30..46, sparse residue vectors, uniform
     residues) are run through the shipped limb CRT and through every mutation, and up to 24 per family on which a mutation differs are kept (so the corners that
     only a weakened bias or a rarely taken branch reaches are in the set, found by the real code and then checked against the exact value like every other vector).
-  (Any residue vector is the image of exactly one z in [0, P), so choosing z and setting W_l = z mod p_l covers the whole input space; z is computed from the
+  (Any residue vector is the image of exactly one z in [0, P), so choosing z and storing its bytes W_l = z 2^-32 mod p_l (DESIGN 3.5) covers the whole input space; z is computed from the
   residues by the textbook formula.)
 
 Checks: the integer CRT and the limb CRT both equal z (= spec/oracle.py crt before centring = spec/crt_f64.py) exactly; the other three bytes of each plane word hold
@@ -159,7 +159,7 @@ def benign(c, mut):
 def z_of(c, W):
     """The CRT of the residues W by the textbook formula (independent of the code under test)."""
     pl = c.plan
-    return sum(pl.M[l] * ((pl.q[l] * int(W[l])) % pl.p[l]) for l in range(c.N)) % c.P
+    return sum(pl.M[l] * ((pl.qs[l] * int(W[l])) % pl.p[l]) for l in range(c.N)) % c.P
 
 
 def search_batches(c, gen, n):
@@ -176,7 +176,8 @@ def search_batches(c, gen, n):
     hi = np.where(w > 64, hi & ((np.uint64(1) << np.clip(w - 64, 0, 63).astype(np.uint64)) - np.uint64(1)), np.uint64(0))
     two64 = np.array([(1 << 64) % pl for pl in c.plan.p], dtype=np.uint64)[:, None]
     r = ((hi[None, :] % p) * two64 + lo[None, :] % p) % p
-    out["near P"] = ((p - np.uint64(1) - r) % p).astype(np.uint8)
+    inv = np.array([pow(o.store_scale(pl), -1, pl) for pl in c.plan.p], dtype=np.uint64)[:, None]
+    out["near P"] = ((p - np.uint64(1) - r) % p * inv % p).astype(np.uint8)        # the stored bytes (DESIGN 3.5)
     full = np.array([gen.integers(0, pl, size=n) for pl in c.plan.p], dtype=np.uint8)
     pick = gen.integers(0, 3, size=(c.N, n))
     mx = (p - np.uint64(1)).astype(np.uint8)
@@ -245,7 +246,7 @@ def main():
         c = C.F64Crt(N)
         p, P = c.plan.p, c.P
         zs = vectors(c, rng, args.quick)
-        cols = [[z % pl for pl in p] for z in zs] + extremal_cols(c)
+        cols = [o.stored(z, p) for z in zs] + [[pl - 1 for pl in p]] + extremal_cols(c)
         # vectors found by a differential search on the device (see find_breakers): where a weakened bias or a rarely taken branch makes a difference
         nfound = {}
         for variant in MUTS:
@@ -259,7 +260,7 @@ def main():
         zs = [seen[W] for W in cols]
         count = len(zs)
         Wmat = np.array(cols, dtype=np.uint8).T.copy()                               # [N][count]
-        # the largest limb sums: W_l = p_l - 1 is z = P - 1 (in zs); a zero vector is z = 0 (in zs)
+        # the largest limb sums, W_l = p_l - 1, are in cols; a zero vector is z = 0 (in zs)
         assert Wmat.shape == (N, count)
         d_W, d_out = cuda.malloc(Wmat.nbytes), cuda.malloc(count * WORDS * 4)
         try:

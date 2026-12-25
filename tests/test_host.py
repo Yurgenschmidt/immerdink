@@ -2276,38 +2276,38 @@ def suite_perf_user_tables(cal):
     bw, _ = host.Calibration.for_device((12, 0), 188, bw_name)
     h100, _ = host.Calibration.for_device((9, 0), 132, h100_name)
     # (1) kernel numbers by table set
-    for cc, want in (((8, 0), 1), ((8, 6), 1), ((8, 9), 1), ((12, 0), 1), ((9, 0), 2), ((7, 5), 0),
-                     ((10, 0), 1)):
+    for cc, want in (((8, 0), 2), ((8, 6), 2), ((8, 9), 2), ((12, 0), 2), ((9, 0), 3), ((7, 5), 0),
+                     ((10, 0), 2)):
         if host.perf_kernels_id(cc) != want:
             raise Fail(f"perf_kernels_id({cc}) = {host.perf_kernels_id(cc)}, want {want}")
         count += 1
 
-    k90 = host.perf_kernels_id((9, 0))
+    k90, k12 = host.perf_kernels_id((9, 0)), host.perf_kernels_id((12, 0))  # k12: every card but 9.0
 
     def user(base, date="2026-12-10T21:00:00Z", **keys):
         ex = dict(base.extra, **keys)
         return host.Calibration.from_values(dict(base.meta, date=date), base.params, None, ex)
 
     # (2) grammar and round trip
-    u = user(bw, cc="12.0", kernels=1, library="d7017b1", scope="full")
+    u = user(bw, cc="12.0", kernels=k12, library="d7017b1", scope="full")
     t = u.format()
-    for line in ("cc = 12.0\n", "kernels = 1\n", "library = d7017b1\n", "scope = full\n"):
+    for line in ("cc = 12.0\n", f"kernels = {k12}\n", "library = d7017b1\n", "scope = full\n"):
         if line not in t:
             raise Fail(f"format lacks {line!r}")
         count += 1
     if host.Calibration.parse(t).format() != t or bytes(host.Calibration.parse(t)._raw) != bytes(u._raw):
         raise Fail("a user table does not round trip")
-    if u.extra["cc"] != "12.0" or u.extra["kernels"] != 1 or u.source is not None:
+    if u.extra["cc"] != "12.0" or u.extra["kernels"] != k12 or u.source is not None:
         raise Fail(f"extra / source of a parsed user table: {u.extra.get('cc')} {u.source}")
     if bw.format() == t or "kernels =" in bw.format() or "cc =" in cal.format():
         raise Fail("a shipped table gained a user key")
     count += 3
-    refused(t.replace("kernels = 1\n", ""), "MISSING_KEY")
+    refused(t.replace(f"kernels = {k12}\n", ""), "MISSING_KEY")
     refused(t.replace("cc = 12.0\n", ""), "MISSING_KEY")
     for bad in ("12", "12.10", "0.0", "100.0", "a.b", "12.0.1"):
         refused(t.replace("cc = 12.0", f"cc = {bad}"), "VALUE")
     for bad in ("0", "-1", "1000001", "1.5"):
-        refused(t.replace("kernels = 1\n", f"kernels = {bad}\n"), "VALUE")
+        refused(t.replace(f"kernels = {k12}\n", f"kernels = {bad}\n"), "VALUE")
     refused(t.replace("library = d7017b1", "library = " + "x" * 48), "TOO_LONG")
     refused(t.replace("library = d7017b1", "library ="), "VALUE")
     refused(t.replace("scope = full", "scope = two words"), "VALUE")
@@ -2325,7 +2325,7 @@ def suite_perf_user_tables(cal):
     # marks: a number of another build is OTHER_KERNELS; the keys alone mark nothing
     if host.perf_marks(calib=u) != frozenset():
         raise Fail(f"marks of a user table read from text: {host.perf_marks(calib=u)}")
-    if host.perf_marks(calib=host.Calibration.parse(t.replace("kernels = 1\n", "kernels = 7\n"))) != {"OTHER_KERNELS"}:
+    if host.perf_marks(calib=host.Calibration.parse(t.replace(f"kernels = {k12}\n", "kernels = 7\n"))) != {"OTHER_KERNELS"}:
         raise Fail("a table of other kernels is not marked")
     count += 2
 
@@ -2341,10 +2341,10 @@ def suite_perf_user_tables(cal):
                 with open(os.path.join(d, name), "w") as f:
                     f.write(text)
             put("a.calib", t)
-            put("b-older.calib", user(bw, date="2026-12-09T08:00:00Z", cc="12.0", kernels=1).format())
+            put("b-older.calib", user(bw, date="2026-12-09T08:00:00Z", cc="12.0", kernels=k12).format())
             put("noke.calib", bw.format())
             put("bad.calib", "nonsense\n")
-            put("k2.calib", t.replace("kernels = 1\n", "kernels = 2\n"))
+            put("k-other.calib", t.replace(f"kernels = {k12}\n", f"kernels = {k12 + 1}\n"))
             put("sm170.calib", t.replace("sm_count = 188", "sm_count = 170"))
             put("other.calib", t.replace(bw_name, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"))
             put("quick.calib", t.replace("scope = full", "scope = quick:ehrenfest"))
@@ -2355,7 +2355,7 @@ def suite_perf_user_tables(cal):
                 os.mkfifo(os.path.join(d, "fifo.calib"))  # never opened: the lookup cannot block
             c, m, src, sk = lookup(d)
             want = {"b-older.calib": "SUPERSEDED", "noke.calib": "NO_KEYS", "bad.calib": "INVALID",
-                    "k2.calib": "OTHER_KERNELS", "sm170.calib": "OTHER_CARD", "other.calib": "OTHER_CARD",
+                    "k-other.calib": "OTHER_KERNELS", "sm170.calib": "OTHER_CARD", "other.calib": "OTHER_CARD",
                     "quick.calib": "SCOPE"}
             if fifo:
                 want["fifo.calib"] = "UNREADABLE"
@@ -2370,7 +2370,7 @@ def suite_perf_user_tables(cal):
             c, _, _, sk = lookup(d)
             if c.extra["library"] != "zzz" or sk.get("a.calib") != "SUPERSEDED":
                 raise Fail(f"tie: {c.extra['library']} {sk.get('a.calib')}")
-            put("0-newest.calib", user(bw, date="2026-12-11T00:00:00Z", cc="12.0", kernels=1).format())
+            put("0-newest.calib", user(bw, date="2026-12-11T00:00:00Z", cc="12.0", kernels=k12).format())
             c, _, _, sk = lookup(d)
             if c.meta["date"] != "2026-12-11T00:00:00Z" or sk.get("z-same.calib") != "SUPERSEDED":
                 raise Fail("the newest date does not win")
@@ -2418,7 +2418,7 @@ def suite_perf_user_tables(cal):
                 raise Fail(f"B200 without a user table: {src} {m}")
             mine = host.Calibration.from_values(
                 dict(cal.meta, gpu="NVIDIA B200", sm_count=148, date="2026-12-23"), cal.params, None,
-                dict(cal.extra, cc="10.0", kernels=1, scope="full"))
+                dict(cal.extra, cc="10.0", kernels=k12, scope="full"))
             with open(os.path.join(d, "b200.calib"), "w") as f:
                 f.write(mine.format())
             c, m, src, sk = lookup(d, "NVIDIA B200", (10, 0), 148)
@@ -2426,7 +2426,7 @@ def suite_perf_user_tables(cal):
                 raise Fail(f"B200 with a user table: {src} {m} {sk}")
             # its encode form alone: chosen only with the sm_90 kernels' number, and only for a 10.0 card
             enc = host.Calibration.from_values(dict(b200.meta, version="mine", date="2026-12-24"), b200.params, None,
-                                               dict(b200.extra, cc="10.0", kernels=1, scope="full")).format()
+                                               dict(b200.extra, cc="10.0", kernels=k12, scope="full")).format()
             for num, want in ((k90, "USER"), (7, "OTHER_KERNELS")):
                 with open(os.path.join(d, "enc.calib"), "w") as f:
                     f.write(enc.replace(f"\nsm90.kernels = {k90}\n", f"\nsm90.kernels = {num}\n"))
@@ -2445,7 +2445,7 @@ def suite_perf_user_tables(cal):
                 raise Fail(f"NOT_MEASURED of {[q.cls for q in p.phases]}: {host.perf_marks(p, calib=cal_)}")
             count += 1
         # the user keys next to the to_pack.* and dram.* keys (host API 27, 28): all survive
-        both = user(cal, cc="8.9", kernels=1, scope="full")
+        both = user(cal, cc="8.9", kernels=k12, scope="full")
         if not both.to_pack or both.to_pack != cal.to_pack or not both.dram or both.dram != cal.dram or \
                 bytes(host.Calibration.parse(both.format())._raw) != bytes(both._raw):
             raise Fail("a user table with to_pack.* and dram.* keys")
@@ -3118,8 +3118,8 @@ def suite_perf_sm90(cal):
             raise Fail(f"sm90 pack {kind}: {t[kind]}, want {want}")
     if not t["split"] > 1.2 * t["direct"]:
         raise Fail("sm90 pack: layouts not told apart")
-    # (6) the shipped tables were measured with kernel set 1, the library has set 2: marked; set 2 predicts the same, unmarked
-    new = host.Calibration.parse(text.replace("sm90.kernels = 1\n", "sm90.kernels = 2\n"))
+    # (6) the shipped tables were measured with kernel set 1, the library has set 3: marked; set 3 predicts the same, unmarked
+    new = host.Calibration.parse(text.replace("sm90.kernels = 1\n", "sm90.kernels = 3\n"))
     if host.perf_marks(calib=new) != {"APPROXIMATE"} or host.perf_marks() or \
             host.predict(d, N=8, calib=new) != host.predict(d, N=8, calib=h200):
         raise Fail("sm90.kernels mismatch")

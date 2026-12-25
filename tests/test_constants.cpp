@@ -116,15 +116,16 @@ void check_per_n() {
     for (int l = 0; l < c::kNMax; ++l) {
       const Limbs M = from_row(t.M[N][l]);
       if (l >= N) {
-        CHECK(M.empty() && t.q[N][l] == 0, "N=%d l=%d: padding not zero", N, l);
+        CHECK(M.empty() && t.qs[N][l] == 0, "N=%d l=%d: padding not zero", N, l);
         continue;
       }
-      const uint32_t p = t.moduli[l], q = t.q[N][l];
+      const uint32_t p = t.moduli[l], q = t.qs[N][l];
       CHECK(cmp(mul(M, {p}), P) == 0, "N=%d l=%d: M_l p_l != P", N, l);
-      CHECK(q >= 1 && q < p, "N=%d l=%d: q_l range", N, l);
-      CHECK(uint64_t{mod_small(M, p)} * q % p == 1, "N=%d l=%d: M_l q_l != 1 mod p_l", N, l);
-      for (int j = 0; j < N; ++j)
-        if (j != l) CHECK(mod_small(M, t.moduli[j]) == 0, "N=%d l=%d j=%d: p_j does not divide M_l", N, l, j);
+      CHECK(q >= 1 && q < p, "N=%d l=%d: qs_l range", N, l);
+      const uint64_t j = p == 256 ? 1 : (uint64_t{1} << 32) % p;  // qs_l also undoes the stored byte's 2^-32
+      CHECK(uint64_t{mod_small(M, p)} * q % p == j % p, "N=%d l=%d: M_l qs_l != 2^32 mod p_l", N, l);
+      for (int m = 0; m < N; ++m)
+        if (m != l) CHECK(mod_small(M, t.moduli[m]) == 0, "N=%d l=%d m=%d: p_m does not divide M_l", N, l, m);
     }
   }
   CHECK(c::kMaxLimbs == c::kTables.L32[c::kNMax], "kMaxLimbs");
@@ -144,19 +145,22 @@ void check_epilogue() {
     const int64_t lo = -(p / 2), hi = (p + 1) / 2 - 1;  // §3.4 symmetric residue range
     const int64_t pmax = std::max(lo * lo, hi * hi), pmin = lo * hi;
     CHECK(t.epi_vmin[l] == pmin * c::kKcPrime, "p=%lld vmin", (long long)p);
-    CHECK(t.epi_vmax[l] == pmax * c::kKcPrime + p - 1, "p=%lld vmax", (long long)p);
+    const int64_t j = p == 256 ? 1 : (int64_t{1} << 32) % p;
+    CHECK(t.epi_vmax[l] == pmax * c::kKcPrime + (p - 1) * j, "p=%lld vmax", (long long)p);
+    CHECK(t.epi[l].j == j, "p=%lld j != 2^32 mod p", (long long)p);
     if (p == c::kModMaskModulus) {
-      CHECK(t.epi_bias[l] == 0 && t.epi_magic[l] == 0, "p=256 uses the mask");
+      CHECK(t.epi[l].g == 0 && t.epi[l].beta == 0 && t.epi[l].negc == 0 && t.magic64[l] == 0, "p=256 uses the mask");
       continue;
     }
-    const int64_t want_bias = p * (((int64_t{1} << 31) + p - 1) / p);
-    CHECK(int64_t{t.epi_bias[l]} == want_bias, "p=%lld bias", (long long)p);
-    const u128 mp = u128{t.epi_magic[l]} * u128(p);
+    // the conditions of the proof (spec/params.py pair_const): p g = -1, B - v in [0, 2^32 - 255 (256 - p) 2^16)
+    const int64_t B = int64_t{t.epi[l].beta} * p, cc = 256 - p;
+    CHECK(t.epi[l].g * static_cast<uint32_t>(p) == 0xFFFFFFFFu, "p=%lld g != -p^-1", (long long)p);
+    CHECK(t.epi[l].negc == 0u - static_cast<uint32_t>(cc), "p=%lld negc", (long long)p);
+    CHECK(B - t.epi_vmax[l] >= 0 && B - t.epi_vmin[l] + 255 * cc * 65536 < (int64_t{1} << 32), "p=%lld: B - v leaves its window",
+          (long long)p);
+    const u128 mp = u128{t.magic64[l]} * u128(p);
     const u128 two64 = u128{1} << 64;
     CHECK(mp >= two64 && mp - two64 < u128(p), "p=%lld magic != ceil(2^64/p)", (long long)p);
-    // n = v + bias stays in [0, 2^32) over the reachable v.
-    CHECK(t.epi_vmin[l] + want_bias >= 0 && t.epi_vmax[l] + want_bias < (int64_t{1} << 32),
-          "p=%lld: reachable n leaves [0, 2^32)", (long long)p);
   }
 }
 

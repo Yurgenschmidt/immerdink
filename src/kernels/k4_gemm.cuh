@@ -14,9 +14,9 @@
 //    transpose of 32-bit words inside each lane quad (two __shfl_xor_sync butterfly stages)
 //    gives every thread 16 consecutive output bytes of a row: one 128-bit store per row.
 //    That leaves shared memory to the next tile's prologue.
-//  - Same arithmetic as before: chunk 0 stores v mod p, later chunks (W + v) mod p with
-//    v = acc (+ W) in int32 and imd::device::mod_p_barrett / the p = 256 mask (§3.5,
-//    cert_kc, cert_barrett). Results are bit-identical.
+//  - Arithmetic: a byte of W is v 2^-32 mod p (v & 255 for p = 256), v = acc in chunk 0 and
+//    acc + (2^32 mod p) W in later chunks, in int32: imd::device::epi_word, epi_add_old
+//    (§3.5, cert_kc, cert_pair_epilogue). K5's constants undo the factor.
 //
 // Tile order: tile index -> (z, n group of 8 tiles, m, n within the group), so the tiles of
 // one wave of CTAs form a compact block (the identity-swizzle-8 order of M4): their A and B
@@ -181,18 +181,16 @@ struct K4Gemm {
                                       typename Mma::FragmentC const& acc, int warp_idx, int lane) {
     const uint32_t mod = imd::device::c_tables.moduli[tile.l];
     if (mod == 256u)
-      epilogue_rows<kAdd, true>(p, tile, acc, warp_idx, lane, 0u, 0u, 0u);
+      epilogue_rows<kAdd, true>(p, tile, acc, warp_idx, lane, {0u, 0u, 0u, 1u});
     else
-      epilogue_rows<kAdd, false>(p, tile, acc, warp_idx, lane, 0u - mod,
-                                 imd::device::c_tables.epi_bias[tile.l],
-                                 imd::device::c_tables.epi_magic[tile.l]);
+      epilogue_rows<kAdd, false>(p, tile, acc, warp_idx, lane, imd::device::c_tables.epi[tile.l]);
   }
 
-  // neg_p = 2^32 - p, bias, magic: the §3.5 constants of p (unused for p = 256).
+  // ec: the §3.5 constants of p (only j is read for p = 256).
   template <bool kAdd, bool k256>
   CUTLASS_DEVICE static void epilogue_rows(Params const& p, Tile const& tile,
                                            typename Mma::FragmentC const& acc, int warp_idx,
-                                           int lane, uint32_t neg_p, uint32_t bias, uint64_t magic) {
+                                           int lane, imd::constants::EpiConst ec) {
     const int warp_m = warp_idx % WarpCount::kM, warp_n = warp_idx / WarpCount::kM;
     const int g = lane >> 2, t = lane & 3;
     const int col = tile.n0 + warp_n * Warp::kN + 16 * t;  // this thread's 16 output bytes
@@ -232,25 +230,16 @@ struct K4Gemm {
         quad_transpose(w, t);
         CUTLASS_PRAGMA_UNROLL
         for (int nj = 0; nj < kNj; ++nj) {
-          const uint32_t word = w[nj >> 1] >> (16 * (nj & 1));
-          v[nj][0] += static_cast<int32_t>(word & 255u);  // W + acc stays in int32 (cert_kc)
-          v[nj][1] += static_cast<int32_t>((word >> 8) & 255u);
+          v[nj][0] = imd::device::epi_add_old(v[nj][0], w[nj >> 1], 2 * (nj & 1), ec.j);  // stays in int32 (cert_kc)
+          v[nj][1] = imd::device::epi_add_old(v[nj][1], w[nj >> 1], 2 * (nj & 1) + 1, ec.j);
         }
       }
       // Residues, packed: word k = column tiles 2k, 2k + 1, bytes (2t, 2t + 1) of each.
       uint32_t w[4];
       CUTLASS_PRAGMA_UNROLL
       for (int k = 0; k < 4; ++k) {
-        uint32_t q[4];
-        CUTLASS_PRAGMA_UNROLL
-        for (int e = 0; e < 4; ++e) {
-          const int32_t x = v[2 * k + (e >> 1)][e & 1];
-          if constexpr (k256)
-            q[e] = static_cast<uint32_t>(x) & 255u;  // §3.5: p = 256 by mask
-          else
-            q[e] = imd::device::mod_p_barrett_neg(x, neg_p, bias, magic);
-        }
-        w[k] = __byte_perm(__byte_perm(q[0], q[1], 0x0040), __byte_perm(q[2], q[3], 0x0040), 0x5410);
+        const int32_t x[4] = {v[2 * k][0], v[2 * k][1], v[2 * k + 1][0], v[2 * k + 1][1]};
+        w[k] = imd::device::epi_word<k256>(x, ec);
       }
       // After the transpose, w[j] holds lane j's two bytes of column tiles 2t and 2t + 1:
       // output columns 16 t + 2 j (+1) and 16 t + 8 + 2 j (+1).

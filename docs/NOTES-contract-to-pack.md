@@ -119,7 +119,7 @@ time on the 4090. The rates were measured at N 8 only.
 
 - **Emulation, moduli, N.** immerdink computes an FP64 product exactly with integer arithmetic modulo N small
   pairwise coprime numbers p_l (the *moduli*: 256, 255, 253, 251, ...). P is their product.
-- **Residues W.** For every output element, the N bytes `X mod p_l` of the exact integer X of the product, before
+- **Residues W.** For every output element, the N bytes `X·J_l⁻¹ mod p_l` (`J_l = 2³² mod p_l`, DESIGN §3.5) of the exact integer X of the product, before
   they are turned into FP64 (the step called K5).
 - **Pack.** immerdink's INT8 form of an operand: per row a shift σ, a flag byte, and N planes of residues (DESIGN
   §6b.4). A **row** is all contracted elements of one combination of the other indices; it shares one scale.

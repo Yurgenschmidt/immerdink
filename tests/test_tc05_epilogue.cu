@@ -67,17 +67,26 @@ __global__ void tc05_kernel(const int32_t* acc, uint8_t* plane, int l, int m, in
     for (int j = 0; j < 32; ++j) r[j] = acc[row * kN + 32 * c + j];
     const int col = 32 * c;
     imd::kernels::Tc05RowEpilogue::store32<kAdd>(r, plane + int64_t(row) * kN + col, row < m && col < n, row < m && col + 16 < n,
-                                                 mod, imd::device::c_tables.epi_bias[l], imd::device::c_tables.epi_magic[l]);
+                                                 mod, imd::device::c_tables.epi[l]);
   }
 }
 
 int fails = 0;
 
+// 2^-32 mod p by search (1 for p = 256): the factor a stored byte of W carries (DESIGN 3.5), without the constants under test.
+int inv_two32(int p) {
+  if (p == 256) return 1;
+  for (int x = 1; x < p; ++x)
+    if ((int64_t{1} << 32) % p * x % p == 1) return x;
+  return 0;
+}
+
 template <bool kAdd>
 void run_case(int l, int m, int n, std::mt19937_64& rng) {
   namespace c = imd::constants;
   const int p = int(c::kTables.moduli[l]);
-  const int64_t lo = c::kTables.epi_vmin[l], hi = c::kTables.epi_vmax[l] - (kAdd ? 255 : 0);
+  const int64_t lo = c::kTables.epi_vmin[l], inv = inv_two32(p);
+  const int64_t hi = c::kTables.epi_vmax[l] - (kAdd ? (p - 1) * int64_t(c::kTables.epi[l].j) : 0);  // room for the old byte
   std::vector<int32_t> acc(kM * kN);
   std::vector<uint8_t> old(kM * kN), want(kM * kN, 0xEE);
   std::uniform_int_distribution<int64_t> d(lo, hi);
@@ -85,8 +94,8 @@ void run_case(int l, int m, int n, std::mt19937_64& rng) {
     for (int j = 0; j < kN; ++j) {
       const int64_t v = (rng() % 7 == 0) ? (rng() % 2 ? lo : hi) : d(rng);  // edge values often, uniform otherwise
       acc[i * kN + j] = int32_t(v);
-      old[i * kN + j] = uint8_t(rng() % p);
-      if (i < m && j < n) want[i * kN + j] = uint8_t((((v + (kAdd ? old[i * kN + j] : 0)) % p) + p) % p);
+      old[i * kN + j] = uint8_t(rng() % 5 == 0 ? p - 1 : int(rng() % p));  // the largest byte often: hi and p - 1 reach epi_vmax
+      if (i < m && j < n) want[i * kN + j] = uint8_t((((v % p) + p) % p * inv + (kAdd ? old[i * kN + j] : 0)) % p);
     }
   int32_t* dacc;
   uint8_t *pa, *pb;

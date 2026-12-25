@@ -893,8 +893,9 @@ typedef struct {
 IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
 /* Host API 17 (DESIGN §6c.11). The version of the H100 / H200 encode and GEMM kernels as far as
  * their speed goes: raised by every change that makes a measured table out of date. */
-#define IMD_PERF_SM90_KERNELS 2 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86);
-                                   2: the INT8 GEMM reduces mod p by Barrett again (mod_p_fold removed) */
+#define IMD_PERF_SM90_KERNELS 3 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86);
+                                   2: the INT8 GEMM reduces mod p by Barrett again (mod_p_fold removed);
+                                   3: it stores v 2^-32 mod p instead of v mod p (DESIGN §3.5) */
 /* What to know about a table or a prediction (bits). A marked prediction is still a prediction:
  * nothing is refused. */
 enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
@@ -925,7 +926,7 @@ IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* 
  * another, that makes a measured table out of date; IMD_PERF_SM90_KERNELS is IMD_TABLE_SM90's.
  * A B200 (10.0) is in the first set but runs the sm_90 pack and CRT kernels: a change to those raises both.
  * A new table set gets its own number. */
-#define IMD_PERF_KERNELS 1
+#define IMD_PERF_KERNELS 2 /* 2: the INT8 GEMM stores v 2^-32 mod p instead of v mod p (DESIGN §3.5) */
 /* The kernel number of the table set imd_device_select gives a compute capability
  * (IMD_PERF_KERNELS or IMD_PERF_SM90_KERNELS); 0 if the card is not supported (below 8.0). */
 IMD_API int32_t imd_perf_kernels_id(int32_t cc_major, int32_t cc_minor);

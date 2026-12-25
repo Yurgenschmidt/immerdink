@@ -8,8 +8,8 @@
 //
 // One batched launch per K-chunk covers a residue group: batch z = s*b + lambda, modulus
 // l = g0 + z / b from the __constant__ table (imd::kernels::VisitorModP). Chunk 0 stores
-// W = acc mod p_l, later chunks W = (W + acc) mod p_l, into u8 planes W_l[lambda][i][n_hat].
-// Expected: W = (sum over all of k of r_A r_B) mod p_l, independent of the chunking.
+// W = acc J^-1 mod p_l (J = 2^32 mod p_l, 1 for 256), later chunks W = (acc J^-1 + W) mod p_l, into u8 planes
+// W_l[lambda][i][n_hat]. Expected: W = J^-1 (sum over all of k of r_A r_B) mod p_l, independent of the chunking.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -206,17 +206,25 @@ int64_t dot(const Problem& P, int s, int lam, int i, int j, int h0, int h1) {
 
 int failures = 0;
 
+// 2^-32 mod p by search (1 for p = 256): the factor a stored byte of W carries (DESIGN 3.5), without the constants under test.
+int inv_two32(int p) {
+  if (p == 256) return 1;
+  for (int x = 1; x < p; ++x)
+    if ((int64_t{1} << 32) % p * x % p == 1) return x;
+  return 0;
+}
+
 void check_with(const char* name, const Problem& P, const Kernel& K) {
   const auto W = gpu_k4(P, K);
   size_t bad = 0, checked = 0;
   for (int l = 0; l < c::kNMax; ++l) {
     const int s = l - P.g0;
     const bool in_group = s >= 0 && s < P.slots;
-    const int64_t p = c::kTables.moduli[l];
+    const int64_t p = c::kTables.moduli[l], inv = inv_two32(int(p));
     for (int lam = 0; lam < P.b; ++lam)
       for (int i = 0; i < P.m; ++i)
         for (int j = 0; j < P.n_hat; ++j) {
-          const int64_t want = in_group ? ((dot(P, s, lam, i, j, 0, P.k_hat) % p) + p) % p : 0xAB;
+          const int64_t want = in_group ? ((dot(P, s, lam, i, j, 0, P.k_hat) % p) + p) % p * inv % p : 0xAB;
           const uint8_t got = W[P.w_index(l, lam, i, j)];
           ++checked;
           if (got != want && bad++ < 5)
@@ -293,7 +301,9 @@ int main() {
     P.RB.assign(size_t(P.slots) * P.n_hat * P.k_hat, 0);
     for (int s = 0; s < P.slots; ++s) {
       const int p = int(c::kTables.moduli[s]), lo = -(p / 2), hi = (p + 1) / 2 - 1;
-      P.RA[P.a_index(s, 0, 0, 0)] = -1;
+      // the first chunk stores the byte p - 1: its sum is -J (mod p), J = 2^32 mod p
+      const int J = p == 256 ? 1 : int((int64_t{1} << 32) % p);
+      P.RA[P.a_index(s, 0, 0, 0)] = int8_t(-J < lo ? p - J : -J);
       P.RB[P.b_index(s, 0, 0, 0)] = 1;
       for (int h = 16; h < P.k_hat; ++h) {
         P.RA[P.a_index(s, 0, 0, h)] = int8_t(lo);
@@ -302,8 +312,8 @@ int main() {
         P.RB[P.b_index(s, 0, 1, h)] = int8_t(hi);
       }
       // The test must actually reach both ends of the certified range.
-      const int64_t w00 = ((dot(P, s, 0, 0, 0, 0, 16) % p) + p) % p;
-      const int64_t w01 = ((dot(P, s, 0, 0, 1, 0, 16) % p) + p) % p;
+      const int64_t w00 = J * (((dot(P, s, 0, 0, 0, 0, 16) % p) + p) % p * inv_two32(p) % p);
+      const int64_t w01 = J * (((dot(P, s, 0, 0, 1, 0, 16) % p) + p) % p * inv_two32(p) % p);
       const int64_t vmax = w00 + dot(P, s, 0, 0, 0, 16, P.k_hat);
       const int64_t vmin = w01 + dot(P, s, 0, 0, 1, 16, P.k_hat);
       if (vmax != c::kTables.epi_vmax[s] || vmin != c::kTables.epi_vmin[s]) {

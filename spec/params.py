@@ -25,7 +25,7 @@ Map to docs/DESIGN.md (v1). Each certificate in CHECKS names its section.
   §3.3  quantization a' = mu * 2^eps, |mu| <= 2^53 ................ quantize()
   §3.4  symmetric residues fit int8, 2^e mod p table .............. smod(), pow2_table()
   §3.5  K-chunk length K_c', int32 exactness, store/add-mod ........ epilogue_range()
-        epilogue mod-p in machine words (bias + umulhi64) ......... barrett_plan()
+        epilogue reduction to the stored byte v 2^-32 mod p ...... pair_const(), pair_stored()
   §3.6  division-free running-sum CRT in L_w = 32*L32 bits ........ crt_reconstruct()
   §3.7  one rounding at the final exponent ......................... emulate_element()
   §3.8  error contract and worst-case guidance ..................... error_guidance()
@@ -211,6 +211,16 @@ def design_lw(N):
     return 128 if N <= 16 else 160
 
 
+def store_scale(p):
+    """J = 2^32 mod p, 1 for p = 256: a byte of W is v J^-1 mod p (§3.5), so v = J W (mod p)."""
+    return 1 if p == 256 else 2**32 % p
+
+
+def stored_bytes(v, ps):
+    """§3.5: the bytes of W for the integer v."""
+    return [v * pow(store_scale(p), -1, p) % p for p in ps]
+
+
 def constants(N, moduli=None):
     """All exact constants for N moduli (DESIGN §2)."""
     ps = list(moduli) if moduli is not None else REAL_MODULI[:N]
@@ -221,9 +231,11 @@ def constants(N, moduli=None):
     T = math.isqrt(H)
     M = [P // p for p in ps]
     q = [pow(Ml % p, -1, p) for Ml, p in zip(M, ps)]
+    # §3.6: what multiplies a STORED byte of W: q_l 2^32 mod p_l (q_l for p = 256), because W holds v 2^-32 mod p_l (§3.5)
+    qs = [ql * store_scale(p) % p for ql, p in zip(q, ps)]
     L32 = limbs_for(P)
     return {
-        "N": N, "moduli": ps, "P": P, "H": H, "T": T, "M": M, "q": q,
+        "N": N, "moduli": ps, "P": P, "H": H, "T": T, "M": M, "q": q, "qs": qs,
         "L32": L32, "Lw": LIMB * L32,
         # exponent range of a' = mu*2^eps: 2^eps <= |a'| <= T (§3.3, §3.4)
         "eps_max": T.bit_length() - 1,
@@ -654,59 +666,46 @@ def residue_range(p):
 
 
 def epilogue_range(p, chunk=K_C_PRIME):
-    """Reachable int32 input of the §3.5 epilogue for modulus p: v = W + acc,
-    W in [0, p), acc = sum of `chunk` products of symmetric residues."""
+    """Reachable int32 input of the §3.5 epilogue for modulus p: v = acc + J W, W in [0, p) the stored byte,
+    J = store_scale(p), acc = sum of `chunk` products of symmetric residues."""
     lo_r, hi_r = residue_range(p)
     pmax = max(lo_r * lo_r, hi_r * hi_r)
     pmin = lo_r * hi_r
-    return pmin * chunk, pmax * chunk + (p - 1)
+    return pmin * chunk, pmax * chunk + (p - 1) * store_scale(p)
 
 
-def gm_magic(d, nbits=32):
-    """Granlund-Montgomery (1994) Thm 4.2: if 2^s <= m*d <= 2^s + 2^(s-nbits)
-    then floor(n/d) = floor(m*n / 2^s) for all 0 <= n < 2^nbits.
-    Returns the smallest s >= nbits (and m) satisfying it. Used only to show
-    why the emitted realization is NOT this form: for most odd moduli m needs
-    33 bits, so m*n needs a 65-bit product (cert_barrett)."""
-    for s in range(nbits, nbits + 40):
-        m = ceil_div(2**s, d)
-        if m * d - 2**s <= 2**(s - nbits):
-            return m, s
-    raise ValueError("no magic")
+def pair_const(p):
+    """The §3.5 epilogue for odd p, "pair Montgomery": the stored byte is k = v 2^-32 mod p, two values per multiply.
+      f = v G + beta (u32),  G = -p^-1 mod 2^32,  beta = B / p,  B a multiple of p, so p f = k 2^32 + n, n = B - v
+      t = (f >> 16) - c (f >> 24),  c = 256 - p,  k = t >> 8
+    Proof (cert_pair_epilogue checks its conditions). n in [0, 2^32) gives 0 <= k < p and k = -n 2^-32 = v 2^-32 (mod p).
+    With b3, b2 the top bytes of f, t = p b3 + b2 >= 0. Upper side: 2^24 t <= p f + c b2 2^16 <= k 2^32 + n + 255 c 2^16,
+    below (k + 1) 2^32 if n + 255 c 2^16 < 2^32. Lower side: f >= k 2^32 / p; if b3 > floor(256 k / p) then p b3 > 256 k,
+    else with rho = 256 k - p b3 in [0, p), b2 >= floor(256 rho / p) >= rho, so t >= 256 k.
+    B is the middle of the admissible interval. p = 256 uses the mask v & 255 (two's complement, factor 1): the entry is
+    {g: 0, beta: 0, negc: 0, j: 1}."""
+    if p == 256:
+        return {"g": 0, "beta": 0, "negc": 0, "j": 1}
+    lo, hi = epilogue_range(p)
+    c = 256 - p
+    bmin, bmax = hi, 2**32 - 1 - 255 * c * 2**16 + lo
+    return {"g": -pow(p, -1, 2**32) % 2**32, "beta": (bmin + bmax) // 2 // p, "negc": 2**32 - c, "j": store_scale(p)}
+
+
+def pair_stored(v, p, k):
+    """Bit-exact model of the device reduction (device/modp.hpp epi_byte): 32-bit words, everything mod 2^32."""
+    if p == 256:
+        return v & 255
+    f = (v * k["g"] + k["beta"]) % 2**32
+    return ((f >> 16) + (f >> 24) * k["negc"]) % 2**32 >> 8 & 255
 
 
 MULHI_BITS = 64                      # q = umulhi64(m, n): 64x64 -> high 64 bits
 
 
-def barrett_plan(p):
-    """One valid realization of the §3.5/§4 epilogue reduction (DESIGN leaves the
-    method open), in machine words only:
-      n = v + bias,  bias = p * ceil(2^31/p)   (a multiple of p, so n = v mod p)
-      q = umulhi64(m, n) = floor(m*n / 2^64),  m = ceil(2^64/p) < 2^64
-      v mod p = n - p*q   (u32 arithmetic; p*q <= n)
-    bias > 2^31, so n is in [0, 2^32) for every REACHABLE v (epilogue_range),
-    not for every int32 v (cert_barrett checks the reachable range fits).
-    Exactness: let e = m*p - 2^64 in [0, p) and n = Qp + r. Then
-    m*n/2^64 = Q + (r + n*e/2^64)/p, and r <= p-1, n*e < 2^64 give q = Q.
-    p = 256 uses the mask v & 255 (two's complement)."""
-    if p == 256:
-        return {"p": p, "kind": "mask"}
-    bias = p * ceil_div(2**31, p)
-    m = ceil_div(2**MULHI_BITS, p)
-    return {"p": p, "kind": "umulhi64", "bias": bias, "m": m}
-
-
-def barrett_mod(v, plan):
-    """Bit-exact model of the device reduction (word widths asserted)."""
-    if plan["kind"] == "mask":
-        assert INT32_MIN <= v <= INT32_MAX
-        return (v & 0xFFFFFFFF) & 255
-    n = v + plan["bias"]
-    assert 0 <= n < 2**32 and 0 < plan["m"] < 2**MULHI_BITS
-    q = (plan["m"] * n) >> MULHI_BITS           # umulhi64(m, n)
-    r = n - plan["p"] * q
-    assert 0 <= plan["p"] * q <= n < 2**32
-    return r
+def mulhi_magic(p):
+    """ceil(2^64/p), 0 for p = 256 (a mask): n div p = umulhi64(m, n) for n < 2^16 (§3.4 the residue map, cert_crt_y_reduction)."""
+    return 0 if p == 256 else ceil_div(2**MULHI_BITS, p)
 
 
 # ---------------------------------------------------------------------------
@@ -1089,7 +1088,7 @@ def cert_crt_roundtrip():
 def cert_kc():
     """128^2 K_c <= 2^31-1 < 128^2 (K_c+1); K_c' = floor(K_c/64)*64 (v1.13 §4b: a multiple of
     K4's 64-wide K tile, so every full chunk starts and ends on a 64-byte phase; a multiple of
-    16 too, the CUTLASS pointer rule) and maximal under that rule; epilogue W+acc fits int32."""
+    16 too, the CUTLASS pointer rule) and maximal under that rule; the epilogue's acc + J W fits int32."""
     need(128 * 128 * K_C <= INT32_MAX < 128 * 128 * (K_C + 1), "K_c")
     need(K_C == INT32_MAX // (128 * 128), "K_c formula")
     need(K_C_PRIME % 16 == 0 and K_C_PRIME % K_CHUNK_ALIGN == 0 and K_C_PRIME <= K_C and
@@ -1101,7 +1100,7 @@ def cert_kc():
     for p in REAL_MODULI:
         lo, hi = epilogue_range(p)
         need(INT32_MIN <= lo and hi <= INT32_MAX, f"p={p} epilogue range [{lo},{hi}] not int32")
-        # at full K_c the add-mod (W + acc) would still fit
+        # at full K_c the add-mod (acc + J W) would still fit
         lo2, hi2 = epilogue_range(p, K_C)
         need(INT32_MIN <= lo2 and hi2 <= INT32_MAX, f"p={p} at K_c")
     # the 256 GEMM is the binding one: one more step of K_c overflows int32
@@ -1111,12 +1110,12 @@ def cert_kc():
     for p in REAL_MODULI:
         lo_r, hi_r = residue_range(p)
         prods = [x * y for x in range(lo_r, hi_r + 1) for y in (lo_r, hi_r, 0, 1, -1)]
-        need(epilogue_range(p) == (min(prods) * K_C_PRIME, max(prods) * K_C_PRIME + p - 1),
+        need(epilogue_range(p) == (min(prods) * K_C_PRIME, max(prods) * K_C_PRIME + (p - 1) * store_scale(p)),
              f"epilogue_range p={p} vs brute-force residue products")
         if p % 2:
             h = (p - 1) // 2
-            need(epilogue_range(p) == (-h * h * K_C_PRIME, h * h * K_C_PRIME + p - 1), f"closed form p={p}")
-    return f"K_c={K_C}, K_c'={K_C_PRIME}, max W+acc = {epilogue_range(256)[1]}"
+            need(epilogue_range(p) == (-h * h * K_C_PRIME, h * h * K_C_PRIME + (p - 1) * store_scale(p)), f"closed form p={p}")
+    return f"K_c={K_C}, K_c'={K_C_PRIME}, max acc+JW = {max(epilogue_range(p)[1] for p in REAL_MODULI)}"
 
 
 # v1.13 §4b boundary k list: around one, two and four K_c' (old and new), the measured long-k
@@ -1336,65 +1335,61 @@ def cert_k_align():
             f"fewer add key at A = 64 (e.g. 393008); tune cap crossed at (2e6, 1, 97)")
 
 
-@check("§3.5 mod reduction realization")
-def cert_barrett():
-    """Emitted epilogue reduction (mask for 256; bias + umulhi64(ceil(2^64/p), n)
-    otherwise) is exact on the whole reachable range, in machine words:
-    m < 2^64, n = v + bias in [0, 2^32) for v in epilogue_range(p), and the
-    sufficient exactness condition n_max * (m p - 2^64) < 2^64 (proof in
-    barrett_plan). Samples at every extreme and around multiples of p confirm
-    the bit-exact model. Also shows the 32-bit GM multiply-shift form would
-    need a 65-bit product (why it is not emitted)."""
+@check("§3.5 epilogue: the stored byte v 2^-32 mod p in 32-bit words")
+def cert_pair_epilogue():
+    """The conditions of pair_const's proof for every odd modulus over the whole reachable range (add-mod included), the
+    bit-exact model at every extreme, around 0 and at random, and add-mod: from a stored byte w the next one,
+    pair_stored(acc + J w), is (acc 2^-32 + w) mod p. p = 256 is the mask, and 2^32 = 1 (mod 255), so the bytes of the
+    moduli 256 and 255 are v mod p themselves (§6j's decode reads them). A constant off by one breaks the model."""
     rng = random.Random(7)
-    wide = []
+    need(store_scale(256) == 1 and store_scale(255) == 1, "the stored bytes of 256 and 255 are plain residues")
+    caught = 0
     for p in REAL_MODULI:
-        plan = barrett_plan(p)
-        lo, hi = epilogue_range(p)
-        if plan["kind"] == "mask":
-            need(p == 256, "mask only for 256")
-        else:
-            m, bias = plan["m"], plan["bias"]
-            need(bias % p == 0 and bias >= 2**31, f"bias p={p}")
-            need(1 <= m < 2**MULHI_BITS, f"m={m} not a 64-bit word, p={p}")
-            nlo, nhi = lo + bias, hi + bias
-            need(0 <= nlo and nhi < 2**32, f"reachable n not in [0,2^32) for p={p}")
-            need(INT32_MAX + bias >= 2**32, "bias docstring: not every int32 v fits")
-            e = m * p - 2**MULHI_BITS
-            need(0 <= e < p, f"e p={p}")
-            need(nhi * e < 2**MULHI_BITS, f"exactness condition fails p={p}")
-            gm_m, gm_s = gm_magic(p)
-            if (gm_m * nhi).bit_length() > 64:
-                wide.append(p)
-        samples = [lo, lo + 1, hi, hi - 1, 0, -1, 1, p - 1, p, -p] + \
-                  [rng.randint(lo, hi) for _ in range(2000)]
-        for base in (lo, hi, 0):                 # around multiples of p near extremes
-            q0 = base // p
-            for qq in (q0 - 1, q0, q0 + 1):
-                samples += [qq * p - 1, qq * p, qq * p + p - 1]
+        k, (lo, hi) = pair_const(p), epilogue_range(p)
+        J = store_scale(p)
+        inv = pow(J, -1, p)
+        need(0 < J < 256 and J * inv % p == 1, f"J p={p}")
+        samples = {lo, lo + 1, hi, hi - 1, 0, -1, 1, p - 1, p, -p} | {rng.randint(lo, hi) for _ in range(2000)}
+        for base in (lo, hi, 0):                 # around multiples of p near the extremes
+            samples |= {(base // p + d) * p + r for d in (-1, 0, 1) for r in (-1, 0, p - 1)}
+        samples = sorted(v for v in samples if lo <= v <= hi)
+        if p != 256:
+            c, B = 256 - p, k["beta"] * p
+            need(p % 2 == 1 and 128 < p < 256, f"p={p}")
+            need(k["g"] * p % 2**32 == 2**32 - 1 and k["negc"] == 2**32 - c and k["j"] == J, f"constants p={p}")
+            need(0 <= B - hi and B - lo + 255 * c * 2**16 < 2**32, f"n = B - v leaves its window, p={p}")
+            for key in ("g", "beta", "negc"):
+                for d in (-1, 1):
+                    if key == "beta":            # beta may move inside its window: leave the window instead
+                        d *= 2**24
+                    m = dict(k, **{key: (k[key] + d) % 2**32})
+                    caught += any(pair_stored(v, p, m) != v * inv % p for v in samples)
         for v in samples:
-            if lo <= v <= hi:
-                need(barrett_mod(v, plan) == v % p, f"p={p} v={v}")
-    need(len(wide) >= 1, "expected the 32-bit GM form to need > 64-bit products")
-    return (f"all 20 moduli, umulhi64 exact on reachable n < 2^32; "
-            f"GM 32-bit form would need a 65-bit product for {len(wide)} moduli")
+            need(pair_stored(v, p, k) == v * inv % p, f"p={p} v={v}")
+        acc_hi = hi - (p - 1) * J
+        for w in range(p):
+            for acc in (lo, acc_hi, 0, rng.randint(lo, acc_hi)):
+                need(pair_stored(acc + J * w, p, k) == (acc * inv + w) % p, f"add-mod p={p} acc={acc} w={w}")
+    need(caught == 6 * 19, f"only {caught} of {6 * 19} wrong constants noticed")
+    return f"19 odd moduli, windows hold; samples and add-mod exact; {caught} wrong constants caught"
 
 
-@check("§3.6 y=(q W) mod p reuses ceil(2^64/p)")
+@check("§3.6 y=(qs W) mod p from the stored byte, by ceil(2^64/p)")
 def cert_crt_y_reduction():
-    """The §3.6 step y = (q_l W_l) mod p_l reuses the §3.5 constant m = ceil(2^64/p) with
-    bias 0: n = q_l W_l < 2^16 (q_l < p_l, W_l < p_l <= 256), and umulhi64(m, n) = n div p
-    for EVERY n in [0, 2^16) and every p != 256 (exhaustive; p = 256 uses n & 255).
-    Also implied by barrett_plan's condition n * (m p - 2^64) < 2^64, re-checked here."""
+    """The §3.6 step y = (qs_l W_l) mod p_l on the stored byte W_l = v 2^-32 mod p_l is (q_l v) mod p_l for every v (all p_l
+    residues), with n = qs_l W_l < 2^16; and umulhi64(m, n) = n div p, m = ceil(2^64/p), for EVERY n in [0, 2^16) and every
+    p != 256 (exhaustive; p = 256 uses n & 255). Also implied by the condition n * (m p - 2^64) < 2^64, re-checked here."""
     for N in range(N_MIN, N_MAX + 1):
         c = constants(N)
-        for p, q in zip(c["moduli"], c["q"]):
-            need(0 <= q < p and (p - 1) * q < 2**16, f"q W >= 2^16 for N={N} p={p}")
+        for p, q, qs in zip(c["moduli"], c["q"], c["qs"]):
+            need(1 <= qs < p and (p - 1) * qs < 2**16, f"qs W >= 2^16 for N={N} p={p}")
+            inv = pow(store_scale(p), -1, p)
+            need(all(qs * (v * inv % p) % p == q * v % p for v in range(p)), f"stored byte, N={N} p={p}")
     for p in REAL_MODULI:
-        plan = barrett_plan(p)
-        if plan["kind"] == "mask":
+        if p == 256:
             need(all((n & 255) == n % p for n in range(2**16)), "mask 256")
             continue
-        m = plan["m"]
+        m = mulhi_magic(p)
         need((2**16 - 1) * (m * p - 2**MULHI_BITS) < 2**MULHI_BITS, f"condition p={p}")
         for n in range(2**16):
             q = (m * n) >> MULHI_BITS
@@ -1409,7 +1404,7 @@ F64_W_MAX = 255                      # W_l < p_l <= 256
 
 
 def f64_crt_constants(N):
-    """Per N: J limbs of 40 bits for K_l = q_l M_l (< P) and for P, and Pinv = fl(1 / P) as the exact double, for the CRT of spec/crt_f64.py."""
+    """Per N: J limbs of 40 bits for K_l = qs_l M_l (< P) and for P, and Pinv = fl(1 / P) as the exact double, for the CRT of spec/crt_f64.py."""
     c = constants(N)
     P = c["P"]
     J = -(-P.bit_length() // F64_LIMB_BITS)
@@ -1419,7 +1414,7 @@ def f64_crt_constants(N):
         out = [(x >> (F64_LIMB_BITS * j)) & mask for j in range(J)]
         need(x >> (F64_LIMB_BITS * J) == 0, "limbs cover the value")
         return out
-    K = [ql * Ml for ql, Ml in zip(c["q"], c["M"])]
+    K = [ql * Ml for ql, Ml in zip(c["qs"], c["M"])]
     return {"J": J, "k": [limbs(x) for x in K], "Pj": limbs(P), "Pinv": 1.0 / P, "P": P, "K": K, "thr": f64_ro_threshold(N, J, P)}
 
 
@@ -1454,7 +1449,7 @@ def f64_ro_threshold(N, J, P):
 def cert_crt_f64():
     """The limb sums s_j = sum_l W_l k_lj are integers below 2^53 whatever the order of the fma chain (all terms nonnegative), t P_j < 2^53 for every quotient
     t <= N * 255, the quotient estimate error N * 255 * (J + 1) 2^-52 is below the 2^-37 the downward bias 2^-30 absorbs, and the limbs reproduce K_l and P
-    (K_l W_l and M_l ((q_l W_l) mod p_l) differ by a multiple of P). The algorithm itself is tested against oracle.crt (spec/test_crt_f64.py)."""
+    (K_l W_l and M_l ((qs_l W_l) mod p_l) differ by a multiple of P). The algorithm itself is tested against oracle.crt (spec/test_crt_f64.py)."""
     for N in range(N_MIN, N_MAX + 1):
         f = f64_crt_constants(N)
         c = constants(N)
@@ -1468,7 +1463,7 @@ def cert_crt_f64():
         need(tmax * (J + 1) * 2.0**-52 < 2.0**-37, f"N={N} quotient estimate")
         need(c["P"] + (c["P"] >> 29) + 1 < 2**(F64_LIMB_BITS * J), f"N={N} R < P (1 + 2^-29) fits the {J} limbs (no carry out of the top one)")
         need(c["P"] + (c["P"] >> 29) + 1 < 2**(LIMB * c["L32"]), f"N={N} R < P (1 + 2^-29) fits the {c['L32']} words of the CRT accumulator")
-        for l, (Kl, Ml, ql, pl) in enumerate(zip(f["K"], c["M"], c["q"], c["moduli"])):
+        for l, (Kl, Ml, ql, pl) in enumerate(zip(f["K"], c["M"], c["qs"], c["moduli"])):
             need(0 < Kl < c["P"] and sum(f["k"][l][j] << (F64_LIMB_BITS * j) for j in range(J)) == Kl, f"N={N} l={l} K")
             for W in (1, pl - 1):
                 need((Kl * W - Ml * ((ql * W) % pl)) % c["P"] == 0, f"N={N} l={l} W={W} congruence")
@@ -1514,20 +1509,20 @@ TO_PACK_J_LO = -2                    # §6j: the decode's window of j is [-2, 25
 
 
 def to_pack_constants(N):
-    """§6j per N (2..8): w_l = round(2^64 q_l / p_l), e_l = w_l - 2^64 q_l / p_l (exact), B = the largest
+    """§6j per N (2..8), on the stored bytes W_l: w_l = round(2^64 qs_l / p_l), e_l = w_l - 2^64 qs_l / p_l (exact), B = the largest
     |sum_l e_l W_l| over 0 <= W_l < p_l (PROOFS L8a), the no-wrap margin 2^63 - 2^64 T^2 / P, and D = ceil(B P / 2^64),
     the largest |X - X0| (R7)."""
     if not (N_MIN <= N <= TO_PACK_N_MAX):
         raise ValueError(f"N={N}: imd_contract_to_pack serves N = {N_MIN}..{TO_PACK_N_MAX}")
     c = constants(N)
     P, T, ps = c["P"], c["T"], c["moduli"]
-    w = [(2 * (q << 64) + p) // (2 * p) for q, p in zip(c["q"], ps)]       # round half up; no tie occurs (p odd or 256)
-    e = [Fraction(wl) - Fraction(q << 64, p) for wl, q, p in zip(w, c["q"], ps)]
+    w = [(2 * (q << 64) + p) // (2 * p) for q, p in zip(c["qs"], ps)]       # round half up; no tie occurs (p odd or 256)
+    e = [Fraction(wl) - Fraction(q << 64, p) for wl, q, p in zip(w, c["qs"], ps)]
     up = sum((el * (p - 1) for el, p in zip(e, ps) if el > 0), Fraction(0))
     dn = sum((-el * (p - 1) for el, p in zip(e, ps) if el < 0), Fraction(0))
     B = max(up, dn)
     BP = B * P / 2**64
-    return {"N": N, "P": P, "T": T, "moduli": ps, "q": c["q"], "M": c["M"], "w": w, "e": e, "B": B,
+    return {"N": N, "P": P, "T": T, "moduli": ps, "qs": c["qs"], "M": c["M"], "w": w, "e": e, "B": B,
             "margin": Fraction(2**63) - Fraction(T * T << 64, P), "D": -((-BP.numerator) // BP.denominator)}
 
 
@@ -1580,13 +1575,13 @@ def cert_to_pack_fixed():
         need(tc["D"] <= -TO_PACK_J_LO * 256 - 255, f"N={N}: D = {tc['D']} outside the decode window")
         floor_bp = (tc["B"] * P // 2**64)
         for X in range(-floor_bp, floor_bp + 1):             # beyond B P / 2^64, |z| >= 2^64 |X| / P - B > 0
-            need((to_pack_z([X % p for p in ps], tc) == 0) == (X == 0), f"N={N}: z = 0 iff X = 0 at X={X}")
+            need((to_pack_z(stored_bytes(X, ps), tc) == 0) == (X == 0), f"N={N}: z = 0 iff X = 0 at X={X}")
         xs = list(range(-1100, 1101)) + [T * T, -T * T, T * T - 1, 1 - T * T]
         xs += [s * ((t << 56) + d) for s in (1, -1) for t in range(1, 1 + (T * T >> 56)) for d in (-1, 0, 1)
                if (t << 56) + 1 <= T * T]
         xs += [rng.randint(-T * T, T * T) for _ in range(3000)]
         for X in xs:
-            W = [X % p for p in ps]
+            W = stored_bytes(X, ps)
             z = to_pack_z(W, tc)
             need(abs(Fraction(z) - Fraction(X << 64, P)) <= tc["B"], f"N={N}: |z - 2^64 X / P| <= B at X={X}")
             got, v = to_pack_decode(z, W[0], W[1], P)
@@ -3482,7 +3477,7 @@ def build_json():
         per_n[S(N)] = {
             "moduli": [S(p) for p in c["moduli"]],
             "P": S(c["P"]), "H": S(c["H"]), "T": S(c["T"]),
-            "M": [S(x) for x in c["M"]], "q": [S(x) for x in c["q"]],
+            "M": [S(x) for x in c["M"]], "q": [S(x) for x in c["q"]], "qs": [S(x) for x in c["qs"]],
             "L32": S(c["L32"]), "Lw": S(c["Lw"]), "Lw_design": S(design_lw(N)),
             "crt_peak": S(c["crt_peak"]), "eps_max": S(c["eps_max"]),
             "rn_feasible_kmax": S(rn_feasible_kmax(N)),
@@ -3505,9 +3500,9 @@ def build_json():
         "k_align_pad": S(K_ALIGN_PAD), "k_pad64_min": S(K_PAD64_MIN),
         "workspace_regions": [r[0] for r in _REGIONS],
         "pow2_mod": {S(p): [S(t) for t in pow2_table(p, emax)] for p in REAL_MODULI},
-        "epilogue_note": ("v = W + acc in [v_min, v_max]; p = 256: v & 255; else n = v + bias "
-                          "(u32), q = umulhi64(m, n), v mod p = n - p*q (certified by cert_barrett)"),
-        "epilogue": {S(p): dict({key: S(v) for key, v in barrett_plan(p).items()},
+        "epilogue_note": ("v = acc + j W in [v_min, v_max]; p = 256: v & 255; else the stored byte is v 2^-32 mod p: "
+                          "f = v g + beta (u32), ((f >> 16) + (f >> 24) negc) >> 8 & 255 (cert_pair_epilogue)"),
+        "epilogue": {S(p): dict({key: S(v) for key, v in pair_const(p).items()},
                                 v_min=S(epilogue_range(p)[0]), v_max=S(epilogue_range(p)[1]))
                      for p in REAL_MODULI},
         "per_N": per_n,
@@ -3554,7 +3549,6 @@ def build_header():
     def per_n_rows(fn, empty):
         return [fn(per_n[N]) if N in per_n else empty for N in range(N_MAX + 1)]
 
-    plans = [barrett_plan(p) for p in REAL_MODULI]
     ranges = [epilogue_range(p) for p in REAL_MODULI]
     out = []
     w = out.append
@@ -3600,30 +3594,40 @@ def build_header():
     w(f"inline constexpr int kPackXBits3 = {pack_x_bits(3)};         // ... and at W = 3")
     w(f"inline constexpr int kPackWeightBytes = {pack_weight_bytes()};    // v1.14 §3.4.1 bytes 0..9 of |a'| (2^0 .. 2^72)")
     w("")
+    w("// §3.5 the epilogue's constants of one modulus (pair_const, cert_pair_epilogue). A byte of W is v 2^-32 mod p for odd p:")
+    w("//   f = v g + beta (u32),  W = ((f >> 16) + (f >> 24) negc) >> 8 & 255;   add-mod: v = acc + j W_old, j = 2^32 mod p.")
+    w("// p = 256: W = v & 255, j = 1 (the other three are 0).")
+    w("struct EpiConst {")
+    w("  uint32_t g;     // -p^-1 mod 2^32")
+    w("  uint32_t beta;  // B / p, B a multiple of p with B - v in [0, 2^32 - 255 (256 - p) 2^16)")
+    w("  uint32_t negc;  // -(256 - p) mod 2^32")
+    w("  uint32_t j;     // 2^32 mod p")
+    w("};")
+    w("")
     w("struct Tables {")
     w("  // §2 moduli p_l, l = 0..kNMax-1 (a prefix of length N is used).")
     w("  uint32_t moduli[kNMax];")
-    w("  // §3.5 exact v mod p for v in [epi_vmin, epi_vmax] (cert_barrett):")
-    w("  //   p = 256: v & 255;  otherwise n = u32(v + epi_bias), q = umulhi64(epi_magic, n),")
-    w("  //   v mod p = n - p*q.  epi_bias = p*ceil(2^31/p), epi_magic = ceil(2^64/p); both 0 for 256.")
-    w("  uint32_t epi_bias[kNMax];")
-    w("  uint64_t epi_magic[kNMax];")
+    w("  // §3.5 the stored byte of v for v in [epi_vmin, epi_vmax] (add-mod included).")
+    w("  EpiConst epi[kNMax];")
     w("  int32_t epi_vmin[kNMax];")
     w("  int32_t epi_vmax[kNMax];")
+    w("  // ceil(2^64/p), 0 for p = 256: n mod p = n - p umulhi64(magic64, n) for n < 2^16 (§3.4).")
+    w("  uint64_t magic64[kNMax];")
     w("  // §3.4 2^e mod p_l, e = 0..kEpsMax.")
     w("  uint8_t pow2_mod[kNMax][kEpsMax + 1];")
     w("  // Per N (row N): limb count L32 (2P <= 2^(32 L32)), eps_max = floor(log2 T),")
-    w("  // P = prod p_l, H = P/2 - 1, T = isqrt(H), M_l = P/p_l, q_l = M_l^-1 mod p_l.")
+    w("  // P = prod p_l, H = P/2 - 1, T = isqrt(H), M_l = P/p_l,")
+    w("  // qs_l = M_l^-1 2^32 mod p_l (without the 2^32 for p = 256): what multiplies a stored byte of W (§3.6).")
     w("  int32_t L32[kNMax + 1];")
     w("  int32_t eps_max[kNMax + 1];")
     w("  uint32_t P[kNMax + 1][kMaxLimbs];")
     w("  uint32_t H[kNMax + 1][kMaxLimbs];")
     w("  uint32_t T[kNMax + 1][kMaxLimbs];")
     w("  uint32_t M[kNMax + 1][kNMax][kMaxLimbs];")
-    w("  uint32_t q[kNMax + 1][kNMax];")
+    w("  uint32_t qs[kNMax + 1][kNMax];")
     w("};")
     w("")
-    w("// Issue 21 (docs/NOTES-21.md, spec/crt_f64.py): the CRT with the sums in binary64 limbs. K_l = q_l M_l < P is cut into J limbs of kF64LimbBits bits,")
+    w("// Issue 21 (docs/NOTES-21.md, spec/crt_f64.py): the CRT with the sums in binary64 limbs. K_l = qs_l M_l < P is cut into J limbs of kF64LimbBits bits,")
     w("// s_j = sum_l W_l k_lj (exact in a double), t = floor(fl(S) Pinv - 2^-30), r_j = s_j - t P_j; every entry below is an exact integer except Pinv = fl(1/P).")
     w(f"inline constexpr int kF64LimbBits = {F64_LIMB_BITS};")
     w(f"inline constexpr int kF64MaxJ = {F64_MAX_J};")
@@ -3637,10 +3641,13 @@ def build_header():
     w("")
     w("inline constexpr Tables kTables = {")
     w(f"    /* moduli */ {row(REAL_MODULI, u32, 10)},")
-    w(f"    /* epi_bias */ {row([pl.get('bias', 0) for pl in plans], u32, 5)},")
-    w(f"    /* epi_magic */ {row([pl.get('m', 0) for pl in plans], u64, 4)},")
+    w("    /* epi */ {")
+    for p in REAL_MODULI:
+        w(f"      {row(list(pair_const(p).values()), u32)},  // p = {p}")
+    w("    },")
     w(f"    /* epi_vmin */ {row([lo for lo, _ in ranges], str, 5)},")
     w(f"    /* epi_vmax */ {row([hi for _, hi in ranges], str, 5)},")
+    w(f"    /* magic64 */ {row([mulhi_magic(p) for p in REAL_MODULI], u64, 4)},")
     w("    /* pow2_mod */ {")
     for p in REAL_MODULI:
         w(f"      {row(pow2_table(p, emax), str, 26)},")
@@ -3662,9 +3669,9 @@ def build_header():
             w(f"        {row(r, u32)},")
         w("      },")
     w("    },")
-    w("    /* q */ {")
+    w("    /* qs */ {")
     for N in range(N_MAX + 1):
-        qs = per_n[N]["q"] if N in per_n else []
+        qs = per_n[N]["qs"] if N in per_n else []
         w(f"      {row(qs + [0] * (N_MAX - len(qs)), u32, 20)},  // N = {N}")
     w("    },")
     w("};")
@@ -3692,7 +3699,7 @@ def build_header():
     w("")
     tp = {N: to_pack_constants(N) for N in range(N_MIN, TO_PACK_N_MAX + 1)}
     w("// v1.26 §6j (to_pack_constants, cert_to_pack_fixed, cert_to_pack_interval): imd_contract_to_pack's K6. Per N")
-    w("// (rows below kNMin are 0): the fixed-point weights w_l = round(2^64 q_l / p_l) (z = sum_l w_l W_l mod 2^64,")
+    w("// (rows below kNMin are 0): the fixed-point weights w_l = round(2^64 qs_l / p_l) (z = sum_l w_l W_l mod 2^64,")
     w("// PROOFS L8a) and B = b_num / b_den, the bound |e| <= B of z's error (Ahat >= B sqrt(k) 2^-64, computed on the host).")
     w(f"inline constexpr int kToPackNMax = {TO_PACK_N_MAX};")
     w(f"inline constexpr int64_t kToPackKMax = {TO_PACK_K_MAX};")

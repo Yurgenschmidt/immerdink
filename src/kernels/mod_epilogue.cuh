@@ -1,4 +1,4 @@
-// K4 epilogue (DESIGN §3.5, §4): int32 accumulator -> non-negative residue mod p_l -> u8.
+// K4 epilogue (DESIGN §3.5, §4): int32 accumulator v -> v 2^-32 mod p_l (v mod 256) -> u8.
 //
 // Since A2 the library's K4 is kernels/k4_gemm.cuh (register-only epilogue). This CUTLASS
 // EVT node is the pre-A2 realization, kept as a second, independent implementation that
@@ -10,10 +10,10 @@
 // l = slot0 + z / b. A VisitorScalarBroadcast cannot express z / b (DESIGN §4). When the
 // batch count is split over several launches, batch0 is the z of the launch's first batch.
 //
-//   store-mod (chunk c = 0):  Sm80EVT<AuxStore<u8>, VisitorModP>                 W = acc mod p
+//   store-mod (chunk c = 0):  Sm80EVT<AuxStore<u8>, VisitorModP>                 W = [acc]
 //   add-mod   (chunk c > 0):  Sm80EVT<AuxStore<u8>, Sm80EVT<VisitorModP, AuxLoad<u8>>>
-//                                                                              W = (W + acc) mod p
-// The node's output is already in [0, p) subset [0, 255], so the u8 conversion done by the
+//                                                                              W = [acc + J W],
+// [v] = v J^-1 mod p, J = 2^32 mod p (1 for p = 256). The node's output is already in [0, p) subset [0, 255], so the u8 conversion done by the
 // store (a saturating cvt) is exact. Requires the identity threadblock swizzle in kBatched
 // mode, where the tile offset's k() is the batch index z.
 #pragma once
@@ -68,16 +68,15 @@ struct VisitorModP {
     // Modulus p_l of this CTA's batch and its §3.5 constants, read from the __constant__
     // table once per CTA. (A2: reading them inside the element loop re-issued two indexed
     // LDCs and the p = 256 branch per element, ~12 instructions per element instead of 4.)
-    uint32_t p, bias;
-    uint64_t magic;
+    uint32_t p;
+    imd::constants::EpiConst ec;
 
     CUTLASS_DEVICE explicit Callbacks(int l)
         : p(imd::device::c_tables.moduli[l]),
-          bias(imd::device::c_tables.epi_bias[l]),
-          magic(imd::device::c_tables.epi_magic[l]) {}
+          ec(imd::device::c_tables.epi[l]) {}
 
     // frg_prev: zero inputs (store-mod) or the stored u8 residues (add-mod). Both branches
-    // compute imd::device::mod_p_epilogue; p is CTA-uniform, so the p = 256 test is one
+    // compute imd::device::epi_byte; p is CTA-uniform, so the p = 256 test is one
     // uniform branch per fragment.
     template <class ElementAccumulator, int FragmentSize, class... Prev>
     CUTLASS_DEVICE cutlass::Array<uint8_t, FragmentSize> visit(
@@ -89,15 +88,15 @@ struct VisitorModP {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < FragmentSize; ++i) {
           int32_t v = static_cast<int32_t>(frg_acc[i]);
-          ((v += static_cast<int32_t>(frg_prev[i])), ...);  // W + acc stays in int32 (cert_kc)
+          ((v += static_cast<int32_t>(frg_prev[i])), ...);  // acc + W stays in int32 (cert_kc)
           out[i] = static_cast<uint8_t>(static_cast<uint32_t>(v) & 255u);
         }
       } else {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < FragmentSize; ++i) {
           int32_t v = static_cast<int32_t>(frg_acc[i]);
-          ((v += static_cast<int32_t>(frg_prev[i])), ...);
-          out[i] = static_cast<uint8_t>(imd::device::mod_p_barrett(v, p, bias, magic));
+          ((v += static_cast<int32_t>(ec.j) * static_cast<int32_t>(frg_prev[i])), ...);  // the old byte carries 2^-32
+          out[i] = static_cast<uint8_t>(imd::device::epi_byte(v, p, ec));
         }
       }
       return out;
