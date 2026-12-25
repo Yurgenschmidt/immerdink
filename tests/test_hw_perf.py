@@ -253,7 +253,7 @@ def test_tiles(lib):
     print("ok    tile rule")
 
 
-TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22))
+TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22), (128, 64, 10, 20))
 
 
 def rule_narrow(m, n, b, tile, sms):
@@ -320,7 +320,7 @@ def rule_stage(m, n, k, b, sms=132):
     Groups: multiples of 16 batches (C's 128-byte line) with G m n <= 2^22, else 16 batches with all rows
     while 16 m n <= 2^24, else 16 batches x R rows, R a multiple of 128 with 16 R n <= 2^22 (at least 128)."""
     t = rule_tile(m, n, b, sms)
-    tm, tn = ((128, 128), (64, 128), (64, 64))[t]
+    tm, tn = TILE_SHAPES[t][:2]
     d = 2 if 3 * (-(-m // tm)) * (-(-n // tn)) >= 132 else 1
     U = m * n * b
     if k * U > 80 * ((3 * 32 * d - 32) * U - 2 ** 26):
