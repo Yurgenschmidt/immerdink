@@ -11,7 +11,10 @@
 // between 2^31 and 2^32. A gap in a strided tensor holds NaN, and so does C before a beta = 0 call.
 //
 // Each case runs alone and is skipped (and counted as skipped) when the card has too little free
-// memory. Exit code: 1 = a failure, 77 = no large case fitted, 0 = everything that ran is right.
+// memory. The k_ cases are a single tile with k = 2^31, so one SM does all 8.8e12 multiply-adds:
+// about 35 s at an H100's FP64 peak, but about half an hour where FP64 runs at 1/64 of the FP32
+// rate (RTX 4090, L40S, RTX PRO). There they run only if the argument asks for them (k_).
+// Exit code: 1 = a failure, 77 = no large case ran, 0 = everything that ran is right.
 //   test_hwgemm_sizes [case name prefix]
 #include <cuda_runtime.h>
 
@@ -277,8 +280,15 @@ int main(int argc, char** argv) {
   imd_handle_t h = nullptr;
   if (imd_create(&h) != IMD_STATUS_SUCCESS) return 1;
   int n[3] = {0, 0, 0}, large_run = 0;
+  int fp64_ratio = 0;  // FP32 over FP64 throughput
+  CK(cudaDeviceGetAttribute(&fp64_ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, 0));
   for (const Case& c : cases) {
     if (std::strncmp(c.name, only, std::strlen(only)) != 0) continue;
+    if (std::strncmp(c.name, "k_", 2) == 0 && fp64_ratio > 8 && std::strncmp(only, "k_", 2) != 0) {
+      std::printf("skip  %s: one tile on one SM, FP64 at 1/%d of FP32: too slow here\n", c.name, fp64_ratio);
+      ++n[kSkip];
+      continue;
+    }
     for (int own = 0; own <= (c.own ? 1 : 0); ++own) {
       const Result r = run_one(h, c, own != 0, false);
       ++n[r];
