@@ -555,8 +555,10 @@ HwView hw_view(const Lowered& lw) {
   int64_t b = 1;
   for (const FusedMode& f : lw.fused[L]) {
     b *= f.extent;
-    for (int x = 0; x < 2; ++x)
+    for (int x = 0; x < 2; ++x) {
       if (f.stride[x] != 0) v.batches[x] = b;
+      if (f.extent > 1 && f.stride[x] % 2 != 0) v.bat_even[x] = false;
+    }
   }
   v.need_vec = !v.acc[kA].affine || !v.acc[kB].affine || !v.acc[kC].affine || !v.batch_affine;
   return v;

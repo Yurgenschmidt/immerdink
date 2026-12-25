@@ -147,6 +147,9 @@ struct HwView {
   HwAccess acc[3];              // post-swap A (I x K), B (J x K), C (I x J)
   bool batch_affine = false;    // at most one fused L mode (the lowering's fusion)
   int64_t bstride[3] = {0, 0, 0};  // that mode's stride per tensor (0 without L modes)
+  // Every batch offset of the post-swap A / B is even: all of its L strides are. With an even ld and a base on a
+  // 16-byte boundary the own kernel copies 16 bytes at a time, also when the offsets come from a table.
+  bool bat_even[2] = {true, true};
   // The distinct batches of the post-swap A and B (spec HwBatches): L's extents up to the last
   // mode the operand depends on. Batch lambda reads the operand's batch lambda mod batches[x]; a
   // pack holds only these.

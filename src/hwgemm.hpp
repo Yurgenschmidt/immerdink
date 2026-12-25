@@ -78,6 +78,7 @@ struct HwOwnOperand {
   bool k_contig = true;
   int64_t bstride = 0;
   const int64_t* bat = nullptr;  // non-null: element offset of batch lambda = bat[lambda]
+  bool bat_even = false;         // bat: every offset is even (HwView::bat_even), so 16-byte copies stay aligned
   int64_t shared = 0;  // > 0: the buffer holds this many batches; lambda reads lambda % shared
 };
 struct HwOwnCall {

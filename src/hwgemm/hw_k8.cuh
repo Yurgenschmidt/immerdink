@@ -348,10 +348,10 @@ cudaError_t HwK8<TM, AK, BK>::occupancy(int32_t* out, int32_t* binary, int32_t* 
 }
 
 // 16-byte cp.async needs every pair (2q, 2q + 1) of the operand on a 16-byte boundary: the base,
-// an even ld and even batch offsets. Per-lambda offsets (bat) are not checked on the host: 8-byte.
+// an even ld and even batch offsets (a stride, or a table whose offsets the host knows to be even).
 inline bool hw_k8_vec(const imd::detail::HwOwnOperand& o) {
-  return (reinterpret_cast<uintptr_t>(o.base) & 15) == 0 && (o.ld & 1) == 0 && o.bat == nullptr &&
-         (o.bstride & 1) == 0;
+  return (reinterpret_cast<uintptr_t>(o.base) & 15) == 0 && (o.ld & 1) == 0 &&
+         (o.bat != nullptr ? o.bat_even : (o.bstride & 1) == 0);
 }
 
 // One call, chunked as HwOwn::launch (<= 65535 batches on grid.z, column chunks of 65535 x 64).
