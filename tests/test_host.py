@@ -2276,11 +2276,13 @@ def suite_perf_user_tables(cal):
     bw, _ = host.Calibration.for_device((12, 0), 188, bw_name)
     h100, _ = host.Calibration.for_device((9, 0), 132, h100_name)
     # (1) kernel numbers by table set
-    for cc, want in (((8, 0), 1), ((8, 6), 1), ((8, 9), 1), ((12, 0), 1), ((9, 0), 1), ((7, 5), 0),
+    for cc, want in (((8, 0), 1), ((8, 6), 1), ((8, 9), 1), ((12, 0), 1), ((9, 0), 2), ((7, 5), 0),
                      ((10, 0), 1)):
         if host.perf_kernels_id(cc) != want:
             raise Fail(f"perf_kernels_id({cc}) = {host.perf_kernels_id(cc)}, want {want}")
         count += 1
+
+    k90 = host.perf_kernels_id((9, 0))
 
     def user(base, date="2026-12-10T21:00:00Z", **keys):
         ex = dict(base.extra, **keys)
@@ -2313,10 +2315,10 @@ def suite_perf_user_tables(cal):
     host.Calibration.parse(t.replace("scope = full", "scope = quick:ehrenfest"))  # kept, skipped later
     count += 16
     # the sm90 rule: a 9.0 table has the sm90 class with the same number; no other card's has it
-    hu = user(h100, cc="9.0", kernels=1, scope="full")
+    hu = user(h100, cc="9.0", kernels=k90, scope="full", **{"sm90.kernels": k90})  # as if measured with this build
     if not hu.has_sm90 or host.Calibration.parse(hu.format()).format() != hu.format():
         raise Fail("an H100 user table")
-    refused(hu.format().replace("\nkernels = 1\n", "\nkernels = 2\n"), "INCONSISTENT")  # not sm90.kernels
+    refused(hu.format().replace(f"\nkernels = {k90}\n", f"\nkernels = {k90 + 1}\n"), "INCONSISTENT")  # not sm90.kernels
     refused(hu.format().replace("cc = 9.0", "cc = 12.0"), "INCONSISTENT")
     refused(t.replace("cc = 12.0", "cc = 9.0"), "INCONSISTENT")
     count += 4
@@ -2425,12 +2427,12 @@ def suite_perf_user_tables(cal):
             # its encode form alone: chosen only with the sm_90 kernels' number, and only for a 10.0 card
             enc = host.Calibration.from_values(dict(b200.meta, version="mine", date="2026-12-24"), b200.params, None,
                                                dict(b200.extra, cc="10.0", kernels=1, scope="full")).format()
-            for num, want in ((1, "USER"), (7, "OTHER_KERNELS")):
+            for num, want in ((k90, "USER"), (7, "OTHER_KERNELS")):
                 with open(os.path.join(d, "enc.calib"), "w") as f:
-                    f.write(enc.replace("\nsm90.kernels = 1\n", f"\nsm90.kernels = {num}\n"))
+                    f.write(enc.replace(f"\nsm90.kernels = {k90}\n", f"\nsm90.kernels = {num}\n"))
                 c, m, src, sk = lookup(d, "NVIDIA B200", (10, 0), 148)
                 if (sk.get("enc.calib", "USER") != want or src != "USER" or "OTHER_KERNELS" in m or
-                        (c.meta["version"] == "mine") != (num == 1)):
+                        (c.meta["version"] == "mine") != (num == k90)):
                     raise Fail(f"B200 encode form with sm90.kernels {num}: {src} {m} {sk}")
             for cc in ("8.9", "10.3", "12.0"):
                 refused(enc.replace("\ncc = 10.0\n", f"\ncc = {cc}\n"), "INCONSISTENT")
