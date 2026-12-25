@@ -124,8 +124,8 @@ void check_per_n() {
       CHECK(q >= 1 && q < p, "N=%d l=%d: qs_l range", N, l);
       const uint64_t j = p == 256 ? 1 : (uint64_t{1} << 32) % p;  // qs_l also undoes the stored byte's 2^-32
       CHECK(uint64_t{mod_small(M, p)} * q % p == j % p, "N=%d l=%d: M_l qs_l != 2^32 mod p_l", N, l);
-      for (int j = 0; j < N; ++j)
-        if (j != l) CHECK(mod_small(M, t.moduli[j]) == 0, "N=%d l=%d j=%d: p_j does not divide M_l", N, l, j);
+      for (int m = 0; m < N; ++m)
+        if (m != l) CHECK(mod_small(M, t.moduli[m]) == 0, "N=%d l=%d m=%d: p_m does not divide M_l", N, l, m);
     }
   }
   CHECK(c::kMaxLimbs == c::kTables.L32[c::kNMax], "kMaxLimbs");
