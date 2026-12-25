@@ -31,7 +31,7 @@
 // The main loop (experiment, issue 75): 0 = the plain loop; 1 = its interior steps interleaved; 2 = m16n8k16 as a
 // stream (128x128 and 128x64; 64x128 takes 0). All give the same bits. "Interior" is explained at interior_interleaved.
 #ifndef IMD_K8_LOOP
-#define IMD_K8_LOOP 0
+#define IMD_K8_LOOP 2
 #endif
 
 #ifndef IMD_K8_EMU
