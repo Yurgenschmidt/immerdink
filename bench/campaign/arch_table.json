@@ -5344,7 +5344,7 @@
    "src/k4/sm100/k4_tc05_v0.cu": {
     "kernels": {
      "_ZN7cutlass13device_kernelINS_4gemm6kernel13GemmUniversalIN4cute5tupleIJiiiiEEENS1_10collective13CollectiveMmaINS1_35MainloopSm100TmaUmmaWarpSpecializedILi4ELi2ELi2ENS5_IJNS4_1CILi1EEESB_SB_EEENS_4arch5Sm100EEENS5_IJNSA_ILi128EEENSA_ILi256EEESG_EEEaNS5_IJlSB_lEEEaSJ_NS4_8TiledMMAINS4_8MMA_AtomIJNS4_15SM100_MMA_S8_SSIaaiLi128ELi256ELNS4_4UMMA5MajorE0ELSO_0ELNSN_8SaturateE0EEEEEENS4_6LayoutISC_NS5_IJNSA_ILi0EEEST_ST_EEEEENS5_IJNS4_10UnderscoreESW_SW_EEEEENS4_13SM90_TMA_LOADENS4_14ComposedLayoutINS4_7SwizzleILi3ELi4ELi3EEENS4_18smem_ptr_flag_bitsILi8EEENSS_INS5_IJNSA_ILi8EEESG_EEENS5_IJSG_SB_EEEEEEEvNS4_8identityESZ_S19_vS1A_EENS_8epilogue10collective6detail30Sm100TmaWarpSpecializedAdapterIN3imd5sm10014K4Tc05EpilogueILb0EEEEEvvEEEEvNT_6ParamsE": {
-      "regs": 75,
+      "regs": 76,
       "spill_ld": 0,
       "spill_st": 0,
       "stack": 0
