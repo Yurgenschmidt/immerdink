@@ -452,6 +452,42 @@ the same σ', flag and residues for every row K6 decides. So which rows K6 decid
 the summation tree and the thread count cannot be seen in the bytes, and a reader's product gets today's bits; its
 error bound is L3's.
 
+**Claim L8f (the exact sum, K6S, DESIGN §6j "Small N", N ≤ 6).** Let `v_h = X_h·2^{−d_h}`, `d_h = min(E_h − E_r, 400)`, s the
+binary64 sum of the `v_h²` (one fma each) along a tree of depth δ ≤ 2^16 + 64, `ρ4 = fl((2T − κ)²)/4`, η = 2^-34, and
+`f(t) = ⌊log4 fl(ρ4 / fl(s·t))⌋`. If `s ≠ 0`, `f(1 − η) = f(1 + η) = f` and `f ≤ 250`, then `σ' = E_r + f`. `s = 0` iff every X is 0.
+
+*Proof.*
+1. *Exact products.* X is one double (R8) and `1 ≤ |X| < 2^48` unless 0, so v_h is exact and `v_h² ∈ [2^-800, 2^96]`: no
+   underflow, s finite, and s = 0 only for a zero row. Unclamped, `v_h = D_h 2^{E_r}` (L8d: D neither overflows nor underflows).
+2. *The rule.* With `S' = S·4^γ·2^-60` (L8c step 1), `4S·4^u ≤ (2T − κ)²·2^60 ⟺ S'·4^{σ'} ≤ (2T − κ)²/4`. So
+   `σ' − E_r = ⌊log4(((2T − κ)²/4)/Q*)⌋` with `Q* = S'·4^{E_r}`, and `Q ≤ Q* ≤ Q(1 + k·2^-60)`, `Q = Σ (D_h 2^{E_r})²`.
+3. *Clamped elements* (`E_h − E_r > 400`): `|v_h|` and `|D_h 2^{E_r}|` are below `2^{48 − 400}`; k of them change the norm by less
+   than 2^-340. As `f ≤ 250` and `(2T − κ)/2 > T/2 ≥ 2^6`, `√s ≥ 2^{−251 + 6 − 1}`, so the change is below `2^-38 √s`.
+4. *Rounding.* `(1 − u)^{δ+1} Σv² ≤ s ≤ (1 + u)^{δ+1} Σv²`. η covers this, step 3, `k·2^-60`, and the roundings of `s(1 ± η)`, ρ4, and
+   the division (`cert_to_pack_small`, exact rationals), so L8c step 7 gives the floor.
+5. *The element.* a' = fma(X, 2^{f − d}, 1.5·2^52): a clamped one has `|X 2^{f − 400}| < 2^{48 + 250 − 400} < 1/2` and a' = 0 on
+   both paths; an unclamped one is L8d's. ∎
+
+**Claim L8g (the scale pass in 32 bits, K6S).** Let `w32_l = round(2^32 q_l / p_l)`, `z32 = Σ w32_l W_l mod 2^32` (signed),
+`B32 = max(Σ_{e>0} e_l p_l, Σ_{e<0} |e_l| p_l)`, `e_l = w32_l − 2^32 q_l / p_l`, `x_h = fl32(z32_h)·2^{−32 − min(E_h − E_r, 40)}`, s the sum of the
+`x_h²`, in binary32 in each of 256 threads (at most `4⌈k/1024⌉` terms) and then in binary64, `A = (B32 + 1)(⌊√k⌋ + 1)·2^-32`, and
+`η = (4⌈k/1024⌉ + 16)·2^-24`. If `s > 2^-40`, `lo = √s(1 − η) − A > 0`, `hi = √s(1 + η) + A`, and
+`⌊log4(ρ/lo²)⌋ = ⌊log4(ρ/hi²)⌋ = f` (ρ of L8c, all in binary64), then `σ' = E_r + f`.
+
+*Proof.* Let `ξ_h = X_h 2^{E_r − E_h}/P` as in L8c.
+1. *One element.* `Σ w32_l W_l = 2^32 (X/P + n) + e`, `|e| ≤ B32`, as in L8a. If z32 does not wrap, `|z32 − 2^32 X/P| ≤ B32`. If it wraps
+   (possible at N = 6, where `2^31 − 2^32 T²/P = 88 < B32`), then |z32| is the reflection of `2^32 |X|/P + |e|` at 2^31, and
+   `2^32 |X|/P ≤ 2^31`, so `| |z32| − 2^32 |X|/P | ≤ |e|` still holds. Only squares enter s.
+2. *The norm.* Up to the conversion's rounding, `| |x_h| − |ξ_h| | ≤ B32·2^-32` for `E_h − E_r ≤ 40`, and both are below 2^-41 otherwise. So
+   the two norms differ by at most `√k (B32 + 1)·2^-32 ≤ A`.
+3. *The sum.* x_h² has the conversion's error twice and one fma rounding per term; `n = 4⌈k/1024⌉ + 3` factors `1 ± 2^-24`, and then
+   L8c's binary64 tree. A square below 2^-126 loses at most 2^-149 in all of k ≤ 2^24 terms: below 2^-85 s, as s > 2^-40. So √s is
+   the norm up to a factor `1 ± η/2 (1 + 2^-7)`, and the rest of η, at least `2^-22`, covers the binary64 roundings,
+   `k·2^-60` in Q*, and those of ρ/lo² and ρ/hi² (`cert_to_pack_small`). L8c steps 5 to 7 then give the floor. ∎
+
+A row that L8g decides is decided by L8f too: its Q* is at least a relative 2^-22 away from a step, more than L8f's interval,
+and `s > 2^-40` gives `f < 250`. So which rows take the exact sum cannot be seen in the marks either.
+
 ---
 
 ## R. Realization lemmas (DESIGN §2, §3.2, §3.4–§3.6)
@@ -533,6 +569,17 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
   `0 < 257(r + 1) − q < 65536` for `q ≤ 256`, `r ≤ 254`.
 - `X = X0 + u + 256 j` computed mod 2^64 is X read as a signed word, since `|X| < 2^63`. ∎
 
+**R8 (X in one double, K6S, N ≤ 6).** Let `w_l = round(2^F q_l / p_l)` and `z = Σ w_l W_l mod 2^F`, signed. As in L8a,
+`z P / 2^F = X + ε` with ε in an exact range [lo, hi] (`to_pack_small_constants`), and z does not wrap.
+- *N ≤ 4, F = 32* (`P < 2^32`): `X0 = ⌊z P / 2^32⌋` has `X − X0 ∈ [−127, 127]` (76 at N = 4, 1 below), so
+  `X − X0 = SMod(W_0 − X0, 256)`. One 32-bit multiply-add per plane, and no residue mod 255.
+- *N = 5 (F = 52), N = 6 (F = 64)*: the top 52 bits of `z + 2^{F−1} mod 2^F` are the fraction of a double `φ ∈ [1, 2)` with
+  `(φ − 1.5) P = X + ε'`, `|ε'| < 1/2` (0.053 and 0.056: ε and, at F = 64, the 12 bits cut off, `P / 2^52`). The addend
+  `1.5·2^52 − 1.5 P` is an integer, hence exact, and `fma(φ, P, 1.5·2^52 − 1.5 P)` lies in [2^52, 2^53), where binary64 holds
+  the integers: it is `1.5·2^52 + X`.
+- *Residues of a', |a'| ≤ T < 2^24*: for odd p, `q = ⌊(a' m + 2^31) / 2^32⌋`, `m = round(2^32 / p)`, is RN(a' / p), since a' / p is
+  at least 1/(2p) from a tie and `|a'|·|m p − 2^32| < 2^31` (N ≤ 6; it fails at N = 7). Then `a' − p q = SMod(a', p)`. ∎
+
 ---
 
 ## Formalization status
@@ -573,7 +620,7 @@ Still taken as hypotheses:
   - the composition of the pack path (byte weights → reduction → SMod → sign) into a single
     "emitted byte = SMod(a', p)" statement.
 
-- **[v1.26] L8 and R7 (DESIGN §6j) are hand proofs only, not in Lean.** `params.py` checks their real-width
+- **[v1.26] L8, R7, and R8 (DESIGN §6j) are hand proofs only, not in Lean.** `params.py` checks their real-width
   instances (`cert_to_pack_fixed`, `cert_to_pack_interval`: the margin, B, D, the zero values of L8b, the four
   inequalities of L8c, the range facts of L8c step 8 and L8d), and `spec/to_pack.py` is tested against the oracle
   (`spec/test_to_pack.py`, test (15)). L8c also takes as hypotheses the IEEE properties of one rounding (relative error

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -2402,6 +2403,11 @@ int& to_pack_mark_all() {
   return v;
 }
 
+int& to_pack_small() {
+  static int v = 0;  // only the test hook changes it (which row kernel serves which N)
+  return v;
+}
+
 int& to_pack_force_tv() {
   static int v = 0;  // only the test hook changes it (K6 reads tv even where the records tg fit)
   return v;
@@ -3284,6 +3290,8 @@ struct K6Args {
   double rho, ahat;  // to_pack_doubles(N, k)
   int mark_all;      // test hook: every row to K6X
   int run, run_step; // Shift: the fastest k-bar mode's extent d, and kK6Step mod d
+  double rho4;       // K6S: (2T - kappa)^2 / 4 (to_pack_rho4), the rule in the scale of a'
+  double a32, eta32; // K6S's scale pass (L8g): (B32 + 1) (isqrt(k) + 1) 2^-32, and (4 ceil(k / 1024) + 16) 2^-24
 };
 
 enum K6Load { kK6Byte = IMD_OUTPUT_PACK_LOAD_BYTE, kK6Word = IMD_OUTPUT_PACK_LOAD_WORD,
@@ -3313,7 +3321,7 @@ static_assert(4 * (ck::kToPackKMax / kK6Step) + 8 <= ck::kToPackDepthMax, "K6's 
 // up to 4 bytes past W's last byte are read (the workspace's guard wg).
 template <int N, int Load, int Index>
 __device__ __forceinline__ void k6_load(const K6Args& a, int64_t rw, int64_t rs, int64_t rt, int64_t h0,
-                                        bool in_run, uint32_t (&w)[N], int (&E)[4]) {
+                                        bool in_run, uint32_t (&w)[N], int (&E)[4], int e_pad = 0) {
   if (Load == kK6Word || (Load == kK6Shift && in_run)) {
     int64_t o;
     int si;
@@ -3344,7 +3352,7 @@ __device__ __forceinline__ void k6_load(const K6Args& a, int64_t rw, int64_t rs,
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
       const int64_t h = h0 + e;
-      E[e] = 0;
+      E[e] = e_pad;
       if (h < a.k) {
         const int64_t o = rw + a.kw[h];
         E[e] = int{a.sA[rs + a.ks[h]]} + int{a.sB[rt + a.kt[h]]};
@@ -3488,6 +3496,167 @@ bool launch_k6_for(int n, int load, bool group, unsigned grid, const K6Args& a, 
   }
 }
 
+// K6S (DESIGN §6j "Small N"): K6 with fewer instructions, for N <= 6. The same two passes over the row:
+//   scale    x = z32 2^(-32 - d) in binary32, z32 = sum_l w32_l W_l mod 2^32 (2^32 X / P within B32), d = min(E - E_r,
+//            40); s = sum x^2, and sigma' from an interval around it (PROOFS L8g). A row this cannot decide (about
+//            1 in 10^4 on random rows) is summed again exactly: v = X 2^-d, d = min(E - E_r, 400), s = sum v^2 in
+//            binary64, sigma' = E_r + floor(log4(rho4 / s)) (L8f). A row that is undecided there goes to K6X
+//   residues a' = fma(X, 2^(sigma' - E), 1.5 2^52) from the exact X (R8), and two multiply-adds per residue
+// Which rows take the exact sum cannot be seen in the bytes or the marks: the marks are spec/to_pack.py
+// small_row's (lanes 256, group 4), the exact sum's, since a row the first interval decides is decided there too.
+constexpr int kK6FMax = 250;     // f = sigma' - E_r <= 250: a clamped element (E - E_r > 400) has |X 2^(f - 400)| < 2^-86
+constexpr int kK6DCap32 = 40;    // the scale pass: x >= 2^-72, and an element past the clamp is below 2^-41
+
+struct K6sSum {
+  double s[kThreads];
+  int f;
+};
+
+// s over the block, by the model's halving tree; threads 0 to 31 get partial values, thread 0 the sum.
+__device__ __forceinline__ double k6s_reduce(K6sSum& m, double s) {
+  const int tid = threadIdx.x, lane = tid % 32;
+  m.s[tid] = s;
+  __syncthreads();
+  for (int o = kThreads / 2; o >= 32; o /= 2) {
+    if (tid < o) m.s[tid] = __dadd_rn(m.s[tid], m.s[tid + o]);
+    __syncthreads();
+  }
+  double tot = 0.0;
+  if (tid < 32) {
+    tot = m.s[lane];
+    for (int o = 16; o > 0; o /= 2) tot = __dadd_rn(tot, __shfl_down_sync(0xffffffffu, tot, o));
+  }
+  return tot;
+}
+
+template <int N, int Load, int Index>
+__device__ __forceinline__ void k6s_body(const K6Args& a) {
+  namespace tpk = imd::kernels::to_pack;
+  constexpr int kUndecided = INT_MIN, kZero = INT_MIN + 1;
+  constexpr double kEta = 1.0 / (uint64_t{1} << 34), kMagic = 6755399441055744.0;
+  __shared__ K6sSum m;
+  const int tid = threadIdx.x;
+  const int Er = a.ts[0];
+  const bool bad = a.ts[2] != 0 || Er < ck::kToPackELo || a.ts[1] > ck::kToPackEHi || a.mark_all != 0;
+  const int r0 = Load == kK6Shift ? (4 * tid) % a.run : 0;
+  const auto next = [&](int r) {
+    if constexpr (Load == kK6Shift) return r + a.run_step >= a.run ? r + a.run_step - a.run : r + a.run_step;
+    else return r;
+  };
+  for (int64_t q = blockIdx.x; q < a.rows; q += gridDim.x) {
+    if (bad) {
+      if (tid == 0) a.tm[q] = 1;
+      continue;  // the whole block
+    }
+    const int64_t rw = a.rw[q], rs = a.rs[q], rt = a.rt[q];
+    float s32 = 0.0f;
+    int r = r0;
+    for (int64_t h0 = int64_t{4} * tid; h0 < a.k; h0 += kK6Step, r = next(r)) {
+      uint32_t w[N];
+      int E[4];
+      k6_load<N, Load, Index>(a, rw, rs, rt, h0, r + 4 <= a.run, w, E, Er);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float x = __fmul_rn(__int2float_rn(tpk::fixed32<N>(w, e)), tpk::pow2f(-32 - min(E[e] - Er, kK6DCap32)));
+        s32 = __fmaf_rn(x, x, s32);
+      }
+    }
+    double s = k6s_reduce(m, static_cast<double>(s32));
+    if (tid == 0) {  // L8g
+      int f = kUndecided;
+      if (s > tpk::pow2(-40)) {
+        const double g = __dsqrt_rn(s), lo = g * (1.0 - a.eta32) - a.a32, hi = g * (1.0 + a.eta32) + a.a32;
+        if (lo > 0.0) {
+          const int f_hi = log4_floor(__ddiv_rn(a.rho, hi * hi)), f_lo = log4_floor(__ddiv_rn(a.rho, lo * lo));
+          if (f_hi == f_lo) f = f_hi;
+        }
+      }
+      m.f = f;
+    }
+    __syncthreads();
+    if (m.f == kUndecided) {  // the exact sum
+      s = 0.0;
+      r = r0;
+      for (int64_t h0 = int64_t{4} * tid; h0 < a.k; h0 += kK6Step, r = next(r)) {
+        uint32_t w[N];
+        int E[4];
+        k6_load<N, Load, Index>(a, rw, rs, rt, h0, r + 4 <= a.run, w, E, Er);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const double v = __dmul_rn(tpk::small_x<N>(w, e), tpk::pow2(-min(E[e] - Er, ck::kToPackDCap)));
+          s = __fma_rn(v, v, s);
+        }
+      }
+      s = k6s_reduce(m, s);
+      if (tid == 0) {
+        int f = kZero;  // s = 0 iff every X = 0
+        if (s > 0.0) {
+          const int f_hi = log4_floor(__ddiv_rn(a.rho4, __dmul_rn(s, 1.0 + kEta)));
+          const int f_lo = log4_floor(__ddiv_rn(a.rho4, __dmul_rn(s, 1.0 - kEta)));
+          f = f_hi == f_lo && f_hi <= kK6FMax ? f_hi : kUndecided;
+        }
+        m.f = f;
+      }
+      __syncthreads();
+    }
+    const int f = m.f;
+    if (tid == 0) {
+      if (f == kUndecided) {
+        a.tm[q] = 1;
+      } else {
+        a.sig[q] = static_cast<int16_t>(f == kZero ? 0 : f + Er);
+        a.flag[q] = 0;
+      }
+    }
+    if (f != kUndecided) {
+      const int fw = f == kZero ? 0 : f;  // a zero row: every residue is 0 at any shift
+      const int64_t plane = a.rows * a.k_hat;
+      int8_t* dst = a.res + q * a.k_hat;
+      r = r0;
+      for (int64_t h0 = int64_t{4} * tid; h0 < a.k; h0 += kK6Step, r = next(r)) {
+        uint32_t w[N];
+        int E[4];
+        k6_load<N, Load, Index>(a, rw, rs, rt, h0, r + 4 <= a.run, w, E, Er);
+        int32_t ap[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const double p2 = tpk::pow2(fw - min(E[e] - Er, ck::kToPackDCap));
+          ap[e] = __double2loint(__fma_rn(tpk::small_x<N>(w, e), p2, kMagic));
+        }
+        tpk::small_emit<N>(ap, dst + h0, plane);
+      }
+    }
+    __syncthreads();  // m is reused by the next row
+  }
+}
+
+// K6S replaces K6 up to this N: X fits one double exactly and a' 24 bits (R8).
+constexpr int kK6SmallMaxN = imd::detail::kToPackSmallMaxModuli;
+template <int N, int Load, int Index, std::enable_if_t<Load == kK6Shift, int> = 0>
+__global__ void __launch_bounds__(kThreads, kK6MinBlocks) k6s(const K6Args a) { k6s_body<N, Load, Index>(a); }
+template <int N, int Load, int Index, std::enable_if_t<Load != kK6Shift, int> = 0>
+__global__ void __launch_bounds__(kThreads) k6s(const K6Args a) { k6s_body<N, Load, Index>(a); }
+
+template <int N = 2>
+bool launch_k6s_for(int n, int load, bool group, unsigned grid, const K6Args& a, cudaStream_t stream) {
+  if constexpr (N > kK6SmallMaxN) {
+    return false;
+  } else {
+    if (n != N) return launch_k6s_for<N + 1>(n, load, group, grid, a, stream);
+    if (load == kK6Word && group)
+      k6s<N, kK6Word, kK6Group><<<grid, kThreads, 0, stream>>>(a);
+    else if (load == kK6Word)
+      k6s<N, kK6Word, kK6Vec><<<grid, kThreads, 0, stream>>>(a);
+    else if (load == kK6Shift && group)
+      k6s<N, kK6Shift, kK6Group><<<grid, kThreads, 0, stream>>>(a);
+    else if (load == kK6Shift)
+      k6s<N, kK6Shift, kK6Vec><<<grid, kThreads, 0, stream>>>(a);
+    else
+      k6s<N, kK6Byte, kK6Vec><<<grid, kThreads, 0, stream>>>(a);
+    return true;
+  }
+}
+
 template <int Cap>
 void launch_k6p(const VecDesc& tv, int64_t rows, int64_t k_r, int64_t* out, unsigned grid,
                 const K6pArgs& a, cudaStream_t stream) {
@@ -3571,7 +3740,13 @@ imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const 
 #ifdef IMD_BUILD_TEST_HOOKS
   test_note_k6_launch(load, group);
 #endif
-  if (!launch_k6_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)) return IMD_STATUS_NOT_SUPPORTED;
+  k6a.rho4 = to_pack_rho4(r.N, r.k);
+  k6a.a32 = std::ldexp(static_cast<double>(to_pack::fixed32_bound(r.N) + 1) * (std::floor(std::sqrt(static_cast<double>(r.k))) + 1), -32);
+  k6a.eta32 = std::ldexp(static_cast<double>(4 * ((r.k + kK6Step - 1) / kK6Step) + 16), -24);
+  const bool small = to_pack_small() == 0 && r.N <= kK6SmallMaxN;
+  if (!(small ? launch_k6s_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)
+              : launch_k6_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)))
+    return IMD_STATUS_NOT_SUPPORTED;
   IMD_PROF(stream, "K6");
   K6xArgs x{};
   x.rw = tvp, x.rs = tvp + rows, x.rt = tvp + 2 * rows;
@@ -3708,6 +3883,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 26: return versions_of(k6p<kK0MaxModes>, binary, ptx);  // §6j imd_contract_to_pack: K6P
     case 27: return versions_of(k6x<imd::constants::kNMin>, binary, ptx);  // §6j: K6X (one instance per N, same module)
     case 28: return versions_of(k6<imd::constants::kNMin, kK6Word, kK6Group>, binary, ptx);  // §6j: K6 (one instance per N, load and index, same module)
+    case 29: return versions_of(k6s<imd::constants::kNMin, kK6Word, kK6Group>, binary, ptx);  // §6j "Small N": K6S (as K6)
     default: return cudaErrorInvalidValue;
   }
 }

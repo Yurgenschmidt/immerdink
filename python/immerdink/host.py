@@ -69,7 +69,8 @@ PERF_CLASS_SM90, _SM90 = 15, "sm90"
 # its rates are imd_perf_calib_t.to_pack, keys to_pack.<name>, by IMD_PERF_TO_PACK_* index)
 PERF_CLASS_TO_PACK, _TO_PACK = 16, "to_pack"
 PERF_TO_PACK_KEYS = ("k6p_launch", "k6p_row", "k6p_elem", "k6_row", "k6_p", "k6_byte", "k6_word",
-                     "k6_shift", "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked")
+                     "k6_shift", "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked",
+                     "k6_small")  # k6_small: host API 31
 _PERF_TO_PACK_CAPACITY = 16
 _PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90,
                      PERF_CLASS_TO_PACK: _TO_PACK}

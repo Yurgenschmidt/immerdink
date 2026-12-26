@@ -112,7 +112,7 @@ v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand withou
 
 v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the host query (host API 26) and the call are implemented: K6P, then K6 for the rows it can decide, then K6X for the rest. The Python front end is not yet. Marked **[v1.26]**.
 
-v1.27 (§6c.11, issue 109, host API 29) adds a predicted time table for the B200. v1.28 (§6c.12 and §6c.14, issue 23, host API 30) adds time tables made by users, and a lower bound on every predicted call time: the call's bytes at the card's peak memory rate. Marked **[v1.27]** and **[host API 30]**.
+v1.27 (§6c.11, issue 109, host API 29) adds a predicted time table for the B200. v1.28 (§6c.12 and §6c.14, issue 23, host API 30) adds time tables made by users, and a lower bound on every predicted call time: the call's bytes at the card's peak memory rate. Marked **[v1.27]** and **[host API 30]**. Host API 31 adds the rate of K6S, `imd_contract_to_pack`'s kernel for N ≤ 6 (§6c.13, §6j "Small N").
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -5147,6 +5147,10 @@ the Shift load; a heuristic for the other loads):
 - *The per-element rate a* depends on K6's load, which `imd_output_pack_layout` reports (`load`, host API 27). Byte:
   a = k6_byte. Word and Shift: a = k6_hit + (1 − h)(k6_word or k6_shift − k6_hit). Here h = min(1, l2_bytes / F) is the
   share of K6's second read of W that hits L2, and F = min(rows, R)·k·N is the W bytes of the rows in flight.
+- *Small N* **[host API 31]**. For N ≤ 6, K6S runs in K6's place (§6j "Small N"), and on the Word and Shift loads a and k6_block are
+  multiplied by N·k6_small / (k6_word or k6_shift). So from DRAM a = N·k6_small: one rate, per element and modulus. (With N 8's
+  k6_block, the single-block term alone would price an H200 tile of 672 rows at 6.8 ps per element; at N 4 it takes 4.85.) The key
+  is optional: without it, and on the Byte load, the rates are N 8's, which are too high.
 - *The row floor.* A row of 256 threads spends a fixed latency in its two passes, its reductions and its shift: about
   8 ns per row with 512 rows in flight. The p-norm joins that floor and the element term smoothly. At k = 60 the floor
   dominates (K6 136 ps per element), and above about 1000 elements it is negligible.
@@ -5159,7 +5163,7 @@ the Shift load; a heuristic for the other loads):
 per element on the 4090. Which rows are marked depends on the data (PROOFS L8e). A writer operand with a NaN or Inf
 marks every row it meets. The rate is in the calibration and documented, never added. On random data no row was marked.
 
-**Calibration.** The 13 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
+**Calibration.** The 14 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
 that is absent makes that phase an uncalibrated roofline: its bit in `uncalibrated_phases`, and `IMD_PERF_MARK_NOT_MEASURED`.
 K6 needs k6_row, k6_p and k6_block, plus k6_byte on the Byte load or k6_hit and the load's DRAM rate otherwise. So a
 card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_calib_t` is smaller than the v27 size
@@ -5175,6 +5179,7 @@ card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_ca
 | k6_block | 1.8 ns | the 32-row case |
 | k6x_launch, k6x_row | 3 µs, 1.5 ns | every case (1.2 to 1.7 ns per row measured, 2.1 at k 16380) |
 | k6x_marked | 118 ps | the mark-all case (documented only) |
+| k6_small | 4.40 ps (H200: 1.28 ps) | K6S at N 4, 5, and 6 on the 4090's Shift tile, and the H200's two Word tiles and one Shift tile (docs/NOTES-contract-to-pack.md "Small N") |
 
 `bench/to_pack_tile.cu` measures a case, and `bench/to_pack_fit.py` derives the keys from a sweep file. It prints the
 fitted and the shipped values and the fidelity of each case. The H200 (50 MB L2, 132 SMs) moves the k at which h
@@ -5187,7 +5192,10 @@ single-block term, 169 µs against 201 measured. A row's second read evidently d
 point, so no term is added, and the test allows it 15 %.
 
 **Gaps.**
-- The rates are measured at N 8 only and are not scaled with N: the per-element rates of another N are an assumption.
+- All rates but k6_small are measured at N 8 and are not scaled with N. So N 7 is priced as N 8.
+- k6_small has no measurement on the 4090's Word load (assumed as Shift), nor where the second read hits L2 (assumed to scale by
+  the same factor). On the H200 one rate misses single tiles by −20 to +20 %. N 2 and 3 use it unmeasured, and probably come out
+  too low: K6S's instructions do not fall as fast as N.
 - The Byte load's bytes are 3N per element (24 at N 8; 25 measured with ncu).
 - Word and Byte share Shift's occupancy (R).
 - K6P's per-row cost grows with k (0.55 ns at k ≤ 252, up to 1.8 ns at k 4k): under 1.5 ps per element for k ≥ 1000.
@@ -6980,6 +6988,19 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 - K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
 
+**Small N (K6S).** For N ≤ 6, K6S runs in K6's place, with the same grid, loads, and bytes. K6 is bound on Hopper by its
+integer instructions, so K6S needs fewer (sm_90, Shift load, instructions per element: N 4 129 → 82, N 5 145 → 93, N 6 160 → 104):
+- *The scale pass in 32 bits.* It needs the row's sum of squares only to a few digits: a 32-bit fixed point of X / P (one multiply-add
+  per plane instead of two) and binary32 squares, with an interval around them (PROOFS L8g). A row this cannot decide is summed
+  again exactly in the same block (L8f); one undecided there goes to K6X, as in K6.
+- *X in one double* (PROOFS R8): 32-bit words for N ≤ 4, one fma for N = 5 and 6. R7's step mod 255 goes.
+- *a' in 24 bits*: a residue takes two multiply-adds instead of four instructions.
+**[cert: cert_to_pack_small]** The model is `small_row` of `spec/to_pack.py`. The test hook `imd_test_set_to_pack_small(1)` runs K6
+at every N. §6c.13 prices K6S by one rate per element and modulus, `to_pack.k6_small` (host API 31).
+*Not used: one read of W.* Guessing σ' from a sample and writing the residues in the pass that proves it would drop the second read.
+On DF integrals of small molecules a 1/16 sample gave the right shift for only 0.3 to 0.4 of a ladder tile's rows: one element, V(ab, ab),
+often holds most of the row. A guess that is right more often (the same row's shift of an earlier call) could use it.
+
 **Workspace** (§4a): the writer plan's regions (§4a, or §6b.6 with packed operands), W last, then
 
 | Region | Bytes | Contents |
@@ -8146,3 +8167,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   fitted to the grid's 2 TB/s cap once such cases were added. With both, a two-fold split of those cases gave
   held-out median / p90 |error| 5.6-7.0 / 13.7-14.6 % (from 13.1 / 41.4 %), rate 2.5 TB/s; other calls unchanged
   (eval analysis/20261211-optimizer-study/scripts/k4_coverage.py).
+
+## Host API 31 (§6c.13, the rate of K6S; calibration format 2 with one optional key; no semantic, layout, launch, or pack-format change)
+
+- The optional calibration key `to_pack.k6_small` (`IMD_PERF_TO_PACK_K6_SMALL`, slot 13 of `imd_perf_calib_t.to_pack`; the struct does
+  not grow). Set in the RTX 4090 and H200 tables. Without it, and for N ≥ 7, every prediction is bit for bit as before.

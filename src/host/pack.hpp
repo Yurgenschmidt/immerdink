@@ -121,6 +121,7 @@ IMD_HOST_INTERNAL int32_t key_mismatch(const std::vector<int64_t>& slot,
 // MODES (X is not C by position, or repeats a label), ROW_LENGTH (the reader's k > 2^24); else
 // OK. `options` are the plan's resolved options and k its post-lowering k. imd_output_pack_layout
 // and imd_contract_to_pack use this one rule.
+constexpr int kToPackSmallMaxModuli = 6;                   // K6S runs in K6's place up to there (§6j "Small N")
 constexpr int kToPackMaxModuli = 8;                        // P < 2^64: X fits one int64 (PROOFS L8a)
 constexpr int64_t kToPackMaxRowLength = int64_t{1} << 24;  // L8c is certified up to there
 IMD_HOST_INTERNAL int32_t output_pack_reason(const imd_options_t& options, int64_t k,
@@ -132,6 +133,8 @@ IMD_HOST_INTERNAL int32_t output_pack_reason(const imd_options_t& options, int64
 // kappa = ceil(sqrt(k)), and Ahat, the smallest double >= B (isqrt(k 2^120) + 1) 2^-124 >= B sqrt(k) 2^-64
 // (B = b_num / b_den, constants.hpp kToPack). False outside those ranges, or if kappa >= T (no such plan).
 IMD_HOST_INTERNAL bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat);
+// §6j "Small N": K6S's per-call double RN((2T - kappa)^2 / 4) (spec/to_pack.py rho4); same domain.
+IMD_HOST_INTERNAL double to_pack_rho4(int N, int64_t k);
 
 // v1.26 §6j: whether K6 reads its group records tg (spec/to_pack.py k6_group_records): every
 // k-bar's W offset, sigma index and tau index fits int32. tv is the reader's K0 description (its K

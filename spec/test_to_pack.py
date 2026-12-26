@@ -416,6 +416,10 @@ def long_rows(rng):
 
 
 MUTANTS = {
+    "K6S: one end of the interval": ("if hi != lo or hi > params", "if hi > params"),
+    "K6S: kappa dropped in rho4": ("return float((2 * c.T - ceil_sqrt(k))**2) * 0.25", "return float((2 * c.T)**2) * 0.25"),
+    "K6S: E_r not added": ("return hi + Er, out", "return hi, out"),
+    "K6S: d from the row's first E": ("d = min(e - Er, DCAP)\n        assert d >= 0, \"E_r must be <= every E\"\n        v = x", "d = min(abs(E[0] - Er), DCAP)\n        v = x"),
     "W read as signed bytes": ("w * r for w, r in zip(c.w, W)", "w * (r - 256 * (r > 127)) for w, r in zip(c.w, W)"),
     "X not corrected by the residues": ("return s64(h + u + 256 * (j - 2))", "return s64(h)"),
     "X corrected modulo 256 only": ("256 * (j - 2)", "0"),

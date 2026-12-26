@@ -70,6 +70,22 @@ and "today" is K5 + `imd_pack`:
 
 Break-even: k ≈ 310; none in rows from 32 to 4096; about 13 % of the elements in marked rows. The Byte load always loses.
 
+### Small N
+
+For N ≤ 6 the kernel K6S runs in K6's place (DESIGN §6j "Small N"): the same reads and writes, about a third fewer instructions. ps per
+element of C, K6 forced by the test hook against K6S:
+
+| Card | Tile | Load | N 4 | N 5 | N 6 |
+|---|---|---|---|---|---|
+| H200, 560 W | V(ajdQ), a 16, d 978, j 42, Q 1024 | Word | 7.49 → 4.85 | 8.88 → 6.34 | 9.28 → 6.40 |
+| H200, 560 W | V(ajdQ), a 16, d 1470, j 30, Q 1024 | Word | 7.97 → 5.38 | 9.58 → 7.90 | 9.89 → 6.94 |
+| H200, 560 W | V(abcd), a 1024, b 16, c 64, d 1470 | Shift | 8.00 → 5.42 | 9.16 → 6.39 | 10.69 → 7.39 |
+| RTX 4090, 450 W | V(abcd), a 256, b 8, c 64, d 1470 | Shift | 16.35 → 16.44 | 21.01 → 21.05 | 25.58 → 25.61 |
+
+The H200 is bound by instructions there, so K6S gains 1.7 to 3.3 ps. The 4090 is bound by its memory, so it gains nothing. H200:
+means of two passes, without the pairs whose clocks differed by more than 5 %. Every pack byte was equal in every run.
+The model prices K6S by one rate, `to_pack.k6_small` (DESIGN §6c.13).
+
 **What limits each kernel** (ncu, one call each):
 
 | Kernel, case | DRAM bytes per element | DRAM % of peak | Limiter |
