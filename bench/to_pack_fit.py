@@ -33,6 +33,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEYS = ("k6p_launch", "k6p_row", "k6p_elem", "k6_row", "k6_p", "k6_byte", "k6_word", "k6_shift",
         "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked")
+SMALL = "k6_small"   # K6S per element and modulus (host API 31): set by hand, as the sweep file has N 8 only
+SMALL_MAX_N = 6      # K6S runs up to there (src/host/pack.hpp kToPackSmallMaxModuli)
 ROWS_PER_SM = 4  # K6's resident blocks per SM (src/contract.cu kK6MinBlocks), as in src/host/perf.cpp
 
 
@@ -69,8 +71,12 @@ def model_us(c, rows, k, N, load, sms, l2_bytes):
     k6p = c["k6p_launch"] + c["k6p_row"] * rows + c["k6p_elem"] * E
     h = l2_hit(rows, k, N, sms, l2_bytes)
     a = c["k6_byte"] if load == "byte" else c["k6_hit"] + (1 - h) * (c["k6_" + load] - c["k6_hit"])
+    block = c["k6_block"]
+    if N <= SMALL_MAX_N and load != "byte" and c.get(SMALL, 0) > 0:
+        small = N * c[SMALL] / c["k6_" + load]
+        a, block = a * small, block * small
     p = c["k6_p"]
-    k6 = max(rows * (c["k6_row"] ** p + (a * k) ** p) ** (1 / p), math.ceil(rows / R) * k * c["k6_block"])
+    k6 = max(rows * (c["k6_row"] ** p + (a * k) ** p) ** (1 / p), math.ceil(rows / R) * k * block)
     k6x = c["k6x_launch"] + c["k6x_row"] * rows
     return k6p / 1e3, k6 / 1e3, k6x / 1e3
 

@@ -3631,7 +3631,7 @@ __device__ __forceinline__ void k6s_body(const K6Args& a) {
 }
 
 // K6S replaces K6 up to this N: X fits one double exactly and a' 24 bits (R8).
-constexpr int kK6SmallMaxN = 6;
+constexpr int kK6SmallMaxN = imd::detail::kToPackSmallMaxModuli;
 template <int N, int Load, int Index, std::enable_if_t<Load == kK6Shift, int> = 0>
 __global__ void __launch_bounds__(kThreads, kK6MinBlocks) k6s(const K6Args a) { k6s_body<N, Load, Index>(a); }
 template <int N, int Load, int Index, std::enable_if_t<Load != kK6Shift, int> = 0>

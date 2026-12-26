@@ -121,6 +121,7 @@ IMD_HOST_INTERNAL int32_t key_mismatch(const std::vector<int64_t>& slot,
 // MODES (X is not C by position, or repeats a label), ROW_LENGTH (the reader's k > 2^24); else
 // OK. `options` are the plan's resolved options and k its post-lowering k. imd_output_pack_layout
 // and imd_contract_to_pack use this one rule.
+constexpr int kToPackSmallMaxModuli = 6;                   // K6S runs in K6's place up to there (§6j "Small N")
 constexpr int kToPackMaxModuli = 8;                        // P < 2^64: X fits one int64 (PROOFS L8a)
 constexpr int64_t kToPackMaxRowLength = int64_t{1} << 24;  // L8c is certified up to there
 IMD_HOST_INTERNAL int32_t output_pack_reason(const imd_options_t& options, int64_t k,

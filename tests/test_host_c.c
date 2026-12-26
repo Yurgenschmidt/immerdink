@@ -523,7 +523,7 @@ int main(void) {
     CHECK(offsetof(imd_perf_calib_t, kernels) == 3904 && offsetof(imd_perf_calib_t, dram_stream_bytes_per_s) == 3888 &&
           offsetof(imd_perf_calib_t, dram_gather_ratio) == 3896 && IMD_HOST_API_VERSION >= 28);
     CHECK(offsetof(imd_perf_calib_t, to_pack) == 3760 &&
-          IMD_PERF_TO_PACK_CAPACITY == 16 && IMD_PERF_TO_PACK_COUNT == 13);
+          IMD_PERF_TO_PACK_CAPACITY == 16 && IMD_PERF_TO_PACK_COUNT == 14);
     /* v30 (DESIGN §6c.12, §6c.14): 4024, kernels, cc_major, cc_minor, source at 3904..3916, library at
      * 3920, scope at 3968, l2_physical_bytes at 4016 */
     CHECK(sizeof(imd_perf_calib_t) == 4024 && offsetof(imd_perf_calib_t, source) == 3916 && offsetof(imd_perf_calib_t, l2_physical_bytes) == 4016 &&
@@ -1085,6 +1085,7 @@ int main(void) {
     CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_TO_PACK), "to_pack") == 0 &&
           strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6_SHIFT), "k6_shift") == 0 &&
           strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6X_MARKED), "k6x_marked") == 0 &&
+          strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6_SMALL), "k6_small") == 0 &&
           imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_COUNT) == NULL);
 
     /* predict: KF, the later groups' packs, K4, K5, the call term */
