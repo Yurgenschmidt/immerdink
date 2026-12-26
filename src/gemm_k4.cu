@@ -212,8 +212,9 @@ namespace {
 
 // This call's parameters for launch L of group g0: operand, plane and modulus offsets. The
 // operands' batch strides are RA's m k_hat and RB's n_hat k_hat, or (v1.7, a packed operand,
-// DESIGN §6b.4) those passed in: r k_hat (the B role of a pack reads n_hat rows of each block
-// from its start, the rows past n being the next block's or the tail).
+// DESIGN §6b.4) those passed in: r k_hat. The B role of a pack reads n_hat rows of each block
+// from its start, the rows past n being the next block's or the tail; the wgmma kernel, where one launch
+// takes all columns, reads the n rows alone and zeros past them (k4_wgmma_rows_b).
 K4Call call_of(const K4Plan& k, const Launch& L, const int8_t* RA, const int8_t* RB, uint8_t* W,
                int g0, int64_t batch_a, int64_t batch_b) {
   const int64_t plane_a = batch_a > 0 ? batch_a : k.m * k.k_hat;
