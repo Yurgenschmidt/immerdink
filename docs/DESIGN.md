@@ -7042,10 +7042,22 @@ one FMA each, out-of-range terms as +0, so the sums equal stage 1's and DIRECT's
 `tests/test_hwgemm.py` suites `own` and `k8` compare with stage 1 including zero signs). Operands are copied 16
 bytes at a time when the base is 16-byte aligned, ld and the batch stride are even and there is no λ table;
 otherwise 8 bytes at a time. An F operand of A (rows fastest) has mma rows g and g + 8 stand for rows 2g and
-2g + 1 (one 16-byte shared load); the epilogue maps them back. 254-255 registers, no spills: one 128×128 block
-or two 64×128 blocks per SM. A CPU check runs the loop's own code with each GPU thread as a fiber and
+2g + 1 (one 16-byte shared load); the epilogue maps them back. The plain loop needs 254-255 registers
+without spills: one 128×128 block or two 64×128 blocks per SM. A CPU check runs the loop's own code with each GPU thread as a fiber and
 checks every copy and shared access (immerdink-eval `analysis/20261209-k8/emu_k8.cpp`). Hook:
 `imd_test_set_hw_k8` (1 default, 0 the CUTLASS mainloop; the same bits).
+
+*The stream loop* (`IMD_K8_LOOP` 2, `IMD_K8_W64` 2, the default on all three of the own kernel's tiles). *What:* DMMA m16n8k16,
+one mma for a step's 16 values of K. Fragments are loaded two mma columns ahead of their use, copies and the barrier sit
+between single mma, and no ring offset or address is computed in the loop. *Why:* the loop above does all of a step's
+copies, loads and address arithmetic in one run, during which the FP64 unit idles. *Warps:* a warp holds 32 × 64 elements of C
+on the tiles with 128 rows and 32 × 32 on 64×128, so 128×128 and 64×128 have eight warps and 128×64 has four, with two
+blocks per SM. A C with fewer tiles than twice the SMs runs one block per SM; with four warps each of the SM's four schedulers then has one warp,
+and stands still whenever that warp waits. On an H200, 1024³ on 64×128 went from 40.6 to 47.9 TFLOPS with eight warps
+and the stream loop, the FP64 unit from 64 to 82 % busy; with two blocks per SM the gain was 1 to 5 %.
+*Partial tiles* (the last row or column of tiles, when m or n is not a multiple of the tile) run the same loop: which copies exist does not
+change along K, so each copy has a fixed count. The other places in shared memory may hold anything, since a missing row
+of A or column of B only reaches sums that are not stored. The first and last steps of K use guarded copies.
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule

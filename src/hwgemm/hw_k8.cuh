@@ -6,7 +6,7 @@
 // feeding them in 8-wide groups. On H200 (job 16879616, immerdink-eval analysis/20261209-
 // copyv2-job) this loop beat the m16n8k4 production kernel of the same tile by 3-5 % on random
 // data (mostly a higher clock under the power limit) and 5-10 % on 64x128 with small data;
-// m16n8k16 lost (short-scoreboard stalls). The loop is the prototype step5/dmma_loop.cu with
+// m16n8k16 lost there (short-scoreboard stalls); as a stream (IMD_K8_LOOP 2, below) it wins on every tile. The loop is the prototype step5/dmma_loop.cu with
 // IK = 8, ST = 3, AHEAD = 2, AF16 = 1, BF16 = 0 and the strip tile order (hw_order.cuh).
 //
 // The bits. C(i, j) = sum over h ascending of A(i, h) B(h, j), each product added by one FMA
@@ -16,7 +16,7 @@
 //
 // The loop. A "step" is 16 values of h: both operands' slices go to shared memory by cp.async
 // (a ring of 3 buffers) and are consumed in two groups of 8, one mma per group per (16 x 8) tile
-// of the warp's 32 x 64 part of C. Each operand is h-fastest ("K": X(r, h) at r ld + h) or
+// of the warp's 32 x 64 part of C (32 x 32 on 64x128 with eight warps). Each operand is h-fastest ("K": X(r, h) at r ld + h) or
 // free-index-fastest ("F": X(r, h) at r + h ld). For an F operand of A, mma rows g and g + 8
 // stand for rows 2g and 2g + 1 (one 16-byte shared load gives both); the epilogue maps them back.
 // XOR terms spread 8 or 16 consecutive lanes over different banks.
