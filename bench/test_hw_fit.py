@@ -114,7 +114,7 @@ class Fit(unittest.TestCase):
         calls = [hw_fit.Call(r, cal, LIB) for r in records(cal, 0)]
         self.assertTrue(any(c.case.startswith(hw_fit.HOLDOUT) for c in calls))
         fit = [c for c in calls if not c.case.startswith(hw_fit.HOLDOUT)]
-        self.assertEqual({c.pred.hw_tile for c in fit}, {0, 1, 2})
+        self.assertEqual({c.pred.hw_tile for c in fit}, {0, 1, 2, 3})
         # 3: both packs and the staged copy of C (DESIGN §6i.2, class hw_pack like the packs)
         self.assertEqual({len([p for p in c.pred.phases if p.cls == "hw_pack"]) for c in fit}, {0, 1, 2, 3})
         self.assertGreater(max(c.pred.hw_slabs for c in fit), 4)

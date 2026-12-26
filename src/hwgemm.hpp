@@ -27,7 +27,7 @@ struct HwView2 {
   int64_t bstride = 0;           // batch stride (any sign)
 };
 
-// Tile configurations (§6i.7). sm_90 (Sm90 16x8x4 kernel): all three; sm_80 / sm_89 (Sm80
+// Tile configurations (§6i.7). sm_90 (Sm90 16x8x4 kernel): 128x128, 64x128, 64x64, and on the own kernel 128x64; sm_80 / sm_89 (Sm80
 // 8x8x4): kHw64x64 only (correctness, not tuned). Bit-identical to each other and to DIRECT
 // without slabs (§6i.4; bench/hwgemm_bitid.cu).
 // HwTile, kHw*: host/hw_rules.hpp (shared with the host library's performance model)
@@ -52,7 +52,8 @@ struct HwGemmCall {
 bool hw_sm90_usable();
 
 // Test / benchmark hook (imd_test_set_hw_tile, imd_prof_set_hw_tile): the tile of HWGEMM plans created afterwards,
-// -1 = the rule. sm_80 / sm_89 have kHw64x64 only (another tile: INVALID_VALUE per call).
+// -1 = the rule. sm_80 / sm_89 have kHw64x64 only (another tile: INVALID_VALUE per call). kHw128x64 needs sm_90, the
+// k8 loop and a call that runs the own kernel (not fully affine, or C row-major), else INVALID_VALUE per call.
 int& hw_tile_override();
 // Test / benchmark hook (imd_test_set_hw_narrow, imd_prof_set_hw_narrow) for plans created
 // afterwards: -1 the rule (hw_narrow_rule), 0 never, 1 whenever possible (hw_narrow_cols),
@@ -78,6 +79,7 @@ struct HwOwnOperand {
   bool k_contig = true;
   int64_t bstride = 0;
   const int64_t* bat = nullptr;  // non-null: element offset of batch lambda = bat[lambda]
+  bool bat_even = false;         // bat: every offset is even (HwView::bat_even), so 16-byte copies stay aligned
   int64_t shared = 0;  // > 0: the buffer holds this many batches; lambda reads lambda % shared
 };
 struct HwOwnCall {
@@ -143,7 +145,7 @@ bool& hw_k8();
 // Step 2 routing (§6i.7, imd_test_set_hw_route): fully affine HWGEMM plans created afterwards run
 // through the own kernel when they are on the Sm90 family, C is row-major (the GEMM is not
 // transposed: the own kernel's paired C stores), their tile is 128x128 or 64x128 and k >= this
-// value (hw_route_rule). Default kHwRouteKmin (hw_rules.hpp, measured in J1); -1: never, every
+// value (hw_route_rule). Default kHwRouteDefault (hw_rules.hpp: a limit per tile); -1: never, every
 // fully affine call runs stage 1's GemmUniversal.
 int64_t& hw_route_kmin();
 

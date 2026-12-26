@@ -185,40 +185,45 @@ def test_calibrated(lib):
 
 def test_route(lib):
     """§6i.7 routing on family 90: a fully affine call runs the own kernel, and so pays the own
-    feature (hw_gemm.own x the tile flops), exactly when k >= 1024 (and the tile is 128x128 or
-    64x128). Two calibrations that differ only in hw_gemm.own: the times differ by that much
-    times the flops at k = 1024, 2048, and not at k = 1008, 512."""
+    feature (hw_gemm.own x the tile flops), exactly when k >= 128 on the 128x128 tile and
+    k >= 1024 on 64x128. Two calibrations that differ only in hw_gemm.own: the times differ by that much
+    times the flops from that k on and not below."""
     cal = calibrated(lib)
     text = cal.format()
     check("hw_gemm.own = 1e-06" in text or "hw_gemm.own = 1e-6" in text, "own key formatted")
     key = "hw_gemm.own = 1e-06" if "hw_gemm.own = 1e-06" in text else "hw_gemm.own = 1e-6"
     cal2 = host.Calibration.parse(text.replace(key, "hw_gemm.own = 3e-06"), lib)
-    m = n = 2048
-    for k, routed in ((512, False), (1008, False), (1024, True), (2048, True)):
+    sms = host.Calibration.parse(text, lib).meta["sm_count"]
+    seen = set()
+    for m, k in ((m, k) for m in (1536, 2048, 4096) for k in (64, 112, 128, 512, 1008, 1024, 2048)):
+        n = m
         t = []
         for c in (cal, cal2):
             pr = host.predict("ik,jk->ij", dict(i=m, j=n, k=k), N=8, mode="HWGEMM", regime="BURST",
                               calib=c, lib=lib)
             t.append((pr.phases[0].time_s, pr.hw_tile))
         tile = t[0][1]
-        check(tile in (0, 1), f"tile {tile} of 2048 x 2048 on family 90")
+        check(tile in (0, 1) and tile == rule_tile(m, n, 1, sms), f"tile {tile} of {m} x {n} on family 90")
+        routed = k >= (128 if tile == 0 else 1024)
+        seen.add((tile, routed))
         tm, tn = (128, 128) if tile == 0 else (64, 128)
         flop = -(-m // tm) * -(-n // tn) * 2 * tm * tn * up16(k)
         want = 2e-6 * flop * 1e-9 if routed else 0.0
         check(close(t[1][0] - t[0][0], want, 1e-6) if routed else t[1][0] == t[0][0],
               f"k {k}: own term {t[1][0] - t[0][0]}, want {want}")
+    check(len(seen) == 4, f"both tiles on both sides of their limit: {seen}")
     print("ok    route")
 
 
 def rule_tile(m, n, b, sms):
-    """DESIGN §6i.7's tile rule, from its text."""
-    cost = []
-    for tm, tn, clock, power in ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22)):
+    """DESIGN §6i.7's tile rule, from its text (a call that can run on the own kernel)."""
+    cost = {}
+    for t, tm, tn, clock, power in ((0, 128, 128, 10, 16), (1, 64, 128, 10, 18), (3, 128, 64, 10, 20), (2, 64, 64, 11, 22)):
         tiles = -(-m // tm) * -(-n // tn) * b
         x = -(-tiles // sms) * sms * tm * tn * 1024 // (m * n * b)
         y = tiles * tm * tn * 1024 // (m * n * b)
-        cost.append(x * max(2 * clock * x, power * (y + 1024)))
-    return cost.index(min(cost))
+        cost[t] = x * max(2 * clock * x, power * (y + 1024))
+    return min(cost, key=cost.get)  # a tie: the first of this order, the larger tile
 
 
 def test_tiles(lib):
@@ -236,7 +241,7 @@ def test_tiles(lib):
         return host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib).hw_tile
 
     for m, n, b, want in ((1536, 1536, 1, 1), (1024, 1024, 1, 1), (256, 256, 1, 2), (4096, 4096, 1, 0),
-                          (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 2), (1024, 1024, 16, 0),
+                          (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 3), (8192, 64, 1, 2), (1024, 1024, 16, 0),
                           (89, 85, 463, 0)):
         check(tile(m, n, b) == want, f"tile of {m} x {n} ({b}): {tile(m, n, b)}, want {want}")
     check(tile(589824, 64, spec="ik,jk->ji") == 1, "C stored by columns: the GEMM is 64 x 589824")
@@ -249,11 +254,11 @@ def test_tiles(lib):
         check(got == rule_tile(m, n, b, 132), f"tile of {m} x {n} ({b}): {got}")
     # n = 1: j is dropped, C's fastest index is i, so the lowering swaps the operands
     check(tile(704, 1, 44, k=16) == rule_tile(1, 704, 44, 132) != rule_tile(704, 1, 44, 132), "n = 1")
-    check(seen == {0, 1, 2}, f"random shapes reach every tile: {seen}")
+    check(seen == {0, 1, 2, 3}, f"random shapes reach every tile: {seen}")
     print("ok    tile rule")
 
 
-TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22))
+TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22), (128, 64, 10, 20))
 
 
 def rule_narrow(m, n, b, tile, sms):
@@ -320,7 +325,7 @@ def rule_stage(m, n, k, b, sms=132):
     Groups: multiples of 16 batches (C's 128-byte line) with G m n <= 2^22, else 16 batches with all rows
     while 16 m n <= 2^24, else 16 batches x R rows, R a multiple of 128 with 16 R n <= 2^22 (at least 128)."""
     t = rule_tile(m, n, b, sms)
-    tm, tn = ((128, 128), (64, 128), (64, 64))[t]
+    tm, tn = TILE_SHAPES[t][:2]
     d = 2 if 3 * (-(-m // tm)) * (-(-n // tn)) >= 132 else 1
     U = m * n * b
     if k * U > 80 * ((3 * 32 * d - 32) * U - 2 ** 26):

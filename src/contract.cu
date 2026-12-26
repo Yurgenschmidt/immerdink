@@ -2654,13 +2654,13 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
         pc.dst = region<double>(ws, p, x == 0 ? Region::PA : Region::PB);
         if (const imd_status_t st = hwgemm_pack(pc, stream); st != IMD_STATUS_SUCCESS) return st;
         IMD_PROF(stream, x == 0 ? "HWGEMM pack A" : "HWGEMM pack B");
-        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr, pc.b < p.b ? pc.b : 0};
+        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr, false, pc.b < p.b ? pc.b : 0};
       } else {
         // in place, from the slab's first K position; a multi-mode batch reads its per-lambda
         // offsets from the vectors
         const int64_t k_step = v.acc[x].row ? 1 : v.acc[x].ld;
         op[x] = {src + h0 * k_step, v.acc[x].ld, v.acc[x].row, v.bstride[x],
-                 v.batch_affine ? nullptr : bat, 0};
+                 v.batch_affine ? nullptr : bat, v.bat_even[x], 0};
       }
     }
     HwOwnCall oc;

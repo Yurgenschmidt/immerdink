@@ -6977,16 +6977,20 @@ not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carr
 `ptxVersion` ≥ 90), `arch::Sm80` 8×8×4 on sm_80 / sm_89 (a different kernel). One instantiation
 per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
 C^T = B^T A^T, the same K order). Tiles on sm_90: 128×128 (warp 32×64), 64×128 (warp 32×64),
-64×64 (warp 32×32), 4 stages; sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
+64×64 (warp 32×32), 4 stages; on the own kernel also 128×64 (4 warps, two blocks per SM; the k8 loop below); sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
 fixed at plan creation (reproducibility): the rule below, or the benchmark hook `imd_prof_set_hw_tile`.
 Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
 Tile rule (`hw_tile_rule`, `src/host/hw_rules.hpp`; planner and device call it through `hw_plan_tile`): the
 tile with the smallest predicted time. The card works in rounds of one tile per SM: 144 tiles on 132 SMs
 take as long as 264. With u = m·n·b, x = ⌈tiles / SMs⌉ · SMs · tm · tn / u (whole rounds) and
 y = tiles · tm · tn / u (whole tiles), the squared time is proportional to x · max(2 · clock · x, power · (y + 1)),
-with clock = 10, 10, 11 and power = 16, 18, 22 for 128×128, 64×128 and 64×64. The first arm is the
+with clock = 10, 10, 11, 10 and power = 16, 18, 22, 20 for 128×128, 64×128, 64×64 and 128×64. The first arm is the
 top clock; the second the power limit, where the clock falls: idle SMs save power, a partly empty tile
-does not. Integers only (x and y with 10 fraction bits); a tie keeps the larger tile. On 52 measured cases
+does not. Integers only (x and y with 10 fraction bits); a tie keeps the larger tile (order: 128×128, 64×128, 128×64, 64×64).
+128×64 is left out where only stage 1 can run the call (fully affine with a column-major C). It is for a C at most 64
+columns wide past a multiple of 128, which leaves half of every 128-wide tile empty and on 64×64 tiles does twice the
+shared-memory loads per flop: on an H200 a 589824 × 64 C ran 12 to 19 % faster than on 64×64 for k = 128 to 4096, and with the
+fourth tile the mean loss over 22 cases (k = 16 to 8192) fell from 4.0 to 0.3 %. On 52 measured cases
 (H100 and H200, 9 different m × n × b) the time lost against the best of the three tiles falls from 8.5 / 11.2 %
 with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 and 256 × 256. Not measured:
 cards without 132 SMs, and partly empty tiles except for one shape; below k = 512 there is hardly any data.
@@ -7045,16 +7049,15 @@ checks every copy and shared access (immerdink-eval `analysis/20261209-k8/emu_k8
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
-says so. The rule (`hw_route_rule`, `kHwRouteKmin` in hw_rules.hpp) is used by both the plan and the
+says so. The rule (`hw_route_rule`, `hw_route_kmin_of` in hw_rules.hpp) is used by both the plan and the
 host performance model, so a prediction made without a GPU charges the same kernel the call will run.
-It routes a call on the Sm90 family when the GEMM's own C is row-major, the tile is 128×128 or 64×128,
-and k ≥ 1024. A column-major C still routes: the lowering swaps A and B when C's fastest index belongs
-to A, so only an empty I or J leaves the GEMM's C column-major. Why 1024: the k8 loop issues fewer
-instructions, so under the 560 W power cap the card holds a higher clock. Per clock, though, it is
-2-6 % slower than stage 1 on these shapes. Measured in one process against stage 1 on H200 and H100
-(immerdink-eval `analysis/20261209-j1`): k ≥ 1536 gained on both cards (+0.9 to +3.6 %), k = 700-800
-lost (-0.6 to -4.2 %). k = 128 was even on H200 and +1 to +4 % on H100, so it is left out until both
-cards gain. Every routed result equals the unrouted one bit for bit. Hooks: `imd_test_set_hw_route`
+It routes a call on the Sm90 family when the GEMM's own C is row-major and k ≥ 128 on the 128×128 tile or k ≥ 1024
+on 64×128; on 128×64 always, since stage 1 does not have that tile. A column-major C still routes: the lowering swaps
+A and B when C's fastest index belongs to A, so only an empty I or J leaves the GEMM's C column-major. Why a limit
+per tile: 128×128 runs the stream loop, 64×128 the plain one. On an H200, stream against stage 1 (immerdink-eval
+`analysis/20261224-native-fp64/k8-loop`): k = 128 to 512 gained 4 to 9 %, k = 700 0 to 1 %, k = 16 to 64 lost 1 to 2 %, where
+a tile's fixed work decides. The plain loop gained 0.9 to 3.6 % for k ≥ 1536 on H100 and H200 (`analysis/20261209-j1`) and
+lost 3 % at k = 800. Every routed result equals the unrouted one bit for bit. Hooks: `imd_test_set_hw_route`
 (-1 the default, -2 off, else a kmin) and `imd_test_set_hw_own` (every HWGEMM call through here).
 The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
 when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles

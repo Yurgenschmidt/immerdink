@@ -14,8 +14,8 @@ template <int TM, int TN, int WM, int WN, class LA, class LB>
 using O = imd::kernels::HwOwn<cutlass::arch::Sm90, cutlass::gemm::GemmShape<TM, TN, 16>,
                               cutlass::gemm::GemmShape<WM, WN, 16>,
                               cutlass::gemm::GemmShape<16, 8, 4>, 4, LA, LB>;
-template <int TM, bool AK, bool BK>
-using K8 = imd::kernels::HwK8<TM, AK, BK>;
+template <int TM, bool AK, bool BK, int TN = 128>
+using K8 = imd::kernels::HwK8<TM, TN, AK, BK>;
 template <int TM, int TN, int WM, int WN>
 imd_status_t run_tile(const HwOwnCall& c, cudaStream_t s) {
   if constexpr (TN == 128) {
@@ -28,6 +28,12 @@ imd_status_t run_tile(const HwOwnCall& c, cudaStream_t s) {
   if (c.A.k_contig)
     return c.B.k_contig ? O<TM, TN, WM, WN, RM, CM>::launch(c, s) : O<TM, TN, WM, WN, RM, RM>::launch(c, s);
   return c.B.k_contig ? O<TM, TN, WM, WN, CM, CM>::launch(c, s) : O<TM, TN, WM, WN, CM, RM>::launch(c, s);
+}
+imd_status_t run_128x64(const HwOwnCall& c, cudaStream_t s) {  // the k8 loop only (hw_rules.hpp kHw128x64)
+  if (!hw_k8()) return IMD_STATUS_INVALID_VALUE;
+  if (c.A.k_contig)
+    return c.B.k_contig ? K8<128, true, true, 64>::launch(c, s) : K8<128, true, false, 64>::launch(c, s);
+  return c.B.k_contig ? K8<128, false, true, 64>::launch(c, s) : K8<128, false, false, 64>::launch(c, s);
 }
 }  // namespace
 
@@ -56,6 +62,7 @@ imd_status_t hw_own_sm90_run(const HwOwnCall& c, cudaStream_t stream) {
     case kHw128x128: return run_tile<128, 128, 32, 64>(c, stream);
     case kHw64x128: return run_tile<64, 128, 32, 64>(c, stream);
     case kHw64x64: return run_tile<64, 64, 32, 32>(c, stream);
+    case kHw128x64: return run_128x64(c, stream);
     default: return IMD_STATUS_INVALID_VALUE;
   }
 }
