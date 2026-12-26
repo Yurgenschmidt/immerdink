@@ -226,6 +226,40 @@ class Decisions(unittest.TestCase):
         self.assertEqual(v["verdict"], "PASS")
 
 
+class Prediction(unittest.TestCase):
+    """Issue 109: a measurement against its frozen interval."""
+    DEC = {"id": "p", "kind": "prediction", "requires": ["k"], "exp": "k", "file": "c.jsonl", "field": "frac_of_16384",
+           "aggregate": "median", "lo": 0.95, "central": 1.0, "hi": 1.05, "source": "PREDICTIONS.md ceil.tc 1-SM M128 N256",
+           "where": {"variant": "tc05_peak:256"}, "require_exact": True}
+
+    def rec(self, v, exact=True, variant="tc05_peak:256", **kw):
+        return {"variant": variant, "frac_of_16384": v, "exact": exact, "status": "ok", **kw}
+
+    def test_inside_outside(self):
+        v = dc.evaluate(self.DEC, FakeCtx([self.rec(0.98), self.rec(0.99), self.rec(0.5, variant="other")]))
+        self.assertEqual(v["verdict"], "INSIDE", v)
+        v = dc.evaluate(self.DEC, FakeCtx([self.rec(0.66)]))
+        self.assertEqual((v["verdict"], v["details"]["side"]), ("OUTSIDE", "below"))
+        self.assertAlmostEqual(v["details"]["from_central_pct"], -34.0)
+
+    def test_not_exact_or_noisy_is_inconclusive(self):
+        self.assertEqual(dc.evaluate(self.DEC, FakeCtx([self.rec(1.0, exact=False)]))["verdict"], "INCONCLUSIVE")
+        d = {**self.DEC, "require_exact": False, "max_spread_pct": 2.0}
+        self.assertEqual(dc.evaluate(d, FakeCtx([self.rec(1.0, exact=False, spread_pct=5.0)]))["verdict"], "INCONCLUSIVE")
+        self.assertEqual(dc.evaluate(d, FakeCtx([self.rec(1.0, exact=False, spread_pct=1.0)]))["verdict"], "INSIDE")
+        self.assertEqual(dc.evaluate(self.DEC, FakeCtx([]))["verdict"], "INCONCLUSIVE")
+
+    def test_lint(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "d.toml")
+            with open(p, "w") as f:
+                f.write('[[decision]]\nid = "p"\nkind = "prediction"\nrequires = ["k"]\nexp = "k"\nfile = "c.jsonl"\n'
+                        'field = "x"\naggregate = "median"\nlo = 1.0\ncentral = 0.5\nhi = 2.0\nsource = "s"\n')
+            errs = [str(f) for f in dc.lint(p, {"k": {"id": "k"}}) if f.level == "error"]
+            self.assertTrue(any("lo <= central <= hi" in e for e in errs), errs)
+
+
 def cmp_rec(case, method, tf, N=14, err=1e-16, spread=1.0, **kw):
     r = {"case": case, "method": method, "N": N, "variant": "", "tflops_eq": tf, "median_s": 1.0 / tf, "spread_pct": spread,
          "max_normerr": err, "nonfinite": 0, "status": "ok", "m": 8, "n": 8, "k": 8, "b": 1}

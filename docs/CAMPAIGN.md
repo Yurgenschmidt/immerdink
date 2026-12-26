@@ -66,6 +66,11 @@ Five kinds, each a pure function of the records (`decisions.py`):
   spread is the *robust* one, the noise of the median (half the width of its interval); the bench's range spread is dominated by
   one outlier (8 to 12 % on a quiet RTX 4090 in the rehearsal) and would hide a 10 % slowdown. Without repetitions the range spread is used, which is
   more lenient.
+- `prediction` (issue 109, the B200 run): a measurement against the interval written down before the run (the analysis notes'
+  PREDICTIONS.md; `source` names the row). INSIDE or OUTSIDE (with the side and the distance from the central value);
+  INCONCLUSIVE without a usable value, when a record is not exact and `require_exact` is set, or when a spread is above
+  `max_spread_pct`. The interval is never rescaled inside the verdict; rescaling to the measured clock and bandwidths is a
+  separate, reported step.
 
 New kinds are added as functions in `decisions.py`
 and described in `REQUIRED` / `OPTIONAL`; the lint rejects any parameter it does not know.
@@ -98,6 +103,32 @@ reserve (6 min); P1 and P2 need the manifest's margin on top. **Copy-back:** aft
 (Slurm warns 5 minutes before the wall limit), on SIGTERM and at the end; DONE.json goes last inside an experiment folder and COMPLETE.json
 last of all, so a copy cut short never looks finished. **Clocks:** a cluster job cannot lock GPU clocks (no root), so each
 experiment records them before and after, and comparisons are paired.
+
+**Preflight and health (issue 109).** Two optional `[campaign]` keys protect a run on a GPU nobody has used before (the
+first B200 session). A *capability* is a name for something this session can be trusted with:
+
+| capability | granted when |
+|---|---|
+| `gpu` | a CUDA context opens |
+| `sm100` | the device is compute capability 10.0 |
+| `tcgen05` | `sm100` on a real device without MIG |
+| `exclusive` | no other process is on the GPU and MIG is off |
+| `clean` | no uncorrected ECC errors or pending page retirement |
+| `counters` | ncu may read performance counters |
+| `numpy` | python3 has numpy (the Python GPU tests need it) |
+| `baselines` | cuBLAS, cuBLASLt and cuTENSOR load on the host (the run kit's `bench-base` build) |
+
+- `preflight_argv` runs `bench/campaign/preflight.py` at every start and resume, before any experiment. Its
+  `preflight.json` lists the capabilities granted. An experiment with `requires = [...]` runs only if every capability it
+  names is granted; otherwise it is skipped with the missing ones named in COMPLETE.json. A GPU that cannot open a context
+  stops the run (exit 5).
+- `health_argv` is a known-answer command. After any experiment fails or times out (its process group is killed), the
+  runner checks that nvidia-smi still answers and that this command exits 0 within `health_timeout_min` (default 2).
+  The record goes to `health/<n>.json`. If the check fails, later experiments marked `timing = true` are skipped. If
+  nvidia-smi stops answering, every later experiment is skipped.
+
+Rehearsal on another GPU: `IMD_KIT_SPOOF_CC=10.0` grants `sm100`, never `tcgen05`, so a B200 manifest's non-tcgen05
+rows run and its tcgen05 rows are skipped visibly. Combine it with `CAMPAIGN_GPU_NAME` for the class.
 
 ### Verdicts and INVALID
 
@@ -149,6 +180,50 @@ GEMMs (sm80, and on an sm_90a build the Hopper wgmma + TMA kernels) with the sam
 and `--out-type i8` stores 8-bit results, as K4 does. `bench/campaign/required_rate.py` prints the K4 rate parity needs (from the issue-11 folders or any run),
 `probe_profilers.py` records which of nsys, ncu, compute-sanitizer, cuobjdump, nvdisasm really work on a node, and `profile_report.py` turns an nsys profile folder into
 "INT8 GEMM / conversion / other" shares and INT8 launches per call. The architecture gate (G2) covers the ceiling program too (Hopper build: IGMMA and TMA instructions present, no spills).
+
+## Run kit for a rented GPU (issue 109)
+
+A *run kit* is a tarball of prebuilt binaries for one pinned commit, made so that a rented machine (the first B200 run will
+not be on our cluster) only executes: nothing is compiled there. `tools/build_kit.sh [out-dir]` builds it on a machine
+with the toolkit; CPU only. It refuses a tree with uncommitted changes, so the kit always names one commit.
+
+What is inside, and why:
+
+- `src/`: the commit's tracked files, for the campaign runner, preflight, the analysis and the Python test scripts.
+- `builds/<name>/`: one directory per build of the matrix. The default build and the tcgen05 build are both there, so bit
+  identity is checked on the very binary that is timed. A build with sm_89 code and its PTX only, no sm_100 code, is
+  there too: it is the code B200 users run today, compiled at load time by the driver (the *JIT path*). The launch-bound
+  `-D` builds of Step 3 complete the matrix.
+- `kit.json`: the commit, the toolkit, the minimum driver, and the paths the kit was built at. `SHA256SUMS` covers every
+  file; a `.sha256` of the tarball sits beside it.
+
+The host needs only the NVIDIA driver, nvidia-smi, bash and python3. Three things make that true, and the first
+rehearsal kit (2026-12-11) failed all three, which is why each is now checked:
+
+- **glibc.** The kit is compiled against an old C library (a glibc 2.28 "sysroot" in the conda env `immerdink-kit`), so
+  it runs on any Linux with glibc 2.28 or newer. Built in the ordinary env, it needed glibc 2.38, which a common
+  Ubuntu 22.04 image does not have.
+- **Shared libraries.** The CUDA runtime, libstdc++ and libgcc_s come with the kit in `lib/`, and every binary finds them
+  (and its own build's libraries) through paths relative to itself (`$ORIGIN` RPATHs), not through the build machine's
+  paths. The vendor baselines (cuBLAS, cuTENSOR, GEMMul8) are compiled out of every bench build except `bench-base`
+  (`IMMERDINK_BENCH_BASELINES=OFF`), so the main binaries start without them. `tools/kit_deps.py` checks every binary
+  before the tarball is written and fails the build if one needs a library that is neither in the kit nor in the host
+  list (libc, libm, libdl, librt, libpthread, ld-linux, libcuda, libnvidia-ml).
+- **Driver.** The kit's CUDA runtime needs a driver of the same CUDA major version (within a major version, minor-version
+  compatibility applies). `preflight.py --kit DIR` stops the run if the driver or the host glibc is too old.
+There is usually no CMake there, so ctest cannot run the tests. Each test build therefore carries `tests.json`, ctest's own
+description of its tests (`ctest --show-only=json-v1`). `bench/campaign/kit_tests.py` runs it with the build-time paths
+rewritten to where the kit was unpacked:
+
+    python3 bench/campaign/kit_tests.py --kit DIR --build tests-default --gpu-only --out tests.jsonl \
+        --env IMD_ALLOW_NO_TCGEN05=1
+
+Each test runs in its own process group under its ctest timeout. A test that would need the build machine's CMake or
+compiler is recorded as skipped with that reason. `--gpu-only` drops the CPU-only tests (the `cpu_only` list of
+`tools/test.sh`), which already passed on the build machine for the same commit.
+
+`KIT_REHEARSAL=1` adds sm_89 code to every build, so the same kit can be rehearsed end to end on the RTX 4090 (gate G-K3).
+There, preflight refuses tcgen05 and every tcgen05 row is skipped with its reason.
 
 ## Environments
 
