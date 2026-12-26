@@ -1098,9 +1098,10 @@ def suite_pieces(lib, cuda, verbose):
 def suite_wgmma(lib, cuda, verbose):
     """Packed operands through the Hopper (wgmma) K4, forced as IMD_TEST_K4=wgmma does. Every output bit is compared
     with the oracle (run_packed_case), which cannot show which K4 ran: the launch counters do. A pack holds its r rows
-    and one tail at the end of the last plane, so a pack in the GEMM's B role has planes of n rows, where the GEMM reads
-    n rounded up to 16: if n is not a multiple of 16 those planes overlap and the backend must leave every launch to the
-    mma.sync K4 (host/k4_wgmma.hpp, k4_wgmma_illegal). Nothing else in these cases is declined."""
+    and one tail at the end of the last plane, so a pack in the GEMM's B role has planes of n rows, where the GEMM's
+    columns are n rounded up to 16. The backend then reads n rows and has zeros for the rest (host/k4_wgmma.hpp,
+    k4_wgmma_rows_b): every launch must be served, n a multiple of 16 or not (17 is 15 rows short of 32). The last
+    cases split the launches over K, batches, and columns, so a launch also starts inside a plane."""
     if not lib.has_test_hooks:
         raise Fail("wgmma: the library has no test hooks")
     cc = []
@@ -1110,10 +1111,10 @@ def suite_wgmma(lib, cuda, verbose):
         cc.append(v.value)
     hopper = cc == [9, 0]      # a build for sm_90 without the backend fails here, as it should
     prev = lib.lib.imd_test_get_k4_backend()
-    rng, kinds, total = random.Random(1706), set(), [0, 0]
+    rng, kinds, total = random.Random(1706), set(), [0]
     try:
         lib.set_k4_backend(1)
-        for n, N, c_jfast, which, dropped in itertools.product((32, 20), (8, 14), (True, False), ("A", "B", "AB"),
+        for n, N, c_jfast, which, dropped in itertools.product((32, 20, 17), (8, 14), (True, False), ("A", "B", "AB"),
                                                                (False, True)):
             # c_jfast False swaps the roles; the caller's extents are exchanged, so the GEMM is always 20 x n
             rows, cols = (20, n) if c_jfast else (n, 20)
@@ -1128,20 +1129,29 @@ def suite_wgmma(lib, cuda, verbose):
                             tc.gen(rng, (rows, cols), "uniform"), 1.0, 0.5, N, 0, "RN", o.EMULATE, which, "desc_for", rng,
                             verbose, drop=which if dropped else "")
             served, declined = lib.k4_wgmma_counts(reset=True)
-            legal = n % 16 == 0 or not in_b
-            ok = (served, declined) == (0, 0) if not hopper else served > 0 and declined == 0 if legal else \
-                served == 0 and declined > 0
-            if not ok:
-                raise Fail(f"{name}: sm_{cc[0]}{cc[1]}, the wgmma K4 served {served} and declined {declined} launches "
-                           f"({'legal' if legal else 'overlapping B planes'})")
-            kinds.add((legal, bool(view.swapped)))
+            if declined or (served > 0) != hopper:
+                raise Fail(f"{name}: sm_{cc[0]}{cc[1]}, the wgmma K4 served {served} and declined {declined} launches")
+            kinds.add((n % 16 != 0 and in_b, bool(view.swapped)))
             total[0] += served
-            total[1] += declined
+        for n, b in ((270, 1), (257, 2)):    # 272 columns in launches of 256 and 16, batches in parts of 2, K in parts of 64
+            Ad = o.Desc([5, 130, b], [b * 130, b, 1], [1, 3, 4])
+            Bd = o.Desc([n, 130, b], [b * 130, b, 1], [2, 3, 4])
+            Cd = o.Desc([5, n, b], [b * n, b, 1], [1, 2, 4])
+            lib.set_limits(64, 2, 1)
+            lib.k4_wgmma_counts(reset=True)
+            run_packed_case(lib, cuda, f"wgmma splits n={n} b={b}", Ad, Bd, Cd, tc.gen(rng, (5, 130, b), "phi"),
+                            tc.gen(rng, (n, 130, b), "phi"), tc.gen(rng, (5, n, b), "uniform"), 1.0, 0.5, 8, 0, "RN",
+                            o.EMULATE, "AB", "desc_for", rng, verbose, full=False)
+            served, declined = lib.k4_wgmma_counts(reset=True)
+            if declined or (served > 0) != hopper:
+                raise Fail(f"wgmma splits n={n}: served {served}, declined {declined}")
+            total[0] += served
     finally:
+        lib.set_limits(0, 0, 0)
         lib.set_k4_backend(prev)
     if len(kinds) != 4:
         raise Fail(f"wgmma: cases reached {kinds}")
-    print(f"wgmma K4 on sm_{cc[0]}{cc[1]}: {total[0]} launches served, {total[1]} declined")
+    print(f"wgmma K4 on sm_{cc[0]}{cc[1]}: {total[0]} launches served, none declined")
 
 
 def suite_api(lib, cuda, verbose):

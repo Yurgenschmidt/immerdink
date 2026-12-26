@@ -324,7 +324,8 @@ Rung 1 timed m = n = k in {4096, 8192} only. Nothing below is measured, so the d
 
 * global base address of A, B 16-byte aligned (the plan's alignment contract A = 16 / 64 makes `k0` offsets, row strides and the workspace plane offsets multiples of 16; checked per launch anyway, the pointers are caller / workspace pointers), W base and plane stride multiples of 16;
 * strides multiples of 16 bytes and < 2^40 (k_hat, batch strides of A and B), dims <= 2^32, m / nc / kc <= INT32_MAX, batch part <= 65535 (the existing split), tile count < 2^31;
-* the operand batch planes must not overlap (`batch_a >= m * k_hat`, `batch_b >= n_hat * k_hat`): an operand whose batch stride is smaller than the plane it is read with (a packed operand viewed through shorter blocks) is a legal strided view for the mma.sync K4 but not one I can show every driver's encoder accepts, so mma.sync serves it;
+* the operand batch planes must not overlap (`batch_a >= m * k_hat`, `batch_b >= n_hat * k_hat`): an operand whose batch stride is smaller than the plane it is read with is a legal strided view for the mma.sync K4 but not one I can show every driver's encoder accepts, so mma.sync serves it. One case is served: a packed B (next item);
+* a packed B has its own n rows a plane (DESIGN §6b.4), and the GEMM has n_hat = n rounded up to 16 columns. Its descriptor covers `min(nc, n)` rows (`k4_wgmma_rows_b`), so its planes do not overlap; the rows n..n_hat - 1 of the last tile are out of bounds, and the TMA unit fills them with zeros. It is the descriptor of an A with m = n rows. Tiles, epilogue, and grid keep n_hat. The padding columns of W then hold zeros (mma.sync puts products of the next plane's rows there); K5 and K6 never use them, so C and every pack written from W are the same bit for bit. Whole rows only, and at most 15 missing;
 * `kc <= k_hat` and `kc`, `nc`, `k_hat`, `n_hat` multiples of 16, W plane >= m * n-hat.
 
 TMA descriptors are encoded on the host per launch (a few microseconds) and passed by value as kernel parameters, so a launch is capture-safe exactly like the mma.sync one (no host callback, no allocation); the persistent-grid cluster count is queried once at plan creation (`hw_info.max_active_clusters`).
@@ -340,7 +341,7 @@ The same `K4Launch` drives both backends, so the backend sees exactly what the m
 3. If the Hopper launch itself errors, the call fails with the library's CUDA_ERROR status (no silent retry: a failed launch may already have queued earlier launches of the group).
 4. There is no run-time (device-side) selection and no data-dependent choice.
 
-The counters are process-wide atomics read through the hooks; tests and benchmark records show them (`k4_wgmma_served` / `_declined`, `k4b_run`), so a forced wgmma run that served nothing cannot pass for a wgmma run. **A packed B** (`batch_b = n * k_hat` with `n < n_hat`, the packed operand viewed through shorter blocks) is always declined as overlapping planes: correct, served by mma.sync, a performance matter only (relevant to ehrenfest's packed path; lifting it needs a TMA-legal view of such an operand, a later item).
+The counters are process-wide atomics read through the hooks; tests and benchmark records show them (`k4_wgmma_served` / `_declined`, `k4b_run`), so a forced wgmma run that served nothing cannot pass for a wgmma run. **A packed B** (`batch_b = n * k_hat` with `n < n_hat`) is served through a descriptor of n rows ("TMA alignment and every legality rule" above); until 2026-12-25 it was always declined as overlapping planes. The tcgen05 backend (host/k4_tc05.hpp) still declines it.
 
 ### Why it is bit-identical
 
