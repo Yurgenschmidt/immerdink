@@ -258,6 +258,13 @@ IMD_API int imd_test_set_to_pack_vectors(int on) {
   return 0;
 }
 
+// §6j "Small N": which row kernel runs: 0 the rule (K6S for N <= 6), 1 K6 at every N.
+IMD_API int imd_test_set_to_pack_small(int mode) {
+  if (mode != 0 && mode != 1) return 1;
+  imd::detail::to_pack_small() = mode;
+  return 0;
+}
+
 // v1.26 §6j: K6 launches since the last reset, int64[6]: [load: Byte, Word, Shift][index: tv, tg].
 IMD_API int imd_test_k6_launch_counts(int reset, int64_t* out) {
   if (out == nullptr) return 1;

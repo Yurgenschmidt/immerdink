@@ -1531,6 +1531,121 @@ def to_pack_constants(N):
             "margin": Fraction(2**63) - Fraction(T * T << 64, P), "D": -((-BP.numerator) // BP.denominator)}
 
 
+TO_PACK_SMALL_N_MAX = 6              # §6j "Small N": K6S (one read of W, X exact in one double) for N <= 6
+TO_PACK_SMALL_ETA = Fraction(1, 2**34)     # its relative slack around s
+TO_PACK_SMALL_F_MAX = 250            # f = sigma' - E_r it decides
+TO_PACK_SMALL_DCAP32 = 40            # its 32-bit scale pass: d = min(E - E_r, 40)
+
+
+def to_pack_small_b32(N):
+    """§6j "Small N", the 32-bit scale pass (L8g): B32 = max over the sign of sum_l |w32_l p_l - 2^32 q_l|, w32_l =
+    round(2^32 q_l / p_l): at least the error of z32 against 2^32 X / P."""
+    c = constants(N)
+    e = [(2 * (q << 32) + p) // (2 * p) * p - (q << 32) for q, p in zip(c["q"], c["moduli"])]
+    return max(sum(x for x in e if x > 0), sum(-x for x in e if x < 0))
+
+
+def to_pack_small_constants(N):
+    """§6j "Small N" (N = 2..6): the fraction bits F of z (32 for N <= 4, 52 for N = 5, 64 for N = 6),
+    w_l = round(2^F q_l / p_l), and lo <= z P / 2^F - X <= hi, the exact range of its error in X's units over all residues."""
+    if not (N_MIN <= N <= TO_PACK_SMALL_N_MAX):
+        raise ValueError(f"N={N}: K6S's X is exact in one double for N = {N_MIN}..{TO_PACK_SMALL_N_MAX}")
+    c = constants(N)
+    F = 32 if N <= 4 else 52 if N == 5 else 64
+    w = [(2 * (q << F) + p) // (2 * p) for q, p in zip(c["q"], c["moduli"])]
+    e = [(Fraction(wl) - Fraction(q << F, p)) * (p - 1) for wl, q, p in zip(w, c["q"], c["moduli"])]
+    s = Fraction(c["P"], 2**F)
+    return {"N": N, "P": c["P"], "T": c["T"], "moduli": c["moduli"], "F": F, "w": w,
+            "lo": s * sum(x for x in e if x < 0), "hi": s * sum(x for x in e if x > 0)}
+
+
+def to_pack_small_decode(W, tc):
+    """R8: X from the residues, as K6S computes it (N <= 4 in 32-bit words; N = 5, 6 through one fma, here exactly)."""
+    N, P, F = tc["N"], tc["P"], tc["F"]
+    z = sum(wl * x for wl, x in zip(tc["w"], W))
+    if N <= 4:
+        z &= 2**32 - 1
+        x0 = ((z * P) >> 32) - (P if z >> 31 else 0)
+        d = (W[0] - x0) & 255
+        return x0 + (d - 256 if d > 127 else d)
+    f = 1 + Fraction(((z + 2**(F - 1)) & (2**F - 1)) >> (F - 52), 2**52)   # a binary64 number in [1, 2)
+    y = f * P + (Fraction(3 * 2**51) - Fraction(3 * P, 2))                  # rounded once, in [2^52, 2^53): to an integer
+    r = y.numerator // y.denominator
+    t = y - r
+    return r + (t > Fraction(1, 2) or (t == Fraction(1, 2) and r & 1)) - 3 * 2**51
+
+
+@check("§6j small N: exact X, two-instruction residues, the one-sum interval (PROOFS R8, L8f; spec/to_pack.py)")
+def cert_to_pack_small():
+    """For N = 2..6. X (R8): the sum z does not wrap (2^F T^2 / P plus its error < 2^(F-1)). N <= 4: X - floor(z P / 2^F)
+    lies in [-127, 127], so W_0 = X mod 256 gives it. N = 5, 6: the error of f P, truncation to 52 bits included, is below
+    1/2, the fma's addend 1.5 2^52 - 1.5 P is an integer (exact), and its result lies in [2^52, 2^53), so it rounds to
+    1.5 2^52 + X. The decode is checked on 3000 random X, the extremes, and 0. Residues: T |m p - 2^32| < 2^31 for
+    m = round(2^32 / p), l >= 1, so floor((a' m + 2^31) / 2^32) = RN(a' / p) (p odd: a' / p is at least 1 / (2p) from a tie).
+    Interval (L8f): eta = 2^-34 covers the sum's roundings at depth 2^16 + 64, the rounding of S (k 2^-60), the clamped
+    elements (2^-38 of the norm) and the divisions; 2^-37 does not. f <= 250 keeps a clamped element's a' at 0.
+    The 32-bit pass (L8g): ||z32| - 2^32 |X| / P| <= B32 on the extremes (where z32 wraps at N = 6) and random X, and its
+    eta covers its roundings for every k <= 2^24. N = 7: T |m p - 2^32| >= 2^31, refused."""
+    rng, out = random.Random(8), []
+    for N in range(N_MIN, TO_PACK_SMALL_N_MAX + 1):
+        tc = to_pack_small_constants(N)
+        P, T, F, ps = tc["P"], tc["T"], tc["F"], tc["moduli"]
+        err = max(-tc["lo"], tc["hi"])
+        need(T * T + err < Fraction(P, 2) - 1, f"N={N}: z wraps")
+        need(P < 2**48 and T < 2**24 and 2 * T > 180, f"N={N}: sizes")
+        if N <= 4:
+            need(P < 2**32 and T * T + err + 1 < 2**31, f"N={N}: 32-bit words")
+            # X - floor(X + eps), eps in [lo, hi]
+            need(-math.floor(tc["lo"]) <= 127 and math.floor(tc["hi"]) <= 127, f"N={N}: |X - X0| <= 127")
+            out.append(f"N={N} |X - X0| <= {max(-math.floor(tc['lo']), math.floor(tc['hi']))}")
+        else:
+            trunc = Fraction(P, 2**52) if F > 52 else 0
+            need(max(trunc - tc["lo"], tc["hi"]) < Fraction(1, 2), f"N={N}: X rounds wrongly")
+            need(3 * P % 2 == 0 and 2 * (T * T + 1) < 2**51 and 3 * 2**51 - 3 * P // 2 > 0, f"N={N}: fma exact range")
+            need(float(3 * 2**51 - 3 * P // 2) == 3 * 2**51 - 3 * P // 2 and float(P) == P, f"N={N}: constants exact")
+            out.append(f"N={N} error {float(max(trunc - tc['lo'], tc['hi'])):.3f} < 1/2")
+        for X in [0, 1, -1, T * T, -T * T, T * T - 1, 1 - T * T] + [rng.randint(-T * T, T * T) for _ in range(3000)]:
+            need(to_pack_small_decode([X % p for p in ps], tc) == X, f"N={N}: decode at {X}")
+    T6, T7 = constants(6)["T"], constants(7)["T"]
+    ms = [((2**33 // p) + 1) >> 1 for p in REAL_MODULI[:7]]
+    for p, m in list(zip(REAL_MODULI, ms))[1:6]:
+        need(p % 2 == 1 and T6 * abs(m * p - 2**32) < 2**31, f"p={p}: the residue multiply")
+        for a in [0, 1, -1, T6, -T6] + [p * rng.randint(-(T6 // p), T6 // p) + s * (p // 2) + t for s in (1, -1) for t in (0, 1, -1)
+                                        for _ in range(200)]:
+            if abs(a) <= T6:
+                u = a - p * ((a * m + 2**31) >> 32)
+                need(-(p // 2) <= u <= p // 2, f"p={p}: SMod at {a}")
+    need(any(T7 * abs(m * p - 2**32) >= 2**31 for p, m in list(zip(REAL_MODULI, ms))[1:7]), "N = 7 fits the residue multiply")
+
+    def slack(eta):
+        n, ck, cl = TO_PACK_DEPTH_MAX + 1, Fraction(TO_PACK_K_MAX, 2**60), Fraction(1, 2**38)
+        a = 1 / _gamma_dn(n)
+        up = (1 + eta) * _gamma_dn(1) - _gamma_up(2) * (1 + ck) * (a + 2 * cl * a + cl * cl)
+        dn = _gamma_dn(2) * (_gamma_dn(n) - 2 * cl) - (1 - eta) * _gamma_up(1)
+        return up, dn
+    need(min(slack(TO_PACK_SMALL_ETA)) > 0 and min(slack(Fraction(1, 2**37))) <= 0, "eta = 2^-34, and 2^-37 fails")
+    fm = TO_PACK_SMALL_F_MAX
+    need(48 + fm - TO_PACK_DCAP < -1 and 48 + 12 - TO_PACK_DCAP <= -38 - (fm + 1) + (6 - 1), "clamped elements")
+    need(-2 * TO_PACK_DCAP >= -1000 and 2 * 48 + 24 < 1023, "v^2 normal, s finite")
+    u32 = Fraction(1, 2**24)
+    for k in (1, 1024, 1025, 94080, 2**20, TO_PACK_K_MAX):    # L8g: sqrt of the binary32 error, squared to stay rational
+        n = 4 * -(-k // 1024) + 3
+        eta = (n + 13) * u32
+        rest = 1 + Fraction(1, 2**30)                          # binary64 roundings, k 2^-60, 2^-85: far below 2^-30
+        need((1 - eta)**2 * rest <= (1 - n * u32) / rest and (1 + eta)**2 / rest >= rest / (1 - n * u32), f"L8g: eta at k={k}")
+    need(TO_PACK_SMALL_DCAP32 == 40 and 2 * (-32 - 40) >= -149 + 5 and Fraction(TO_PACK_K_MAX, 2**149) <= Fraction(1, 2**(85 + 40)), "x^2 in binary32")
+    for N in range(N_MIN, TO_PACK_SMALL_N_MAX + 1):
+        c, b = constants(N), to_pack_small_b32(N)
+        P, T = c["P"], c["T"]
+        w32 = [(2 * (q << 32) + p) // (2 * p) for q, p in zip(c["q"], c["moduli"])]
+        for X in [s * (T * T - i) for s in (1, -1) for i in range(400)] + [rng.randint(-T * T, T * T) for _ in range(3000)]:
+            z = sum(w * (X % p) for w, p in zip(w32, c["moduli"])) & (2**32 - 1)
+            z = 2**32 - z if z >> 31 else z
+            need(abs(Fraction(z) - Fraction(abs(X) << 32, P)) <= b, f"N={N}: |z32| at X={X}")
+        out.append(f"N={N} B32={b}")
+    return "; ".join(out) + f"; eta slack 2^{math.log2(min(slack(TO_PACK_SMALL_ETA))):.1f}"
+
+
 def to_pack_z(W, tc):
     """z = sum_l w_l W_l mod 2^64, read as a signed 64-bit word."""
     z = sum(wl * x for wl, x in zip(tc["w"], W)) & (2**64 - 1)

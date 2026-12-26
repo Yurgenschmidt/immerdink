@@ -187,6 +187,9 @@ int& to_pack_mark_all();
 // v1.26 §6j test hook (imd_test_set_to_pack_vectors): K6 reads the index vectors tv, not the
 // group records tg, when nonzero (both index layouts stay covered by the byte tests).
 int& to_pack_force_tv();
+// §6j "Small N" test hook (imd_test_set_to_pack_small): 0 the rule (K6S for N <= 6, K6 above), 1 K6
+// at every N.
+int& to_pack_small();
 // A5: K5's elements per thread forced to 1, 2 or 4 (0: the launch rule), read by
 // imd_contract; changed only by the hooks imd_test_set_k5_elems / imd_prof_set_k5_elems.
 int& k5_elems_override();

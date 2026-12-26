@@ -6977,6 +6977,19 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
 - K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
 
+**Small N (K6S).** For N ≤ 6, K6S runs in K6's place, with the same grid, loads, and bytes. K6 is bound on Hopper by its
+integer instructions, so K6S needs fewer (sm_90, Shift load, instructions per element: N 4 129 → 82, N 5 145 → 93, N 6 160 → 104):
+- *The scale pass in 32 bits.* It needs the row's sum of squares only to a few digits: a 32-bit fixed point of X / P (one multiply-add
+  per plane instead of two) and binary32 squares, with an interval around them (PROOFS L8g). A row this cannot decide is summed
+  again exactly in the same block (L8f); one undecided there goes to K6X, as in K6.
+- *X in one double* (PROOFS R8): 32-bit words for N ≤ 4, one fma for N = 5 and 6. R7's step mod 255 goes.
+- *a' in 24 bits*: a residue takes two multiply-adds instead of four instructions.
+**[cert: cert_to_pack_small]** The model is `small_row` of `spec/to_pack.py`. The test hook `imd_test_set_to_pack_small(1)` runs K6
+at every N. §6c.13's rates are K6's at N 8; it does not price K6S yet.
+*Not used: one read of W.* Guessing σ' from a sample and writing the residues in the pass that proves it would drop the second read.
+On DF integrals of small molecules a 1/16 sample gave the right shift for only 0.3 to 0.4 of a ladder tile's rows: one element, V(ab, ab),
+often holds most of the row. A guess that is right more often (the same row's shift of an earlier call) could use it.
+
 **Workspace** (§4a): the writer plan's regions (§4a, or §6b.6 with packed operands), W last, then
 
 | Region | Bytes | Contents |
