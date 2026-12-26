@@ -33,6 +33,11 @@
 #ifndef IMD_K8_LOOP
 #define IMD_K8_LOOP 2
 #endif
+// The 64x128 tile's warps (experiment, issue 75): 0 = four of 32 x 64, the plain loop; 1 = eight of 32 x 32, the plain
+// loop; 2 = eight, the stream loop. With one block per SM four warps leave a scheduler empty whenever its warp waits.
+#ifndef IMD_K8_W64
+#define IMD_K8_W64 0
+#endif
 
 #ifndef IMD_K8_EMU
 #include <cuda_runtime.h>
@@ -124,8 +129,8 @@ IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: with
 template <int TM_, int TN_, bool AK, bool BK>
 struct HwK8 {
   static constexpr int TM = TM_, TN = TN_, ST = 3, IK = 8;
-  static constexpr int WM = 32, WN = 64, MI = WM / 16, NJ = WN / 8;  // warp tile; mma tiles in it
-  static constexpr int kThreads = TM / WM * (TN / WN) * 32;           // 256 (128x128), 128 (64x128, 128x64)
+  static constexpr int WM = 32, WN = TM_ == 64 && IMD_K8_W64 ? 32 : 64, MI = WM / 16, NJ = WN / 8;  // warp tile; mma tiles in it
+  static constexpr int kThreads = TM / WM * (TN / WN) * 32;           // 256 (128x128), 128 (64x128 with 4 warps, 128x64)
   static constexpr int KH = IK / 4, GR = 16 / IK;   // h per thread and mma row; groups per step
   static constexpr int STAGE = (TM + TN) * 16;      // one ring buffer, in doubles
   static constexpr int kOff = ST * STAGE;           // A's and B's offsets for this lambda (2 x int64)
@@ -293,9 +298,9 @@ struct HwK8 {
   // their use, so three half-sets of A and three columns of B are live instead of two whole groups.
   // Step s has phase u = s mod 3; buffer u holds it, so every ring offset is a constant of the phase.
   //   A's row block 0 is in half-set (3 - u) % 3, row block 1 in (4 - u) % 3; the third is free.
-  //   B's column c is in slot (8 u + c) % 3. Both maps repeat after 3 steps (24 columns).
+  //   B's column c is in slot (NJ u + c) % 3. Both maps repeat after 3 steps (3 NJ columns).
   // In step s, between single mma: the copies of step s + 2 (into the buffer the last barrier released), column c + 2
-  // of B, one wait and barrier after column 5 (all reads of buffer u are issued; step s + 1 has landed), then the
+  // of B, one wait and barrier after column NJ - 3 (all reads of buffer u are issued; step s + 1 has landed), then the
   // first reads of step s + 1. A register is reloaded only after the mma that follows its last use was issued.
   static constexpr int SH = 4;  // h per thread and mma row, m16n8k16
   IMD_K8_DV static void load_ah(double (&a)[2 * SH], int mi, int y0, int y1, int sa, int g, int t) {
@@ -316,11 +321,11 @@ struct HwK8 {
                                     Copies& cp, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
     constexpr int r0 = U * STAGE, r1 = (U + 1) % 3 * STAGE, w2 = (U + 2) % 3 * STAGE;
     constexpr int A0 = (3 - U) % 3, A1 = (4 - U) % 3, A0n = (5 - U) % 3, A1n = A0;  // half-sets, this and next step
-    constexpr int NCP = (NA + NB) / 4;
+    constexpr int NCP = (NA + NB) / 4;  // NJ = 8
     if (!Edge) k8::count_interior();
 #pragma unroll
     for (int c = 0; c < NJ; ++c) {
-      const int k0 = (8 * U + c) % 3, k2 = (8 * U + c + 2) % 3;
+      const int k0 = (NJ * U + c) % 3, k2 = (NJ * U + c + 2) % 3;
       k8::mma16(acc[c][0], ah[A0], bc[k0]);
       if (Edge && c == 0) fetch_step();  // the guarded copies of step s + 2, commit, ring advance
       if (c < NJ - 2) {
@@ -329,13 +334,16 @@ struct HwK8 {
         load_bc(bc[k2], c + 2 - NJ, r1 + wb, g, t);
         load_ah(ah[A0n], 0, c == NJ - 1 ? 2 : 0, c == NJ - 1 ? SH : 2, r1 + wa, g, t);
       }
-      if (!Edge && c < 4) {  // all copies go out before column 4: NCP = 2 (128x128) or 3 (128x64) per column
+      if (!Edge && NJ == 8 && c < 4) {  // all copies go out before column 4: NCP = 2 (128x128) or 3 (128x64) per column
         cp.copy(NCP * c, w2);
         if (NCP == 3) cp.copy(3 * c + 2, w2);
       }
-      if (!Edge && c == 4) k8::commit(), cp.next();
+      if (!Edge && NJ == 4 && c < 2) cp.copy(3 * c, w2), cp.copy(3 * c + 1, w2);  // six copies, before column 1's wait
+      if (!Edge && NJ == 4 && c == 1) cp.copy(5, w2);
+      if (!Edge && c == NJ / 2 - (NJ == 4)) k8::commit(), cp.next();
       k8::mma16(acc[c][1], ah[A1], bc[k0]);
-      if (!Edge && c < 4) cp.copy(NCP * c + 1, w2);
+      if (!Edge && NJ == 8 && c < 4) cp.copy(NCP * c + 1, w2);
+      if (!Edge && NJ == 4 && c == 0) cp.copy(2, w2);
       if (c == NJ - 3) k8::wait_group<ST - 2>(), k8::sync();
       if (c == NJ - 1 && more) load_ah(ah[A1n], 1, 0, SH, r1 + wa, g, t);
     }
@@ -343,7 +351,7 @@ struct HwK8 {
   template <class F>
   IMD_K8_DV static void stream(const Params& p, double (&acc)[NJ][MI][4], int wa, int wb, int g, int t, int& sf,
                                const F& fetch_step) {
-    static_assert(ST == 3 && NJ == 8 && (TM != 128 || (MI == 2 && (NA + NB == 8 || NA + NB == 12))), "two or three copies per column of four");
+    static_assert(ST == 3 && MI == 2 && (NJ == 8 ? NA + NB == 8 || NA + NB == 12 : NJ == 4 && NA + NB == 6), "the copies fit before the wait");
     double ah[3][2 * SH], bc[3][SH];
     load_ah(ah[0], 0, 0, SH, wa, g, t), load_ah(ah[1], 1, 0, SH, wa, g, t);
     load_bc(bc[0], 0, wb, g, t), load_bc(bc[1], 1, wb, g, t);
@@ -402,7 +410,7 @@ struct HwK8 {
     for (int x = 0; x < NJ * MI * 4; ++x) acc[x / (MI * 4)][x / 4 % MI][x % 4] = 0.0;
     const int wa = wm * WM * (AK ? 16 : 1), wb = 16 * TM + wn * WN * (BK ? 16 : 1);
 #if IMD_K8_LOOP == 2
-    if constexpr (TM == 128) {
+    if constexpr (TM == 128 || IMD_K8_W64 == 2) {
       stream(p, acc, wa, wb, g, t, sf, fetch_step);
       k8::wait_group<0>();
       store(p, acc, p.z0 + k8::cz_());
