@@ -232,7 +232,6 @@ struct HwK8 {
     int64_t ia, ib, sa, sb;  // per copy, per step
     int da, db;
     int la, lb;              // the rows of A / columns of B from this thread's first one to the end of C (<= 0: none)
-    IMD_K8_DV Copies() {}
     IMD_K8_DV Copies(const Params& p, int sf) {
       const int tid = k8::tid_(), q = tid >> 3, l = tid & 7;
       const int ra = AK ? q : 16 * (q >> 4) + 2 * l, ha = AK ? 2 * l : q & 15;
@@ -250,8 +249,8 @@ struct HwK8 {
       if (e < NA) k8::cp16(wr + da + (AK ? 16 * Q : Q) * e, pa + e * ia);
       else k8::cp16(wr + db + (BK ? 16 * Q : Q) * (e - NA), pb + (e - NA) * ib);
     }
-    // The same for a partial tile. Which copies exist does not change along K. The places of the others keep the zeros
-    // that fetch wrote into all three buffers.
+    // The same for a partial tile. Which copies exist does not change along K. The places of the others may hold
+    // anything: a missing row of A or column of B only reaches the sums of that row or column, which store() skips.
     IMD_K8_DV void copy_part(int e, int wr) const {
       const int n = e < NA ? la - Q * e : lb - Q * (e - NA);
       if (n <= 0) return;
@@ -375,42 +374,35 @@ struct HwK8 {
     double ah[3][2 * SH], bc[3][SH];
     load_ah(ah[0], 0, 0, SH, wa, g, t), load_ah(ah[1], 1, 0, SH, wa, g, t);
     load_bc(bc[0], 0, wb, g, t), load_bc(bc[1], 1, wb, g, t);
-    const bool full = interior(p), part = !full && p.va && p.vb;
-    int s = 0, nint = full || part ? p.k / 16 - 2 : 0;  // interior: step s + 2 is a full step that exists
-    nint = nint < (part ? 6 : 3) ? 0 : nint - nint % 3;  // whole turns: slots and ring are back at phase 0
+    Copies cp(p, sf);  // the loop's first copy is step 2
+    const bool full = interior(p);
+    int s = 0, nint = p.va && p.vb ? p.k / 16 - 2 : 0;  // interior: step s + 2 is a full step that exists
+    nint = nint < 3 ? 0 : nint - nint % 3;              // whole turns: slots and ring are back at phase 0
     const auto e = [&](int x) { return x + 1 < p.steps; };
-    const auto edge_turn = [&] {  // three guarded steps, fewer at the end of K
-      Copies none;
-      stream_step<0, Edge_>(acc, ah, bc, none, fetch_step, e(s), wa, wb, g, t);
-      if (++s >= p.steps) return;
-      stream_step<1, Edge_>(acc, ah, bc, none, fetch_step, e(s), wa, wb, g, t);
-      if (++s >= p.steps) return;
-      stream_step<2, Edge_>(acc, ah, bc, none, fetch_step, e(s), wa, wb, g, t);
-      ++s;
-    };
+    if (full) {
 #pragma unroll 1
-    for (bool first = part && nint > 0;; first = false) {  // a partial tile's first turn, and every tile's last steps
-      if (!first && s < nint) {
-        Copies cp(p, sf);  // the next copy is step s + 2
-        sf += nint - s;    // the ring's write position is unchanged after whole turns
-        if (full) {
-#pragma unroll 1
-          for (; s < nint; s += 3) {
-            stream_step<0, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-            stream_step<1, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-            stream_step<2, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-          }
-        } else {
-#pragma unroll 1
-          for (; s < nint; s += 3) {
-            stream_step<0, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-            stream_step<1, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-            stream_step<2, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-          }
-        }
+      for (; s < nint; s += 3) {
+        stream_step<0, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+        stream_step<1, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+        stream_step<2, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
       }
-      if (s >= p.steps) break;
-      edge_turn();
+    } else {
+#pragma unroll 1
+      for (; s < nint; s += 3) {
+        stream_step<0, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+        stream_step<1, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+        stream_step<2, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+      }
+    }
+    sf += nint;  // the ring's write position is unchanged after whole turns
+#pragma unroll 1
+    while (s < p.steps) {
+      stream_step<0, Edge_>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
+      if (++s >= p.steps) break;
+      stream_step<1, Edge_>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
+      if (++s >= p.steps) break;
+      stream_step<2, Edge_>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
+      ++s;
     }
   }
 #endif
