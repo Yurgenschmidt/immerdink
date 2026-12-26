@@ -99,7 +99,7 @@ constexpr int64_t kTmaDimLimit = int64_t{1} << 32;     // and dimensions <= 2^32
 // call has n_hat rows a plane; a pack (DESIGN §6b.4) has its own r = n rows, so read with n_hat rows its planes would overlap.
 // The descriptor therefore ends at the plane: min(nc, r) rows, the shape of the A descriptor of any m. The TMA unit fills what a tile
 // asks for beyond them with zeros, as it does beyond the last tile of every launch, so the epilogue writes zeros into the padding
-// columns [n, n_hat) of W, which nothing reads. A later part of an n-hat split has nc < r and may read into the next plane or the
+// columns [n, n_hat) of W, which nothing uses (K5 loads some with its groups and drops them). A later part of an n-hat split has nc < r and may read into the next plane or the
 // pack's tail, as the mma.sync K4 does.
 constexpr int64_t k4_wgmma_rows_b(const K4WgmmaLaunch& L) {
   const int64_t r = L.batch_b / L.k_hat;
