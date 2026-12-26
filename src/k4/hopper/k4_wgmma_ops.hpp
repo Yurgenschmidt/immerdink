@@ -15,6 +15,7 @@ namespace imd::detail {
 // What a launch needs besides the call's pointers (K4Call): the GEMM extents of this launch and the strides, taken from the plan.
 struct K4WgmmaArgs {
   int m, nc, kc, zc;           // rows, columns of this n-hat part, K of this chunk, batches of this part
+  int rows_b;                  // rows of B in the TMA descriptor (host/k4_wgmma.hpp k4_wgmma_rows_b): nc, or fewer for a packed B
   int64_t k_hat, n_hat;        // operand row stride, W row stride
   int64_t plane_w;             // W plane stride
   int sms, max_clusters;       // the device's SMs, the queried persistent-grid cluster count

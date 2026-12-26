@@ -212,8 +212,9 @@ namespace {
 
 // This call's parameters for launch L of group g0: operand, plane and modulus offsets. The
 // operands' batch strides are RA's m k_hat and RB's n_hat k_hat, or (v1.7, a packed operand,
-// DESIGN §6b.4) those passed in: r k_hat (the B role of a pack reads n_hat rows of each block
-// from its start, the rows past n being the next block's or the tail).
+// DESIGN §6b.4) those passed in: r k_hat. The B role of a pack reads n_hat rows of each block
+// from its start, the rows past n being the next block's or the tail; the wgmma kernel, where one launch
+// takes all columns, reads the n rows alone and zeros past them (k4_wgmma_rows_b).
 K4Call call_of(const K4Plan& k, const Launch& L, const int8_t* RA, const int8_t* RB, uint8_t* W,
                int g0, int64_t batch_a, int64_t batch_b) {
   const int64_t plane_a = batch_a > 0 ? batch_a : k.m * k.k_hat;
@@ -254,7 +255,7 @@ bool run_group(const K4Plan& k, const int8_t* RA, const int8_t* RB, uint8_t* W, 
       const K4WgmmaOps* wops = pick.variant >= 0 ? k4_wgmma_ops(pick.variant) : nullptr;
       if (wops != nullptr) {
         const K4WgmmaArgs wa{static_cast<int>(k.m), static_cast<int>(L.nc), static_cast<int>(L.kc), static_cast<int>(L.zc),
-                             k.k_hat, k.n_hat, call.plane_w, k.sms, k.wgmma_clusters, pick.swizzle, pick.raster};
+                             static_cast<int>(k4_wgmma_rows_b(wl)), k.k_hat, k.n_hat, call.plane_w, k.sms, k.wgmma_clusters, pick.swizzle, pick.raster};
         const int r = wops->launch(wa, call, L.k0 != 0, stream);  // can_implement is its first step: a refusal queued nothing
         if (r == K4WgmmaOps::kLaunched) {
           g_wgmma_launched.fetch_add(1, std::memory_order_relaxed);
@@ -398,8 +399,8 @@ bool k4_wgmma_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_h
   bool ok = true;
   if (pick.variant >= 0) {
     const K4Call call{static_cast<const int8_t*>(buf), static_cast<const int8_t*>(buf), static_cast<uint8_t*>(buf), batch_a, batch_b, m * n_hat, 0, 1, 0};
-    const K4WgmmaArgs a{static_cast<int>(m), static_cast<int>(nc), static_cast<int>(kc), static_cast<int>(zc), k_hat, n_hat, m * n_hat, sms,
-                        clusters, pick.swizzle, pick.raster};
+    const K4WgmmaArgs a{static_cast<int>(m), static_cast<int>(nc), static_cast<int>(kc), static_cast<int>(zc), static_cast<int>(k4_wgmma_rows_b(L)),
+                        k_hat, n_hat, m * n_hat, sms, clusters, pick.swizzle, pick.raster};
     int gx = 0, gy = 0, gz = 0;
     int device = 0, major = 0;  // the driver refuses to encode a tensor map below sm_90 (CUDA_ERROR_NOT_SUPPORTED, and CUTLASS only prints)
     if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {

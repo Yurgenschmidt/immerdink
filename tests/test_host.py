@@ -2712,7 +2712,7 @@ def sm90_expect(th, descs, ext, N, g, pack_b=False, l2byte=0.0):
             w = tm * tn * z / S
             gain = -(1.98 + w * (-0.45 - 0.53 * kt))
             fast = (min(m, n_hat) >= 256 and kc >= 128 and tm * tn * z >= (0.5 if kt > 1 else 8) * S and
-                    gain >= max(0.75, 0.10 * 1.13 * w * kt) and not (pack_b and n != n_hat))
+                    gain >= max(0.75, 0.10 * 1.13 * w * kt))  # a pack in the B role included, for any n (§6b.4)
             if fast:
                 gemm += -(-(tm + tm % 2) * tn * z // S) * (th["wave"] + th["wave_k"] * kc)
             mma |= not fast
@@ -3087,6 +3087,8 @@ def suite_perf_sm90(cal):
         if mk != ({"APPROXIMATE", "OTHER_KERNELS"} if measured else {"APPROXIMATE", "OTHER_KERNELS", "NOT_MEASURED"}):
             raise Fail(f"sm90 marks {mk}")
         seen |= {"mma" if mma else "wgmma", "groups" if g < N else "all", "pack" if pack_b else "inline"}
+        if pack_b and n % 16 and not mma:
+            seen.add("pack of odd rows")  # served by the wgmma kernel like the padded operand (§6b.4)
         count += 1
     # K chunks, and small shapes that the wgmma kernel does not serve
     for (b, m, n, k), N in (((1, 4096, 4096, 300000), 8), ((1, 2048, 1536, 131008), 14), ((1, 1200, 128, 4096), 8),
@@ -3100,12 +3102,13 @@ def suite_perf_sm90(cal):
                 raise Fail(f"sm90 {name} {(m, n, k)}: {got}, want {ns}")
         if any(q.cls.startswith("k4_") for q in p.phases) != mma:
             raise Fail(f"sm90: mma.sync phase for {(m, n, k)}")
+        seen.add("mma" if mma else "wgmma")
         # a forced K4 configuration is the mma.sync kernel
         f = host.predict(d, N=N, calib=h200, k4_config=0)
         if {q.cls for q in f.phases if q.name == "K4 gemm"} != {"k4_128x256"}:
             raise Fail("sm90: a forced K4 configuration")
         count += 2
-    if not {"mma", "wgmma", "groups", "all", "pack", "inline", "K1"} <= seen:
+    if not {"mma", "wgmma", "groups", "all", "pack", "pack of odd rows", "inline", "K1"} <= seen:
         raise Fail(f"sm90: cases not covered, only {seen}")
     # (5) imd_pack: the same term with every modulus; a split operand costs more than a contiguous one
     rows, k1, k2 = 2000, 64, 200
