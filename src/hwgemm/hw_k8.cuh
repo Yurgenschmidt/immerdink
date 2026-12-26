@@ -29,14 +29,15 @@
 #include <cstdint>
 
 // The main loop (experiment, issue 75): 0 = the plain loop; 1 = its interior steps interleaved; 2 = m16n8k16 as a
-// stream (128x128 and 128x64; 64x128 takes 0). All give the same bits. "Interior" is explained at interior_interleaved.
+// stream (64x128: with IMD_K8_W64 2, else 0). All give the same bits. "Interior" is explained at interior_interleaved.
 #ifndef IMD_K8_LOOP
 #define IMD_K8_LOOP 2
 #endif
 // The 64x128 tile's warps (experiment, issue 75): 0 = four of 32 x 64, the plain loop; 1 = eight of 32 x 32, the plain
-// loop; 2 = eight, the stream loop. With one block per SM four warps leave a scheduler empty whenever its warp waits.
+// loop; 2 = eight, the stream loop. A C with fewer tiles than twice the SMs runs one block per SM, and then four warps
+// leave a scheduler empty whenever its warp waits. H200, 1024^3: 0 40.6, 1 42.6, 2 47.9 TFLOPS.
 #ifndef IMD_K8_W64
-#define IMD_K8_W64 0
+#define IMD_K8_W64 2
 #endif
 
 #ifndef IMD_K8_EMU
