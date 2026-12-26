@@ -254,7 +254,7 @@ bool run_group(const K4Plan& k, const int8_t* RA, const int8_t* RB, uint8_t* W, 
       const K4WgmmaOps* wops = pick.variant >= 0 ? k4_wgmma_ops(pick.variant) : nullptr;
       if (wops != nullptr) {
         const K4WgmmaArgs wa{static_cast<int>(k.m), static_cast<int>(L.nc), static_cast<int>(L.kc), static_cast<int>(L.zc),
-                             k.k_hat, k.n_hat, call.plane_w, k.sms, k.wgmma_clusters, pick.swizzle, pick.raster};
+                             static_cast<int>(k4_wgmma_rows_b(wl)), k.k_hat, k.n_hat, call.plane_w, k.sms, k.wgmma_clusters, pick.swizzle, pick.raster};
         const int r = wops->launch(wa, call, L.k0 != 0, stream);  // can_implement is its first step: a refusal queued nothing
         if (r == K4WgmmaOps::kLaunched) {
           g_wgmma_launched.fetch_add(1, std::memory_order_relaxed);
@@ -398,8 +398,8 @@ bool k4_wgmma_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_h
   bool ok = true;
   if (pick.variant >= 0) {
     const K4Call call{static_cast<const int8_t*>(buf), static_cast<const int8_t*>(buf), static_cast<uint8_t*>(buf), batch_a, batch_b, m * n_hat, 0, 1, 0};
-    const K4WgmmaArgs a{static_cast<int>(m), static_cast<int>(nc), static_cast<int>(kc), static_cast<int>(zc), k_hat, n_hat, m * n_hat, sms,
-                        clusters, pick.swizzle, pick.raster};
+    const K4WgmmaArgs a{static_cast<int>(m), static_cast<int>(nc), static_cast<int>(kc), static_cast<int>(zc), static_cast<int>(k4_wgmma_rows_b(L)),
+                        k_hat, n_hat, m * n_hat, sms, clusters, pick.swizzle, pick.raster};
     int gx = 0, gy = 0, gz = 0;
     int device = 0, major = 0;  // the driver refuses to encode a tensor map below sm_90 (CUDA_ERROR_NOT_SUPPORTED, and CUTLASS only prints)
     if (cudaGetDevice(&device) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {

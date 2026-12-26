@@ -79,7 +79,7 @@ struct K4WgmmaLaunch {
   int64_t m, nc, kc, zc;       // GEMM rows, columns of this n-hat part, K of this chunk, batches of this part
   int64_t k_hat;               // row stride of both operands (bytes = elements: int8)
   int64_t n_hat;               // row stride of W (the plan's full n-hat)
-  int64_t batch_a, batch_b;    // operand batch strides (elements), as K4Call::batch_a / batch_b
+  int64_t batch_a, batch_b;    // operand batch strides (elements), as K4Call::batch_a / batch_b; a packed B: its r rows x k_hat (r <= n_hat)
   int64_t plane_w;             // W plane stride
   uintptr_t a, b, w;           // operand and plane base addresses of the launch
   int sms;                     // the device's SM count
@@ -95,6 +95,17 @@ struct K4WgmmaPick {
 constexpr int64_t kTmaStrideLimit = int64_t{1} << 40;  // cuTensorMapEncodeTiled: global strides < 2^40 bytes
 constexpr int64_t kTmaDimLimit = int64_t{1} << 32;     // and dimensions <= 2^32 (all ours are far below)
 
+// The rows of B that the launch's TMA descriptor covers. The GEMM's columns are n_hat, n rounded up to 16. An operand packed inside a
+// call has n_hat rows a plane; a pack (DESIGN §6b.4) has its own r = n rows, so read with n_hat rows its planes would overlap.
+// The descriptor therefore ends at the plane: min(nc, r) rows, the shape of the A descriptor of any m. The TMA unit fills what a tile
+// asks for beyond them with zeros, as it does beyond the last tile of every launch, so the epilogue writes zeros into the padding
+// columns [n, n_hat) of W, which nothing reads. A later part of an n-hat split has nc < r and may read into the next plane or the
+// pack's tail, as the mma.sync K4 does.
+constexpr int64_t k4_wgmma_rows_b(const K4WgmmaLaunch& L) {
+  const int64_t r = L.batch_b / L.k_hat;
+  return r < L.nc ? r : L.nc;
+}
+
 // LEGALITY: can the wgmma kernel produce exactly this launch's W bytes? A pure function of the launch. Everything here is a hard
 // requirement of TMA (cuTensorMapEncodeTiled: 16-byte global address, strides multiples of 16 bytes below 2^40; CUTLASS's
 // encoder only prints on failure and asserts nothing under NDEBUG, so an illegal launch must never reach it), of the 128-bit
@@ -108,9 +119,10 @@ constexpr const char* k4_wgmma_illegal(const K4WgmmaLaunch& L) {
   if (L.k_hat < L.kc) return "chunk longer than the row";
   if (L.k_hat >= kTmaStrideLimit || L.batch_a >= kTmaStrideLimit || L.batch_b >= kTmaStrideLimit) return "TMA stride limit (2^40)";
   if (L.batch_a % 16 != 0 || L.batch_b % 16 != 0) return "operand batch stride not a multiple of 16";
-  // Overlapping batch planes (a packed operand whose blocks are shorter than the GEMM view reads, docs/NOTES-22.md) are legal for
-  // the hardware but not shown to be accepted by every driver's encoder: the mma.sync K4 serves them.
-  if (L.batch_a < L.m * L.k_hat || L.batch_b < L.n_hat * L.k_hat) return "overlapping operand planes";
+  // Overlapping batch planes are not shown to be accepted by every driver's encoder. A packed B with n of the n_hat rows is no such
+  // case (k4_wgmma_rows_b): whole rows, and fewer than 16 of them missing, so every missing row is padding.
+  if (L.batch_a < L.m * L.k_hat) return "overlapping operand planes";
+  if (L.batch_b < L.n_hat * L.k_hat && (L.batch_b % L.k_hat != 0 || L.batch_b <= (L.n_hat - 16) * L.k_hat)) return "overlapping operand planes";
   if (L.a % 16 != 0 || L.b % 16 != 0) return "operand base not 16-byte aligned";
   if (L.w % 16 != 0 || L.plane_w % 16 != 0 || L.plane_w < L.m * L.n_hat) return "W base or plane stride";
   const int64_t tm = (L.m + kK4WgmmaTileM - 1) / kK4WgmmaTileM, tn = (L.nc + kK4WgmmaTileN - 1) / kK4WgmmaTileN;

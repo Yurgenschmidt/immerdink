@@ -2206,7 +2206,9 @@ pack_bytes = Σ align₂₅₆(region) in this order;  0 if b·r·k = 0
   block, or the tail after the last block. Those rows only feed W columns ≥ n, which K5
   never reads (§4 Padding; Pipeline "B padding rows: nothing"), are finite int8 (no
   saturation: K_c' counts every position) and initialized, and the tail keeps the last
-  block in bounds **[spec: NoOOBRead; neg_notail, neg_brole]**. Padding rows to ⌈r⌉₁₆
+  block in bounds **[spec: NoOOBRead; neg_notail, neg_brole]**. The Hopper K4 reads fewer: its
+  TMA descriptor has r rows, and the unit supplies zeros for the padding rows (docs/NOTES-22.md),
+  so W's padding columns differ from the mma.sync K4's, and nothing else does. Padding rows to ⌈r⌉₁₆
   instead would cost up to 16× for batch-heavy operands with few rows (r = 1); the tail
   costs at most 15·k̂ bytes once.
 - **Residue groups and parts**: group G = planes [g₀, g₀ + |G|) is the contiguous slice at
