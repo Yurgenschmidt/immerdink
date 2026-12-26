@@ -231,12 +231,15 @@ struct HwK8 {
     const double *pa, *pb;
     int64_t ia, ib, sa, sb;  // per copy, per step
     int da, db;
+    int la, lb;              // the rows of A / columns of B from this thread's first one to the end of C (<= 0: none)
+    IMD_K8_DV Copies() {}
     IMD_K8_DV Copies(const Params& p, int sf) {
       const int tid = k8::tid_(), q = tid >> 3, l = tid & 7;
       const int ra = AK ? q : 16 * (q >> 4) + 2 * l, ha = AK ? 2 * l : q & 15;
       const int rb = BK ? q : 16 * (q >> 4) + 2 * l, hb = BK ? 2 * l : q & 15;
       const int64_t ka = 16 * int64_t{sf} + ha, kb = 16 * int64_t{sf} + hb;
       const int ia0 = m0(p) + ra, jb0 = n0(p) + rb;
+      la = p.m - ia0, lb = p.n - jb0;
       pa = p.A + k8::lds64(kOff) + (AK ? ia0 * p.lda + ka : ia0 + ka * p.lda);
       pb = p.B + k8::lds64(kOff + 1) + (BK ? jb0 * p.ldb + kb : jb0 + kb * p.ldb);
       ia = AK ? Q * p.lda : int64_t{Q}, ib = BK ? Q * p.ldb : int64_t{Q};
@@ -246,6 +249,15 @@ struct HwK8 {
     IMD_K8_DV void copy(int e, int wr) const {  // the e-th of a step's NA + NB copies, into buffer wr
       if (e < NA) k8::cp16(wr + da + (AK ? 16 * Q : Q) * e, pa + e * ia);
       else k8::cp16(wr + db + (BK ? 16 * Q : Q) * (e - NA), pb + (e - NA) * ib);
+    }
+    // The same for a partial tile. Which copies exist does not change along K. The places of the others keep the zeros
+    // that fetch wrote into all three buffers.
+    IMD_K8_DV void copy_part(int e, int wr) const {
+      const int n = e < NA ? la - Q * e : lb - Q * (e - NA);
+      if (n <= 0) return;
+      if (e < NA ? AK : BK) copy(e, wr);
+      else if (e < NA) k8::cp16n(wr + da + Q * e, pa + e * ia, n > 1 ? 16 : 8);
+      else k8::cp16n(wr + db + Q * (e - NA), pb + (e - NA) * ib, n > 1 ? 16 : 8);
     }
     IMD_K8_DV void next() { pa += sa, pb += sb; }
   };
@@ -316,13 +328,20 @@ struct HwK8 {
                 : k8::lds(sb + 8 * (nj & ~1) + pos<false, TN>(g + 8 * (nj & 1), h));
     }
   }
-  // One step of phase U. Edge: any size and alignment, and it may be the last one.
-  template <int U, bool Edge, class F>
+  // One step of phase U. Full: an interior step of a full tile; Part: of a partial one; Edge: any size and alignment,
+  // and it may be the last one.
+  enum Step { Full, Part, Edge_ };
+  template <int U, Step M, class F>
   IMD_K8_DV static void stream_step(double (&acc)[NJ][MI][4], double (&ah)[3][2 * SH], double (&bc)[3][SH],
                                     Copies& cp, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
     constexpr int r0 = U * STAGE, r1 = (U + 1) % 3 * STAGE, w2 = (U + 2) % 3 * STAGE;
     constexpr int A0 = (3 - U) % 3, A1 = (4 - U) % 3, A0n = (5 - U) % 3, A1n = A0;  // half-sets, this and next step
     constexpr int NCP = (NA + NB) / 4;  // NJ = 8
+    constexpr bool Edge = M == Edge_;
+    const auto copy = [&](int x) {
+      if (M == Part) cp.copy_part(x, w2);
+      else cp.copy(x, w2);
+    };
     if (!Edge) k8::count_interior();
 #pragma unroll
     for (int c = 0; c < NJ; ++c) {
@@ -336,15 +355,15 @@ struct HwK8 {
         load_ah(ah[A0n], 0, c == NJ - 1 ? 2 : 0, c == NJ - 1 ? SH : 2, r1 + wa, g, t);
       }
       if (!Edge && NJ == 8 && c < 4) {  // all copies go out before column 4: NCP = 2 (128x128) or 3 (128x64) per column
-        cp.copy(NCP * c, w2);
-        if (NCP == 3) cp.copy(3 * c + 2, w2);
+        copy(NCP * c);
+        if (NCP == 3) copy(3 * c + 2);
       }
-      if (!Edge && NJ == 4 && c < 2) cp.copy(3 * c, w2), cp.copy(3 * c + 1, w2);  // six copies, before column 1's wait
-      if (!Edge && NJ == 4 && c == 1) cp.copy(5, w2);
+      if (!Edge && NJ == 4 && c < 2) copy(3 * c), copy(3 * c + 1);  // six copies, before column 1's wait
+      if (!Edge && NJ == 4 && c == 1) copy(5);
       if (!Edge && c == NJ / 2 - (NJ == 4)) k8::commit(), cp.next();
       k8::mma16(acc[c][1], ah[A1], bc[k0]);
-      if (!Edge && NJ == 8 && c < 4) cp.copy(NCP * c + 1, w2);
-      if (!Edge && NJ == 4 && c == 0) cp.copy(2, w2);
+      if (!Edge && NJ == 8 && c < 4) copy(NCP * c + 1);
+      if (!Edge && NJ == 4 && c == 0) copy(2);
       if (c == NJ - 3) k8::wait_group<ST - 2>(), k8::sync();
       if (c == NJ - 1 && more) load_ah(ah[A1n], 1, 0, SH, r1 + wa, g, t);
     }
@@ -356,25 +375,42 @@ struct HwK8 {
     double ah[3][2 * SH], bc[3][SH];
     load_ah(ah[0], 0, 0, SH, wa, g, t), load_ah(ah[1], 1, 0, SH, wa, g, t);
     load_bc(bc[0], 0, wb, g, t), load_bc(bc[1], 1, wb, g, t);
-    Copies cp(p, sf);  // the loop's first copy is step 2
-    int s = 0, nint = interior(p) ? p.k / 16 - 2 : 0;  // interior: step s + 2 is a full step that exists
-    nint = nint < 3 ? 0 : nint - nint % 3;             // whole turns: slots and ring are back at phase 0
+    const bool full = interior(p), part = !full && p.va && p.vb;
+    int s = 0, nint = full || part ? p.k / 16 - 2 : 0;  // interior: step s + 2 is a full step that exists
+    nint = nint < (part ? 6 : 3) ? 0 : nint - nint % 3;  // whole turns: slots and ring are back at phase 0
     const auto e = [&](int x) { return x + 1 < p.steps; };
-#pragma unroll 1
-    for (; s < nint; s += 3) {
-      stream_step<0, false>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-      stream_step<1, false>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-      stream_step<2, false>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-    }
-    sf += nint;  // the ring's write position is unchanged after whole turns
-#pragma unroll 1
-    while (s < p.steps) {
-      stream_step<0, true>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
-      if (++s >= p.steps) break;
-      stream_step<1, true>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
-      if (++s >= p.steps) break;
-      stream_step<2, true>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
+    const auto edge_turn = [&] {  // three guarded steps, fewer at the end of K
+      Copies none;
+      stream_step<0, Edge_>(acc, ah, bc, none, fetch_step, e(s), wa, wb, g, t);
+      if (++s >= p.steps) return;
+      stream_step<1, Edge_>(acc, ah, bc, none, fetch_step, e(s), wa, wb, g, t);
+      if (++s >= p.steps) return;
+      stream_step<2, Edge_>(acc, ah, bc, none, fetch_step, e(s), wa, wb, g, t);
       ++s;
+    };
+#pragma unroll 1
+    for (bool first = part && nint > 0;; first = false) {  // a partial tile's first turn, and every tile's last steps
+      if (!first && s < nint) {
+        Copies cp(p, sf);  // the next copy is step s + 2
+        sf += nint - s;    // the ring's write position is unchanged after whole turns
+        if (full) {
+#pragma unroll 1
+          for (; s < nint; s += 3) {
+            stream_step<0, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+            stream_step<1, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+            stream_step<2, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+          }
+        } else {
+#pragma unroll 1
+          for (; s < nint; s += 3) {
+            stream_step<0, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+            stream_step<1, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+            stream_step<2, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
+          }
+        }
+      }
+      if (s >= p.steps) break;
+      edge_turn();
     }
   }
 #endif
