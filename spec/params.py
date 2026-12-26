@@ -1531,7 +1531,7 @@ def to_pack_constants(N):
             "margin": Fraction(2**63) - Fraction(T * T << 64, P), "D": -((-BP.numerator) // BP.denominator)}
 
 
-TO_PACK_SMALL_N_MAX = 6              # §6j "Small N": K6S (one read of W, X exact in one double) for N <= 6
+TO_PACK_SMALL_N_MAX = 6              # §6j "Small N": K6S (X exact in one double) for N <= 6
 TO_PACK_SMALL_ETA = Fraction(1, 2**34)     # its relative slack around s
 TO_PACK_SMALL_F_MAX = 250            # f = sigma' - E_r it decides
 TO_PACK_SMALL_DCAP32 = 40            # its 32-bit scale pass: d = min(E - E_r, 40)

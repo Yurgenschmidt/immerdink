@@ -3883,6 +3883,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 26: return versions_of(k6p<kK0MaxModes>, binary, ptx);  // §6j imd_contract_to_pack: K6P
     case 27: return versions_of(k6x<imd::constants::kNMin>, binary, ptx);  // §6j: K6X (one instance per N, same module)
     case 28: return versions_of(k6<imd::constants::kNMin, kK6Word, kK6Group>, binary, ptx);  // §6j: K6 (one instance per N, load and index, same module)
+    case 29: return versions_of(k6s<imd::constants::kNMin, kK6Word, kK6Group>, binary, ptx);  // §6j "Small N": K6S (as K6)
     default: return cudaErrorInvalidValue;
   }
 }

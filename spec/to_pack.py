@@ -202,7 +202,7 @@ def k6_row(W, E, Er, c, lanes=256, probe=None, stat=None, group=1):
     return sig, [elem(zz, w[0], w[1], e, sig, c) for zz, w, e in zip(z, W, E)]
 
 
-# ---- K6S: one read of the row, for small N -------------------------------------------------------------------------
+# ---- K6S, for small N -------------------------------------------------------------------------
 @functools.lru_cache(maxsize=None)
 def rho4(c, k):
     """RN((2T - kappa)^2 / 4): the shift rule in the scale of a' (L8f)."""
