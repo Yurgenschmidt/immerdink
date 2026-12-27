@@ -54,6 +54,7 @@ extern __shared__ __align__(16) double hw_k8_smem[];
 
 namespace k8 {
 #define IMD_K8_DV __device__ __forceinline__
+#define IMD_K8_CALL __device__ __noinline__  // a function of its own in the machine code, see run_part
 IMD_K8_DV double lds(int o) { return hw_k8_smem[o]; }
 IMD_K8_DV double2 lds2(int o) { return *reinterpret_cast<const double2*>(hw_k8_smem + o); }
 IMD_K8_DV unsigned sadr(int o) {
@@ -125,6 +126,7 @@ IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: with
 }  // namespace k8
 #else
 #define IMD_K8_DV inline
+#define IMD_K8_CALL inline
 #endif  // IMD_K8_EMU
 
 template <int TM_, int TN_, bool AK, bool BK>
@@ -231,14 +233,12 @@ struct HwK8 {
     const double *pa, *pb;
     int64_t ia, ib, sa, sb;  // per copy, per step
     int da, db;
-    int la, lb;              // the rows of A / columns of B from this thread's first one to the end of C (<= 0: none)
     IMD_K8_DV Copies(const Params& p, int sf) {
       const int tid = k8::tid_(), q = tid >> 3, l = tid & 7;
       const int ra = AK ? q : 16 * (q >> 4) + 2 * l, ha = AK ? 2 * l : q & 15;
       const int rb = BK ? q : 16 * (q >> 4) + 2 * l, hb = BK ? 2 * l : q & 15;
       const int64_t ka = 16 * int64_t{sf} + ha, kb = 16 * int64_t{sf} + hb;
       const int ia0 = m0(p) + ra, jb0 = n0(p) + rb;
-      la = p.m - ia0, lb = p.n - jb0;
       pa = p.A + k8::lds64(kOff) + (AK ? ia0 * p.lda + ka : ia0 + ka * p.lda);
       pb = p.B + k8::lds64(kOff + 1) + (BK ? jb0 * p.ldb + kb : jb0 + kb * p.ldb);
       ia = AK ? Q * p.lda : int64_t{Q}, ib = BK ? Q * p.ldb : int64_t{Q};
@@ -251,12 +251,24 @@ struct HwK8 {
     }
     // The same for a partial tile. Which copies exist does not change along K. The places of the others may hold
     // anything: a missing row of A or column of B only reaches the sums of that row or column, which store() skips.
-    IMD_K8_DV void copy_part(int e, int wr) const {
-      const int n = e < NA ? la - Q * e : lb - Q * (e - NA);
-      if (n <= 0) return;
+    // sizes: bits 2 e and 2 e + 1 hold copy e's size in units of 8 bytes (0: no such row or column).
+    IMD_K8_DV static int part_sizes(const Params& p) {
+      const int tid = k8::tid_(), q = tid >> 3, l = tid & 7, rf = 16 * (q >> 4) + 2 * l;
+      const int la = p.m - m0(p) - (AK ? q : rf), lb = p.n - n0(p) - (BK ? q : rf);
+      int v = 0;
+#pragma unroll
+      for (int e = 0; e < NA + NB; ++e) {
+        const int n = e < NA ? la - Q * e : lb - Q * (e - NA);  // rows / columns from this copy's first one to the end
+        v |= (n <= 0 ? 0 : (e < NA ? AK : BK) || n > 1 ? 2 : 1) << 2 * e;
+      }
+      return v;
+    }
+    IMD_K8_DV void copy_part(int e, int wr, int sizes) const {
+      const int n = sizes >> 2 * e & 3;
+      if (n == 0) return;
       if (e < NA ? AK : BK) copy(e, wr);
-      else if (e < NA) k8::cp16n(wr + da + Q * e, pa + e * ia, n > 1 ? 16 : 8);
-      else k8::cp16n(wr + db + Q * (e - NA), pb + (e - NA) * ib, n > 1 ? 16 : 8);
+      else if (e < NA) k8::cp16n(wr + da + Q * e, pa + e * ia, 8 * n);
+      else k8::cp16n(wr + db + Q * (e - NA), pb + (e - NA) * ib, 8 * n);
     }
     IMD_K8_DV void next() { pa += sa, pb += sb; }
   };
@@ -327,18 +339,23 @@ struct HwK8 {
                 : k8::lds(sb + 8 * (nj & ~1) + pos<false, TN>(g + 8 * (nj & 1), h));
     }
   }
+  // The interior steps, a multiple of 3 (whole turns: slots and ring are back at phase 0); step s + 2 is a full step.
+  IMD_K8_DV static int turns(const Params& p) {
+    const int n = p.k / 16 - 2;
+    return n < 3 ? 0 : n - n % 3;
+  }
   // One step of phase U. Full: an interior step of a full tile; Part: of a partial one; Edge: any size and alignment,
   // and it may be the last one.
   enum Step { Full, Part, Edge_ };
   template <int U, Step M, class F>
   IMD_K8_DV static void stream_step(double (&acc)[NJ][MI][4], double (&ah)[3][2 * SH], double (&bc)[3][SH],
-                                    Copies& cp, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
+                                    Copies& cp, int sizes, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
     constexpr int r0 = U * STAGE, r1 = (U + 1) % 3 * STAGE, w2 = (U + 2) % 3 * STAGE;
     constexpr int A0 = (3 - U) % 3, A1 = (4 - U) % 3, A0n = (5 - U) % 3, A1n = A0;  // half-sets, this and next step
     constexpr int NCP = (NA + NB) / 4;  // NJ = 8
     constexpr bool Edge = M == Edge_;
     const auto copy = [&](int x) {
-      if (M == Part) cp.copy_part(x, w2);
+      if (M == Part) cp.copy_part(x, w2, sizes);
       else cp.copy(x, w2);
     };
     if (!Edge) k8::count_interior();
@@ -367,7 +384,7 @@ struct HwK8 {
       if (c == NJ - 1 && more) load_ah(ah[A1n], 1, 0, SH, r1 + wa, g, t);
     }
   }
-  template <class F>
+  template <bool PART, class F>
   IMD_K8_DV static void stream(const Params& p, double (&acc)[NJ][MI][4], int wa, int wb, int g, int t, int& sf,
                                const F& fetch_step) {
     static_assert(ST == 3 && MI == 2 && (NJ == 8 ? NA + NB == 8 || NA + NB == 12 : NJ == 4 && NA + NB == 6), "the copies fit before the wait");
@@ -375,33 +392,24 @@ struct HwK8 {
     load_ah(ah[0], 0, 0, SH, wa, g, t), load_ah(ah[1], 1, 0, SH, wa, g, t);
     load_bc(bc[0], 0, wb, g, t), load_bc(bc[1], 1, wb, g, t);
     Copies cp(p, sf);  // the loop's first copy is step 2
-    const bool full = interior(p);
-    int s = 0, nint = p.va && p.vb ? p.k / 16 - 2 : 0;  // interior: step s + 2 is a full step that exists
-    nint = nint < 3 ? 0 : nint - nint % 3;              // whole turns: slots and ring are back at phase 0
+    const int sizes = PART ? Copies::part_sizes(p) : 0;
+    int s = 0, nint = PART || interior(p) ? turns(p) : 0;
     const auto e = [&](int x) { return x + 1 < p.steps; };
-    if (full) {
+    constexpr Step M = PART ? Part : Full;
 #pragma unroll 1
-      for (; s < nint; s += 3) {
-        stream_step<0, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-        stream_step<1, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-        stream_step<2, Full>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-      }
-    } else {
-#pragma unroll 1
-      for (; s < nint; s += 3) {
-        stream_step<0, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-        stream_step<1, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-        stream_step<2, Part>(acc, ah, bc, cp, fetch_step, true, wa, wb, g, t);
-      }
+    for (; s < nint; s += 3) {
+      stream_step<0, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
+      stream_step<1, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
+      stream_step<2, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
     }
     sf += nint;  // the ring's write position is unchanged after whole turns
 #pragma unroll 1
     while (s < p.steps) {
-      stream_step<0, Edge_>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
+      stream_step<0, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
       if (++s >= p.steps) break;
-      stream_step<1, Edge_>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
+      stream_step<1, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
       if (++s >= p.steps) break;
-      stream_step<2, Edge_>(acc, ah, bc, cp, fetch_step, e(s), wa, wb, g, t);
+      stream_step<2, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
       ++s;
     }
   }
@@ -409,6 +417,18 @@ struct HwK8 {
 
   IMD_K8_DV static void run(const Params& p) {
     if ((k8::cy_() << p.lg_strip) + (k8::cx_() & ((1 << p.lg_strip) - 1)) >= p.tiles_n) return;
+#if IMD_K8_LOOP == 2
+    if ((TM == 128 || IMD_K8_W64 == 2) && p.va && p.vb && turns(p) > 0 && !interior(p)) return run_part(p);
+#endif
+    run_tile<false>(p);
+  }
+  // A partial tile, as a function of its own. Inlined next to the full tiles' loop it took their registers: 232 became 253
+  // on 128x128, with spills inside the full tiles' loop, and full tiles lost 1 % (H200). Params by value: a reference
+  // would put the kernel's parameters on the stack for full tiles too.
+  IMD_K8_CALL static void run_part(Params p) { run_tile<true>(p); }
+
+  template <bool PART>
+  IMD_K8_DV static void run_tile(const Params& p) {
     // The operands' offsets for this lambda, found once (a table load, a 64-bit modulo: a call) and kept in shared
     // memory, read by every step's copies: neither the call nor 4 more registers in the loop (k8 job 16885250:
     // the call in the loop cost 14 % per clock).
@@ -440,7 +460,7 @@ struct HwK8 {
     const int wa = wm * WM * (AK ? 16 : 1), wb = 16 * TM + wn * WN * (BK ? 16 : 1);
 #if IMD_K8_LOOP == 2
     if constexpr (TM == 128 || IMD_K8_W64 == 2) {
-      stream(p, acc, wa, wb, g, t, sf, fetch_step);
+      stream<PART>(p, acc, wa, wb, g, t, sf, fetch_step);
       k8::wait_group<0>();
       store(p, acc, p.z0 + k8::cz_());
       return;
@@ -607,4 +627,5 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
 #endif  // IMD_K8_EMU
 
 #undef IMD_K8_DV
+#undef IMD_K8_CALL
 }  // namespace imd::kernels
