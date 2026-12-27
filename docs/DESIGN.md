@@ -7057,7 +7057,9 @@ and stands still whenever that warp waits. On an H200, 1024³ on 64×128 went fr
 and the stream loop, the FP64 unit from 64 to 82 % busy; with two blocks per SM the gain was 1 to 5 %.
 *Partial tiles* (the last row or column of tiles, when m or n is not a multiple of the tile) run the same loop: which copies exist does not
 change along K, so each copy has a fixed count. The other places in shared memory may hold anything, since a missing row
-of A or column of B only reaches sums that are not stored. The first and last steps of K use guarded copies.
+of A or column of B only reaches sums that are not stored. The first and last steps of K use guarded copies. A partial tile
+is a function of its own in the machine code (`run_part`): inlined next to the full tiles' loop, it took their registers and full tiles lost 1 %.
+On an H200, shapes with partial tiles gained 8 to 11 %, and full tiles lose at most about 0.5 % on short calls.
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
