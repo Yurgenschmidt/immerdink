@@ -1118,7 +1118,7 @@ typedef struct {
   /* ---- v16 (§6i.5) ---- */
   uint32_t uncalibrated_phases; /* bit i: phase[i] is an uncalibrated roofline (a LOWER bound;
                             its interval is [time, time]); 0: every phase calibrated       */
-  int32_t hw_tile;       /* HWGEMM: the tile predicted (0 128x128, 1 64x128, 2 64x64); else -1 */
+  int32_t hw_tile;       /* HWGEMM: the tile predicted (0 128x128, 1 64x128, 2 64x64, 3 128x64); else -1 */
   int64_t hw_slab;       /* HWGEMM: the slab length L (k without slabs); else 0             */
   int64_t hw_slabs;      /* HWGEMM: the number of slabs S; else 0                           */
   /* ---- v30 (§6c.14) ---- */

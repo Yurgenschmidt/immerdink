@@ -40,6 +40,10 @@ hwv_bpack  | ikl,kjl->ijl | i=200,j=400,k=300,l=100       | imd,cutensor | 8 | -
 # --- issue 75 J3 (2026-12-11): the routed k8 loop (default k >= 1024, §6i.7), long K, the pipelined along-rows pack
 hw_rt1008  | ik,jk->ij | i=4096,j=4096,k=1008             | imd | 8 | --mode hwgemm --reps 50 --max-seconds 1
 hw_rt1024  | ik,jk->ij | i=4096,j=4096,k=1024             | imd | 8 | --mode hwgemm --reps 50 --max-seconds 1
+# 64x128 and 64x64 tiles just below their routing limit (k = 1024): stage 1, limited by its flops. Without such calls the fit
+# cannot tell hw_gemm.own (the own kernel's time per flop beyond stage 1's) from hw_gemm.flop
+hw_st1008  | ik,jk->ij | i=1024,j=1024,k=1008             | imd | 8 | --mode hwgemm --reps 200 --max-seconds 1
+hw_sf1008  | ik,jk->ij | i=1764,j=256,k=1008              | imd | 8 | --mode hwgemm --reps 200 --max-seconds 1
 hw_ordp    | ik,jk->ij | i=512,j=4096,k=8192              | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1
 hw_rtb     | lik,ljk->lij | l=16,i=1024,j=1024,k=1024     | imd | 8 | --mode hwgemm --reps 50 --max-seconds 1
 hw_prows   | ikl,kjl->ijl | i=1024,j=1024,k=1024,l=16     | imd,cutensor | 8 | --mode hwgemm --reps 50 --max-seconds 1

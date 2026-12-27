@@ -426,7 +426,7 @@ constexpr int kCostColumnStore = 30; // ... if C's neighbours are p columns apar
 constexpr int kCostReread = 32;      // one element read from memory once more (estimate)
 constexpr int kCostTile = 128;       // a tile's fixed work, in steps of k (estimate)
 constexpr int64_t kCostCache = int64_t{24} << 20;  // an operand up to this size stays in L2
-constexpr int kTileWeight[kHwTileCount] = {24, 25, 28};  // per flop, over 24
+constexpr int kTileWeight[kHwTileCount] = {24, 25, 28, 26};  // per flop, over 24
 i128 hw_cost(Lowered lw) {
   hw_orders(&lw);
   const HwView v = hw_view(lw);
@@ -555,8 +555,10 @@ HwView hw_view(const Lowered& lw) {
   int64_t b = 1;
   for (const FusedMode& f : lw.fused[L]) {
     b *= f.extent;
-    for (int x = 0; x < 2; ++x)
+    for (int x = 0; x < 2; ++x) {
       if (f.stride[x] != 0) v.batches[x] = b;
+      if (f.extent > 1 && f.stride[x] % 2 != 0) v.bat_even[x] = false;
+    }
   }
   v.need_vec = !v.acc[kA].affine || !v.acc[kB].affine || !v.acc[kC].affine || !v.batch_affine;
   return v;
