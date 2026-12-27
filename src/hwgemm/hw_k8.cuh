@@ -27,6 +27,8 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 // The main loop (experiment, issue 75): 0 = the plain loop; 1 = its interior steps interleaved; 2 = m16n8k16 as a
 // stream (64x128: with IMD_K8_W64 2, else 0). All give the same bits. "Interior" is explained at interior_interleaved.
@@ -38,6 +40,18 @@
 // leave a scheduler empty whenever its warp waits. H200, 1024^3: 0 40.6, 1 42.6, 2 47.9 TFLOPS.
 #ifndef IMD_K8_W64
 #define IMD_K8_W64 2
+#endif
+// The 64x64 tile: 1 = four warps of 32 x 32, 2 = eight warps of 16 x 32.
+#ifndef IMD_K8_S64
+#define IMD_K8_S64 2
+#endif
+// Ring buffers of the stream loop, 3 or 6 (copies go out 2 or 5 steps ahead of their use), for the 64x64 and the 64x128
+// tile. A 64x64 step takes about 0.3 us on an H200, so 2 steps do not cover a read from DRAM.
+#ifndef IMD_K8_ST64
+#define IMD_K8_ST64 6
+#endif
+#ifndef IMD_K8_ST128
+#define IMD_K8_ST128 3
 #endif
 
 #ifndef IMD_K8_EMU
@@ -131,14 +145,16 @@ IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: with
 
 template <int TM_, int TN_, bool AK, bool BK>
 struct HwK8 {
-  static constexpr int TM = TM_, TN = TN_, ST = 3, IK = 8;
-  static constexpr int WM = 32, WN = TM_ == 64 && IMD_K8_W64 ? 32 : 64, MI = WM / 16, NJ = WN / 8;  // warp tile; mma tiles in it
-  static constexpr int kThreads = TM / WM * (TN / WN) * 32;           // 256 (128x128), 128 (64x128 with 4 warps, 128x64)
+  static constexpr int TM = TM_, TN = TN_, IK = 8;
+  static constexpr int ST = IMD_K8_LOOP != 2 || TM_ != 64 ? 3 : TN_ == 64 ? IMD_K8_ST64 : IMD_K8_ST128;
+  static constexpr int WM = TM_ == 64 && TN_ == 64 && IMD_K8_S64 == 2 && IMD_K8_LOOP == 2 ? 16 : 32, WN = TM_ == 64 && (IMD_K8_W64 || TN_ == 64) ? 32 : 64, MI = WM / 16, NJ = WN / 8;  // warp tile; mma tiles in it
+  static constexpr int kThreads = TM / WM * (TN / WN) * 32;           // 256 (128x128, 64x128), 128 (64x128 with 4 warps, 128x64, 64x64 with 4)
   static constexpr int KH = IK / 4, GR = 16 / IK;   // h per thread and mma row; groups per step
   static constexpr int STAGE = (TM + TN) * 16;      // one ring buffer, in doubles
   static constexpr int kOff = ST * STAGE;           // A's and B's offsets for this lambda (2 x int64)
   static constexpr int kSmemBytes = (kOff + 2) * 8;
-  static_assert((TM == 64 || TM == 128) && (TN == 128 || (TN == 64 && TM == 128)), "the 128x128, 64x128 and 128x64 tiles");
+  static_assert((TM == 64 || TM == 128) && (TN == 64 || TN == 128), "the 128x128, 64x128, 128x64 and 64x64 tiles");
+  static constexpr bool kStream = IMD_K8_LOOP == 2 && (TM == 128 || TN == 64 || IMD_K8_W64 == 2);
 
   struct Params {
     const double *A, *B;                // this lambda's operand: base + offset (in run)
@@ -270,6 +286,24 @@ struct HwK8 {
       else if (e < NA) k8::cp16n(wr + da + Q * e, pa + e * ia, 8 * n);
       else k8::cp16n(wr + db + Q * (e - NA), pb + (e - NA) * ib, 8 * n);
     }
+    // A partial tile with an even number of rows and columns (where they are copied in pairs), without branches: a copy
+    // whose row or column does not exist reads the tile's first one instead. All its copies have 16 bytes.
+    static IMD_K8_DV bool even(const Params& p) { return (AK || (p.m - m0(p)) % 2 == 0) && (BK || (p.n - n0(p)) % 2 == 0); }
+    IMD_K8_DV int clamp(const Params& p) {  // bit e: copy e exists
+      const int tid = k8::tid_(), q = tid >> 3, l = tid & 7, rf = 16 * (q >> 4) + 2 * l;
+      const int ra = AK ? q : rf, rb = BK ? q : rf, la = p.m - m0(p) - ra, lb = p.n - n0(p) - rb;
+      if (la <= 0) pa -= AK ? ra * p.lda : int64_t{ra};
+      if (lb <= 0) pb -= BK ? rb * p.ldb : int64_t{rb};
+      int v = 0;
+#pragma unroll
+      for (int e = 0; e < NA + NB; ++e) v |= (e < NA ? la - Q * e > 0 : lb - Q * (e - NA) > 0) << e;
+      return v;
+    }
+    IMD_K8_DV void copy_clamped(int e, int wr, int have) const {
+      const bool h = have >> e & 1;
+      if (e < NA) k8::cp16(wr + da + (AK ? 16 * Q : Q) * e, pa + (h ? e * ia : 0));
+      else k8::cp16(wr + db + (BK ? 16 * Q : Q) * (e - NA), pb + (h ? (e - NA) * ib : 0));
+    }
     IMD_K8_DV void next() { pa += sa, pb += sb; }
   };
   // Whether this block has interior steps: a full tile, both operands copied 16 bytes at a time.
@@ -320,10 +354,12 @@ struct HwK8 {
 #if IMD_K8_LOOP == 2
   // The streaming loop, m16n8k16: one mma covers a step's 16 values of K. Fragments are loaded a few mma ahead of
   // their use, so three half-sets of A and three columns of B are live instead of two whole groups.
-  // Step s has phase u = s mod 3; buffer u holds it, so every ring offset is a constant of the phase.
-  //   A's row block 0 is in half-set (3 - u) % 3, row block 1 in (4 - u) % 3; the third is free.
+  // Step s has phase U = s mod ST; buffer U holds it, so every ring offset is a constant of the phase. ST is 3 or 6; below,
+  // u = s mod 3. (With six buffers, three copies of the code and a variable offset cost 3 to 6 % at k = 4096 on an H200.)
+  //   A's row block 0 is in half-set (3 - u) % 3, row block 1 in (4 - u) % 3; the third is free. With one row block
+  //   (MI = 1) it is in half-set u.
   //   B's column c is in slot (NJ u + c) % 3. Both maps repeat after 3 steps (3 NJ columns).
-  // In step s, between single mma: the copies of step s + 2 (into the buffer the last barrier released), column c + 2
+  // In step s, between single mma: the copies of step s + ST - 1 (into the buffer the last barrier released), column c + 2
   // of B, one wait and barrier after column NJ - 3 (all reads of buffer u are issued; step s + 1 has landed), then the
   // first reads of step s + 1. A register is reloaded only after the mma that follows its last use was issued.
   static constexpr int SH = 4;  // h per thread and mma row, m16n8k16
@@ -339,23 +375,33 @@ struct HwK8 {
                 : k8::lds(sb + 8 * (nj & ~1) + pos<false, TN>(g + 8 * (nj & 1), h));
     }
   }
-  // The interior steps, a multiple of 3 (whole turns: slots and ring are back at phase 0); step s + 2 is a full step.
-  IMD_K8_DV static int turns(const Params& p) {
-    const int n = p.k / 16 - 2;
-    return n < 3 ? 0 : n - n % 3;
+  // Whether the interior steps after the last whole turn run as such. Not with 128 rows: all registers are taken there,
+  // and the second copy of the steps made the full tiles' loop spill (H200: -1.6 to -2.8 %).
+  static constexpr bool kTail = TM == 64;
+  // The interior steps: those whose copy, step s + ST - 1, is a full step of K that exists.
+  // Without the tail only whole turns (ST steps) count.
+  IMD_K8_DV static int nfull(const Params& p) {
+    const int n = p.k / 16 - (ST - 1);
+    return kTail ? n : n < ST ? 0 : n - n % ST;
   }
-  // One step of phase U. Full: an interior step of a full tile; Part: of a partial one; Edge: any size and alignment,
-  // and it may be the last one.
-  enum Step { Full, Part, Edge_ };
+  // f(0), f(1), ... with constant arguments, until one returns false.
+  template <int... U, class F>
+  IMD_K8_DV static void turn(std::integer_sequence<int, U...>, const F& f) {
+    (void)(f(std::integral_constant<int, U>{}) && ...);
+  }
+  // One step of phase U. Full: an interior step of a full tile; Part: of a partial one with even sizes; Odd: of any
+  // partial one; Edge: any size and alignment, and it may be the last one.
+  enum Step { Full, Part, Odd, Edge_ };
   template <int U, Step M, class F>
   IMD_K8_DV static void stream_step(double (&acc)[NJ][MI][4], double (&ah)[3][2 * SH], double (&bc)[3][SH],
                                     Copies& cp, int sizes, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
-    constexpr int r0 = U * STAGE, r1 = (U + 1) % 3 * STAGE, w2 = (U + 2) % 3 * STAGE;
-    constexpr int A0 = (3 - U) % 3, A1 = (4 - U) % 3, A0n = (5 - U) % 3, A1n = A0;  // half-sets, this and next step
+    constexpr int u = U % 3, r0 = U * STAGE, r1 = (U + 1) % ST * STAGE, w2 = (U + ST - 1) % ST * STAGE;
+    constexpr int A0 = MI == 1 ? u : (3 - u) % 3, A1 = (4 - u) % 3, A0n = MI == 1 ? (u + 1) % 3 : (5 - u) % 3, A1n = A0;  // half-sets, this and next step
     constexpr int NCP = (NA + NB) / 4;  // NJ = 8
     constexpr bool Edge = M == Edge_;
     const auto copy = [&](int x) {
-      if (M == Part) cp.copy_part(x, w2, sizes);
+      if (M == Part) cp.copy_clamped(x, w2, sizes);
+      else if (M == Odd) cp.copy_part(x, w2, sizes);
       else cp.copy(x, w2);
     };
     if (!Edge) k8::count_interior();
@@ -374,43 +420,68 @@ struct HwK8 {
         copy(NCP * c);
         if (NCP == 3) copy(3 * c + 2);
       }
-      if (!Edge && NJ == 4 && c < 2) copy(3 * c), copy(3 * c + 1);  // six copies, before column 1's wait
-      if (!Edge && NJ == 4 && c == 1) copy(5);
+      if (!Edge && NJ == 4 && c < 2) {  // four, six or eight copies, before column 1's wait
+        constexpr int H = (NA + NB) / 2;
+#pragma unroll
+        for (int x = 0; x < (c == 0 ? 2 : H); ++x) copy(H * c + x);
+      }
       if (!Edge && c == NJ / 2 - (NJ == 4)) k8::commit(), cp.next();
-      k8::mma16(acc[c][1], ah[A1], bc[k0]);
+      if constexpr (MI == 2) k8::mma16(acc[c][1], ah[A1], bc[k0]);
       if (!Edge && NJ == 8 && c < 4) copy(NCP * c + 1);
-      if (!Edge && NJ == 4 && c == 0) copy(2);
+      if (!Edge && NJ == 4 && c == 0) {
+#pragma unroll
+        for (int x = 2; x < (NA + NB) / 2; ++x) copy(x);
+      }
       if (c == NJ - 3) k8::wait_group<ST - 2>(), k8::sync();
-      if (c == NJ - 1 && more) load_ah(ah[A1n], 1, 0, SH, r1 + wa, g, t);
+      if (MI == 2 && c == NJ - 1 && more) load_ah(ah[A1n], 1, 0, SH, r1 + wa, g, t);
     }
   }
-  template <bool PART, class F>
+  template <Step M, class F>
   IMD_K8_DV static void stream(const Params& p, double (&acc)[NJ][MI][4], int wa, int wb, int g, int t, int& sf,
-                               const F& fetch_step) {
-    static_assert(ST == 3 && MI == 2 && (NJ == 8 ? NA + NB == 8 || NA + NB == 12 : NJ == 4 && NA + NB == 6), "the copies fit before the wait");
+                               int& wr, const F& fetch_step) {
+    static_assert((ST == 3 || ST == 6) && (NJ == 8 ? MI == 2 && (NA + NB == 8 || NA + NB == 12) : NJ == 4 && NA + NB >= 4 && NA + NB <= 8), "the copies fit before the wait");
     double ah[3][2 * SH], bc[3][SH];
-    load_ah(ah[0], 0, 0, SH, wa, g, t), load_ah(ah[1], 1, 0, SH, wa, g, t);
+    load_ah(ah[0], 0, 0, SH, wa, g, t);
+    if (MI == 2) load_ah(ah[1], 1, 0, SH, wa, g, t);
     load_bc(bc[0], 0, wb, g, t), load_bc(bc[1], 1, wb, g, t);
-    Copies cp(p, sf);  // the loop's first copy is step 2
-    const int sizes = PART ? Copies::part_sizes(p) : 0;
-    int s = 0, nint = PART || interior(p) ? turns(p) : 0;
+    Copies cp(p, sf);  // the loop's first copy is step ST - 1
+    const int sizes = M == Part ? cp.clamp(p) : M == Odd ? Copies::part_sizes(p) : 0;
+    int s = 0;
+    const int nint = M != Full || interior(p) ? nfull(p) : 0;
     const auto e = [&](int x) { return x + 1 < p.steps; };
-    constexpr Step M = PART ? Part : Full;
 #pragma unroll 1
-    for (; s < nint; s += 3) {
+    for (; kTail ? s + ST <= nint : s < nint; s += ST) {  // whole turns: slots and ring are back at phase 0
       stream_step<0, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
       stream_step<1, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
       stream_step<2, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
+      if constexpr (ST == 6) {
+        stream_step<3, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
+        stream_step<4, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
+        stream_step<5, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
+      }
     }
-    sf += nint;  // the ring's write position is unchanged after whole turns
+    sf += s;  // the ring's write position is unchanged after whole turns
 #pragma unroll 1
-    while (s < p.steps) {
-      stream_step<0, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
-      if (++s >= p.steps) break;
-      stream_step<1, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
-      if (++s >= p.steps) break;
-      stream_step<2, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
-      ++s;
+    while (s < p.steps) {  // with kTail the last interior steps, then the guarded ones
+      if constexpr (kTail) {
+        turn(std::make_integer_sequence<int, ST>{}, [&](auto v) {
+          if (s < nint) {
+            stream_step<decltype(v)::value, M>(acc, ah, bc, cp, sizes, fetch_step, true, wa, wb, g, t);
+            ++sf, wr = wr == (ST - 1) * STAGE ? 0 : wr + STAGE;
+          } else {
+            stream_step<decltype(v)::value, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
+          }
+          return ++s < p.steps;
+        });
+      } else {  // written out: through turn() the 128-row kernels got slower code for these steps (H200: -2 to -3 % at k = 128)
+        static_assert(kTail || ST == 3, "three steps");
+        stream_step<0, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
+        if (++s >= p.steps) break;
+        stream_step<1, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
+        if (++s >= p.steps) break;
+        stream_step<2, Edge_>(acc, ah, bc, cp, 0, fetch_step, e(s), wa, wb, g, t);
+        ++s;
+      }
     }
   }
 #endif
@@ -418,7 +489,7 @@ struct HwK8 {
   IMD_K8_DV static void run(const Params& p) {
     if ((k8::cy_() << p.lg_strip) + (k8::cx_() & ((1 << p.lg_strip) - 1)) >= p.tiles_n) return;
 #if IMD_K8_LOOP == 2
-    if ((TM == 128 || IMD_K8_W64 == 2) && p.va && p.vb && turns(p) > 0 && !interior(p)) return run_part(p);
+    if (kStream && p.va && p.vb && nfull(p) > 0 && !interior(p)) return run_part(p);
 #endif
     run_tile<false>(p);
   }
@@ -459,8 +530,10 @@ struct HwK8 {
     for (int x = 0; x < NJ * MI * 4; ++x) acc[x / (MI * 4)][x / 4 % MI][x % 4] = 0.0;
     const int wa = wm * WM * (AK ? 16 : 1), wb = 16 * TM + wn * WN * (BK ? 16 : 1);
 #if IMD_K8_LOOP == 2
-    if constexpr (TM == 128 || IMD_K8_W64 == 2) {
-      stream<PART>(p, acc, wa, wb, g, t, sf, fetch_step);
+    if constexpr (kStream) {
+      if constexpr (!PART) stream<Full>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
+      else if (kTail && Copies::even(p)) stream<Part>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
+      else stream<Odd>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       k8::wait_group<0>();
       store(p, acc, p.z0 + k8::cz_());
       return;
@@ -596,7 +669,8 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
   p.A = c.A.base, p.B = c.B.base, p.lda = c.A.ld, p.ldb = c.B.ld;
   p.a_bs = c.A.bstride, p.b_bs = c.B.bstride, p.a_bat = c.A.bat, p.b_bat = c.B.bat;
   p.a_shared = c.A.shared, p.b_shared = c.B.shared;
-  p.va = hw_k8_vec(c.A), p.vb = hw_k8_vec(c.B);
+  // Where rows (columns) are contiguous the first one must be even too. The host's blocks start at multiples of 64.
+  p.va = hw_k8_vec(c.A) && (AK || c.i_begin % 2 == 0), p.vb = hw_k8_vec(c.B) && (BK || c.j_begin % 2 == 0);
   p.C = c.C, p.c_si = c.c_si, p.c_sj = c.c_sj, p.c_bs = c.c_bstride, p.c_lam0 = c.c_lam0;
   p.c_row = c.c_row, p.c_col = c.c_col, p.c_bat = c.c_bat;
   p.i0 = static_cast<int>(c.i_begin), p.c_i0 = static_cast<int>(c.c_i0);

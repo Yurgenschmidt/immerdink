@@ -846,15 +846,16 @@ def plan_route(lib, A, B, Cd, tile):
 
 def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
     """Step 2 (§6i.7 routing, hook imd_test_set_hw_route): fully affine plans with row-major C on
-    the 128x128 / 64x128 tiles and k >= kmin run through the own kernel (k8 on sm_90). Which plans
-    route: by default k >= 128 on 128x128 and k >= 1024 on 64x128 (hw_rules.hpp; set_hw_route(-1) restores it, -2
-    turns routing off), never on the 64x64 tile, with k < kmin or outside compute capability 9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
+    every tile and k >= kmin run through the own kernel (k8 on sm_90). Which plans
+    route: by default k >= 128 on 128x128 and k >= 1024 on 64x128 and 64x64 (hw_rules.hpp; set_hw_route(-1) restores it, -2
+    turns routing off), never with k < kmin or outside compute capability 9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
     A's, so the GEMM's own C is row-major (index_map.cpp; only an empty I or J leaves it column-
     major). The routed calls are bit-identical to DIRECT (every layout of A, B and C, narrow
     columns, batches, alpha = 0 included), and with --shim launch the plan's count."""
     n = 0
     sm90 = 1 if cc_major == 9 else 0
-    for (tile, k_, want) in ((0, 127, 0), (0, 128, sm90), (1, 1023, 0), (1, 1024, sm90), (2, 4096, 0)):
+    for (tile, k_, want) in ((0, 127, 0), (0, 128, sm90), (1, 1023, 0), (1, 1024, sm90),
+                             (2, 1023, 0), (2, 1024, sm90)):
         A, B, Cd = gemm_case(300, 260, k_, 1, "r", "c", "r")
         if plan_route(lib, A, B, Cd, tile) != want:
             raise Fail(f"route: tile {tile} k {k_} at the default limit: {1 - want}, want {want}")
@@ -868,7 +869,7 @@ def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
     lib.lib.imd_test_set_hw_route(0)
     try:
         for (la, lb, lc, tile, want) in (("r", "c", "r", 0, sm90), ("c", "r", "r", 1, sm90),
-                                         ("r", "r", "c", 0, sm90), ("r", "c", "r", 2, 0)):
+                                         ("r", "r", "c", 0, sm90), ("r", "c", "r", 2, sm90)):
             A, B, Cd = gemm_case(300, 260, 64, 1, la, lb, lc)
             got = plan_route(lib, A, B, Cd, tile)
             if got != want:
@@ -878,7 +879,7 @@ def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
         if plan_route(lib, A, B, Cd, 0) != 0:
             raise Fail("route: k 64 < kmin 65 routes")
         lib.lib.imd_test_set_hw_route(0)
-        tiles = (0, 1) if cc_major == 9 else (2,)
+        tiles = (0, 1, 2) if cc_major == 9 else (2,)
         shapes = [(129, 127, 17, 1, 0), (300, 260, 250, 3, 1), (65, 700, 64, 2, 0)]
         for (i_, j_, k_, b_, gap) in shapes[: 2 if quick else 3]:
             for la in "rc":

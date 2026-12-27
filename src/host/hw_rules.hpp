@@ -40,14 +40,15 @@ constexpr bool hw_fp64_class(int cc_major) { return cc_major >= 8; }
 
 // §6i.7 routing (issue 75 step 2): a fully affine call runs through the own kernel (the k8 loop)
 // instead of stage 1's CUTLASS GemmUniversal when it is on the Sm90 family, the GEMM's own C is
-// row-major and k is at least the tile's limit; always on 128x64, which stage 1 does not have; never on
-// 64x64. The limits: 128x128 (the stream loop) from 128: on an H200 k = 128 to 512 gained 4 to 9 % (aqb, 2048^2,
-// 4096^2), k = 700 0 to 1 %, k = 16 to 64 lost 1 to 2 %. 64x128 (the plain loop) from 1024: k = 1536
-// gained 3 to 4 % on H100 and H200, k = 800 (zpq) lost 3 %.
+// row-major and k is at least the tile's limit; always on 128x64, which stage 1 does not have. The
+// limits (H200): 128x128 from 128: k = 128 to 512 gained 4 to 9 % (aqb, 2048^2, 4096^2), k = 700 0 to
+// 1 %, k = 16 to 64 lost 1 to 2 %. 64x128 from 1024: k = 1536 gained 3 to 4 %, k = 800 (zpq) lost 3 %.
+// 64x64 from 1024: 1764 x 256 gained 5 to 7 % at k = 1024, 16 % at 4096, and lost 5 to 8 % at 512; below
+// the limit the own kernel, too, runs CUTLASS's loop on this tile (hw_own_sm90.cu).
 constexpr int64_t hw_route_kmin_of(int32_t tile) { return tile == kHw128x128 ? 128 : 1024; }
-constexpr int64_t kHwRouteDefault = INT64_MIN;  // kmin: the limits above; >= 0: this one for both tiles; other < 0: never
+constexpr int64_t kHwRouteDefault = INT64_MIN;  // kmin: the limits above; >= 0: this one for every tile; other < 0: never
 constexpr bool hw_route_rule(bool fully_affine, bool c_row, bool sm90, int32_t tile, int64_t k, int64_t kmin) {
-  if (!fully_affine || !c_row || !sm90 || tile == kHw64x64) return false;
+  if (!fully_affine || !c_row || !sm90) return false;
   if (tile == kHw128x64) return true;
   if (kmin == kHwRouteDefault) kmin = hw_route_kmin_of(tile);
   return kmin >= 0 && k >= kmin;
