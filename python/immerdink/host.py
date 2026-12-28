@@ -1392,7 +1392,7 @@ class Prediction:
     err_status: str = "UNCHECKED"  # "MET" / "MISSED" with a target; imd_perf_predict_pack: 0
     err_metric: str = "NORMWISE"
     uncalibrated_phases: int = 0  # v16 (§6i.5): bit i = phases[i] is a roofline lower bound
-    hw_tile: int = -1             # HWGEMM: tile (0 128x128, 1 64x128, 2 64x64), slab length L
+    hw_tile: int = -1             # HWGEMM: tile (0 128x128, 1 64x128, 2 64x64, 3 128x64, 4 32x64), slab length L
     hw_slab: int = 0              # and slab count S
     hw_slabs: int = 0
     floor_s: float = 0.0          # v30 (§6c.14): the DRAM floor; time_s >= it (0: no l2_physical_bytes)

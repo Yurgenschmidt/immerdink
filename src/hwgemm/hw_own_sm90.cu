@@ -39,6 +39,18 @@ imd_status_t run_128x64(const HwOwnCall& c, cudaStream_t s) {  // the k8 loop on
     return c.B.k_contig ? K8<128, true, true, 64>::launch(c, s) : K8<128, true, false, 64>::launch(c, s);
   return c.B.k_contig ? K8<128, false, true, 64>::launch(c, s) : K8<128, false, false, 64>::launch(c, s);
 }
+// The stream loop only (hw_rules.hpp kHw32x64). Without it (a build option, the hook imd_test_set_hw_k8) the plan's tile stays 32x64,
+// and the call runs 64x64: the same bits.
+imd_status_t run_32x64(const HwOwnCall& c, cudaStream_t s) {
+#if IMD_K8_LOOP == 2
+  if (hw_k8()) {
+    if (c.A.k_contig)
+      return c.B.k_contig ? K8<32, true, true, 64>::launch(c, s) : K8<32, true, false, 64>::launch(c, s);
+    return c.B.k_contig ? K8<32, false, true, 64>::launch(c, s) : K8<32, false, false, 64>::launch(c, s);
+  }
+#endif
+  return run_tile<64, 64, 32, 32>(c, s);
+}
 }  // namespace
 
 cudaError_t hw_own_sm90_versions(int32_t* binary, int32_t* ptx) {
@@ -69,6 +81,7 @@ imd_status_t hw_own_sm90_run(const HwOwnCall& c, cudaStream_t stream) {
     case kHw64x128: return run_tile<64, 128, 32, 64>(c, stream);
     case kHw64x64: return run_tile<64, 64, 32, 32>(c, stream);
     case kHw128x64: return run_128x64(c, stream);
+    case kHw32x64: return run_32x64(c, stream);
     default: return IMD_STATUS_INVALID_VALUE;
   }
 }

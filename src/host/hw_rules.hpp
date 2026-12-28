@@ -12,7 +12,8 @@ namespace imd::detail {
 // The GEMM tiles (src/hwgemm/): 128x128 and 64x128 need the Sm90 kernel family; Sm80 has 64x64.
 // 128x64 (issue 75) is the k8 loop with half the columns, so two blocks fit on an SM: for a C at most 64 columns
 // wide past a multiple of 128. Only the own kernel has it (stage 1's CUTLASS GEMM does not).
-enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHw128x64 = 3, kHwTileCount = 4 };
+// 32x64 (issue 75) likewise, for a C of few tiles: twice as many tiles as with 64x64 keep more SMs busy (hw_fits_32x64).
+enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHw128x64 = 3, kHw32x64 = 4, kHwTileCount = 5 };
 constexpr int32_t kHwTileCutlass = 3;  // the tiles before this one exist on stage 1 and have a row of their own in the kernel tables
 
 // The tile rule: the tile with the smallest predicted time, for the GEMM's own m and n (a
@@ -49,7 +50,7 @@ constexpr int64_t hw_route_kmin_of(int32_t tile) { return tile == kHw128x128 ? 1
 constexpr int64_t kHwRouteDefault = INT64_MIN;  // kmin: the limits above; >= 0: this one for every tile; other < 0: never
 constexpr bool hw_route_rule(bool fully_affine, bool c_row, bool sm90, int32_t tile, int64_t k, int64_t kmin) {
   if (!fully_affine || !c_row || !sm90) return false;
-  if (tile == kHw128x64) return true;
+  if (tile == kHw128x64 || tile == kHw32x64) return true;
   if (kmin == kHwRouteDefault) kmin = hw_route_kmin_of(tile);
   return kmin >= 0 && k >= kmin;
 }
@@ -59,10 +60,22 @@ struct HwTileShape {
 };
 // 128x64's weights are fitted to 22 H200 cases with k = 16 to 8192 (issue 75, 2026-12-25); clock 8 to 10 with
 // power 19 to 22 picks the same tiles there.
-constexpr HwTileShape kHwTiles[kHwTileCount] = {{128, 128, 10, 16}, {64, 128, 10, 18}, {64, 64, 11, 22}, {128, 64, 10, 20}};
-// own: the call can run on the own kernel, which has the 128x64 tile.
-constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, bool sm90, int sms, bool own = true) {
+// 32x64 is not in the model below (hw_fits_32x64 picks it), and its weights are used nowhere: 13 from its time per step, 31 from
+// 1792 x 256, which runs in two rounds (H200).
+constexpr HwTileShape kHwTiles[kHwTileCount] = {{128, 128, 10, 16}, {64, 128, 10, 18}, {64, 64, 11, 22}, {128, 64, 10, 20}, {32, 64, 13, 31}};
+// The 32x64 tile is taken when all of C is at most one such tile per SM and k is long enough. An SM then has one tile whatever
+// the tile is, so the smallest is done first, although it takes 1.2 times as long per flop as 64x64. H200, 132 SMs, against the
+// library without it: 512^2 (128 tiles) +22, +48, +43, +39 % at k = 256, 512, 1024, 4096, 256^2 +25 to +64 %; at k = 128 +3 and +7 %.
+// In two rounds 1024 x 512 (256 tiles) loses 15 % at k = 2048.
+constexpr int64_t kHw32x64Kmin = 256;
+constexpr bool hw_fits_32x64(int64_t m, int64_t n, int64_t b, int64_t k, int sms) {
+  return k >= kHw32x64Kmin && i128{(m - 1) / 32 + 1} * ((n - 1) / 64 + 1) * b <= sms;
+}
+// own: the call can run on the own kernel, which has the 128x64 and the 32x64 tile. k = 0: without the 32x64 tile, for a choice
+// that must not depend on k or on the card.
+constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, int64_t k, bool sm90, int sms, bool own = true) {
   if (!sm90 || m <= 0 || n <= 0 || b <= 0 || sms <= 0) return kHw64x64;
+  if (own && hw_fits_32x64(m, n, b, k, sms)) return kHw32x64;
   const i128 useful = i128{m} * n * b;  // C's elements: fits int64 in a valid call
   int32_t best = kHw128x128;
   i128 least = 0;
@@ -79,26 +92,35 @@ constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, bool sm90, int s
   return best;
 }
 // The fastest measured of the three tiles (H100 and H200):
-static_assert(hw_tile_rule(1536, 1536, 1, true, 132) == kHw64x128);  // 144 tiles of 128x128: 2 rounds
-static_assert(hw_tile_rule(1024, 1024, 1, true, 132) == kHw64x128);
-static_assert(hw_tile_rule(256, 256, 1, true, 132) == kHw64x64);
-static_assert(hw_tile_rule(2048, 2048, 1, true, 132) == kHw128x128);
-static_assert(hw_tile_rule(3000, 3000, 1, true, 132) == kHw128x128);
-static_assert(hw_tile_rule(4096, 4096, 1, true, 132) == kHw128x128);
-static_assert(hw_tile_rule(8192, 8192, 1, true, 132) == kHw128x128);
-static_assert(hw_tile_rule(589824, 64, 1, true, 132) == kHw128x64);
-static_assert(hw_tile_rule(589824, 64, 1, true, 132, false) == kHw64x64);  // stage 1
-static_assert(hw_tile_rule(589824, 32, 1, true, 132) == kHw128x64);
-static_assert(hw_tile_rule(589824, 96, 1, true, 132) == kHw128x128);
-static_assert(hw_tile_rule(64, 589824, 1, true, 132) == kHw64x128);
-static_assert(hw_tile_rule(8192, 64, 1, true, 132) == kHw64x64);  // one round: 128 tiles of 64x64
+static_assert(hw_tile_rule(1536, 1536, 1, 0, true, 132) == kHw64x128);  // 144 tiles of 128x128: 2 rounds
+static_assert(hw_tile_rule(1024, 1024, 1, 0, true, 132) == kHw64x128);
+static_assert(hw_tile_rule(256, 256, 1, 0, true, 132) == kHw64x64);
+static_assert(hw_tile_rule(2048, 2048, 1, 0, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(3000, 3000, 1, 0, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(4096, 4096, 1, 0, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(8192, 8192, 1, 0, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(589824, 64, 1, 0, true, 132) == kHw128x64);
+static_assert(hw_tile_rule(589824, 64, 1, 0, true, 132, false) == kHw64x64);  // stage 1
+static_assert(hw_tile_rule(589824, 32, 1, 0, true, 132) == kHw128x64);
+static_assert(hw_tile_rule(589824, 96, 1, 0, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(64, 589824, 1, 0, true, 132) == kHw64x128);
+static_assert(hw_tile_rule(8192, 64, 1, 0, true, 132) == kHw64x64);  // one round: 128 tiles of 64x64
 // 16 x 1024^3: with a permuted C 64x128 was 1-6 % faster (its stores), otherwise 128x128 is.
-static_assert(hw_tile_rule(1024, 1024, 16, true, 132) == kHw128x128);
-static_assert(hw_tile_rule(1, 1, INT64_MAX, true, 132) == kHw64x64);  // no overflow
-static_assert(hw_tile_rule(4096, 4096, 1, false, 132) == kHw64x64);
+static_assert(hw_tile_rule(1024, 1024, 16, 0, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(1, 1, INT64_MAX, 0, true, 132) == kHw64x64);  // no overflow
+static_assert(hw_tile_rule(4096, 4096, 1, 0, false, 132) == kHw64x64);
+static_assert(hw_tile_rule(512, 512, 1, 4096, true, 132) == kHw32x64);
+static_assert(hw_tile_rule(512, 512, 1, 255, true, 132) == kHw64x64);
+static_assert(hw_tile_rule(512, 512, 1, 4096, true, 127) == kHw64x64);         // 128 tiles
+static_assert(hw_tile_rule(512, 512, 1, 4096, true, 132, false) == kHw64x64);  // stage 1
+static_assert(hw_tile_rule(1792, 256, 1, 4096, true, 132) == kHw64x64);
+static_assert(hw_tile_rule(64, 64, 66, 4096, true, 132) == kHw32x64);
+static_assert(hw_tile_rule(64, 64, 67, 4096, true, 132) != kHw32x64);
+static_assert(!hw_fits_32x64(INT32_MAX, INT32_MAX, INT64_MAX, INT64_MAX, 132));  // no overflow
+static_assert(hw_tile_rule(512, 512, 1, 4096, false, 132) == kHw64x64);
 // An RTX PRO 6000 Blackwell (compute capability 12.0, 188 SMs) gets 64x64 for every shape.
-static_assert(hw_tile_rule(8192, 8192, 1, hw_sm90_class(12), 188) == kHw64x64);
-static_assert(hw_tile_rule(8192, 8192, 1, hw_sm90_class(9), 132) == kHw128x128);
+static_assert(hw_tile_rule(8192, 8192, 1, 0, hw_sm90_class(12), 188) == kHw64x64);
+static_assert(hw_tile_rule(8192, 8192, 1, 0, hw_sm90_class(9), 132) == kHw128x128);
 
 // The narrow last columns (DESIGN §6i.7, issue 75 step 4). With a 128-wide tile and n = 128 q + r,
 // 0 < r <= 64, the last column of tiles is at most half full, yet each of its tiles takes a whole

@@ -98,6 +98,7 @@ struct ExecPlan {
   bool hw_route = false;
   int64_t hw_slab = 0;  // §6i.3: kHwGemm's slab length L (workspace.hpp hw_slab_len; k: one slab)
   int64_t hw_slabs() const { return hw_slab > 0 && hw_slab < k ? (k + hw_slab - 1) / hw_slab : 1; }
+  int64_t hw_len() const { return hw_slab > 0 && hw_slab < k ? hw_slab : k; }  // K of one GEMM (the last slab may be shorter)
 
   int sms = 0;                         // SM count of the device at plan creation (K1 grids)
   int32_t smem_max = 0;                // the device's largest shared memory per block (K4's tile, DESIGN §6h.7; 0: not known). (In the padding after sms: sizeof(ExecPlan) is unchanged.)

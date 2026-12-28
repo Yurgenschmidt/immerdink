@@ -426,11 +426,11 @@ constexpr int kCostColumnStore = 30; // ... if C's neighbours are p columns apar
 constexpr int kCostReread = 32;      // one element read from memory once more (estimate)
 constexpr int kCostTile = 128;       // a tile's fixed work, in steps of k (estimate)
 constexpr int64_t kCostCache = int64_t{24} << 20;  // an operand up to this size stays in L2
-constexpr int kTileWeight[kHwTileCount] = {24, 25, 28, 26};  // per flop, over 24
+constexpr int kTileWeight[kHwTileCount] = {24, 25, 28, 26, 31};  // per flop, over 24; 32x64: never picked here (k = 0)
 i128 hw_cost(Lowered lw) {
   hw_orders(&lw);
   const HwView v = hw_view(lw);
-  const int32_t t = hw_plan_tile(v, lw.m, lw.n, lw.b, true, 132);
+  const int32_t t = hw_plan_tile(v, lw.m, lw.n, lw.b, 0, true, 132);
   const int64_t gm = hw_swaps(v) ? lw.n : lw.m, gn = hw_swaps(v) ? lw.m : lw.n;
   const i128 tiles = i128{(gm - 1) / kHwTiles[t].m + 1} * ((gn - 1) / kHwTiles[t].n + 1) * lw.b;
   i128 cost = sat_mul(tiles * kHwTiles[t].m * kHwTiles[t].n * kTileWeight[t] / 24,
@@ -619,7 +619,7 @@ int64_t hw_stage_group(const Lowered& lw, const HwView& v, int64_t slab, int64_t
       const int64_t q = o >= 0 ? o / 16 : -((-o + 15) / 16);  // floor(8 o / 128)
       if (std::find(line, line + lines, q) == line + lines) line[lines++] = q;
     }
-  const int32_t t = hw_plan_tile(v, lw.m, lw.n, lw.b, true, 132);
+  const int32_t t = hw_plan_tile(v, lw.m, lw.n, lw.b, 0, true, 132);
   const i128 per_batch = i128{(lw.m - 1) / kHwTiles[t].m + 1} * ((lw.n - 1) / kHwTiles[t].n + 1);
   const int d = 3 * per_batch >= 132 ? 2 : 1;
   const i128 U = i128{lw.m} * lw.n * lw.b;  // fits int64 (C's elements)

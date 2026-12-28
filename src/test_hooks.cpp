@@ -506,12 +506,12 @@ IMD_API int imd_test_plan_hw_tile(imd_plan_t plan, int32_t* tile) {
 IMD_API void imd_test_set_hw_own(int32_t on) { imd::detail::hw_own_override() = on != 0; }
 // The own kernel's paired 16-byte C store (hwgemm.hpp hw_own_vec2): 1 default, 0 off (timing).
 IMD_API void imd_test_set_hw_own_vec2(int32_t on) { imd::detail::hw_own_vec2() = on != 0; }
-// Step 5 (hwgemm.hpp hw_k8): 1 (default) the m16n8k8 loop for the own kernel's sm_90 128x128 and
-// 64x128 tiles, 0 the CUTLASS m16n8k4 mainloop. Applies to launches from then on.
+// Step 5 (hwgemm.hpp hw_k8): 1 (default) the own loop (hw_k8.cuh) for the own kernel's sm_90
+// tiles, 0 the CUTLASS m16n8k4 mainloop (128x64 is then refused, 32x64 runs as 64x64). Applies to launches from then on.
 IMD_API void imd_test_set_hw_k8(int32_t on) { imd::detail::hw_k8() = on != 0; }
 // Step 2 routing (hwgemm.hpp hw_route_kmin): fully affine HWGEMM plans created afterwards with
-// k >= kmin (on the Sm90 family, row-major C, tile 128x128 / 64x128) run through the own kernel;
-// -1: the default (a limit per tile, hw_rules.hpp); -2: never. imd_test_plan_hw_route: whether a plan
+// k >= kmin (on the Sm90 family, row-major C, tile 128x128, 64x128, or 64x64) run through the own kernel;
+// -1: the default (a limit per tile, hw_rules.hpp); -2: never. 128x64 and 32x64 always do. imd_test_plan_hw_route: whether a plan
 // does (0 / 1; -1 without HWGEMM).
 IMD_API void imd_test_set_hw_route(int64_t kmin) {
   imd::detail::hw_route_kmin() = kmin == -1 ? imd::detail::kHwRouteDefault : kmin < -1 ? -1 : kmin;

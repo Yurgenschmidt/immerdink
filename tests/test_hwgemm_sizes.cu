@@ -11,9 +11,10 @@
 // between 2^31 and 2^32. A gap in a strided tensor holds NaN, and so does C before a beta = 0 call.
 //
 // Each case runs alone and is skipped (and counted as skipped) when the card has too little free
-// memory. The k_ cases are a single tile with k = 2^31, so one SM does all 8.8e12 multiply-adds:
-// about 35 s at an H100's FP64 peak, but about half an hour where FP64 runs at 1/64 of the FP32
-// rate (RTX 4090, L40S, RTX PRO). There they run only if the argument asks for them (k_).
+// memory. The k_ cases are a single tile with k = 2^31, so one SM does all 8.8e12 multiply-adds of a
+// 64x64 tile (32x64, the rule's tile on compute capability 9.x: half of them): about 35 s at an H100's
+// FP64 peak, but about half an hour where FP64 runs at 1/64 of the FP32 rate (RTX 4090, L40S, RTX PRO).
+// There they run only if the argument asks for them (k_).
 // Exit code: 1 = a failure, 77 = no large case ran, 0 = everything that ran is right.
 //   test_hwgemm_sizes [case name prefix]
 #include <cuda_runtime.h>
@@ -30,6 +31,7 @@
 #include "immerdink/immerdink.h"
 
 extern "C" void imd_test_set_hw_own(int32_t on);
+extern "C" int imd_test_set_hw_tile(int32_t tile);
 extern "C" int imd_test_plan_hw_tile(imd_plan_t plan, int32_t* tile);
 
 #define CK(x)                                                                                 \
@@ -121,6 +123,7 @@ struct Case {
   double alpha, beta;
   bool own;                 // also send a fully affine call through the own kernel
   bool large;
+  int32_t tile = -1;        // the GEMM's tile (compute capability 9.x only; -1: the plan's rule)
 };
 
 Tensor tensor(const char* lab, const Case& c, int which) {
@@ -198,7 +201,9 @@ Result run_one(imd_handle_t h, const Case& c, bool own, bool corrupt) {
   CK(cudaGetLastError());
 
   imd_plan_t plan = nullptr;
+  imd_test_set_hw_tile(c.tile);
   st = imd_plan_create(h, &A, &B, &C, &o, &plan);
+  imd_test_set_hw_tile(-1);
   int32_t tile = -1;
   float ms = 0;
   if (st == IMD_STATUS_SUCCESS) {
@@ -234,11 +239,11 @@ Result run_one(imd_handle_t h, const Case& c, bool own, bool corrupt) {
   if (w) CK(cudaFree(w));
   CK(cudaFree(cnt));
   const bool ok = st == IMD_STATUS_SUCCESS && wrong == (corrupt ? 1u : 0u);
-  static const char* const tiles[] = {"128x128", "64x128", "64x64"};
+  static const char* const tiles[] = {"128x128", "64x128", "64x64", "128x64", "32x64"};
   std::printf("%s  %s: %s,%s->%s elements A %lld B %lld C %lld, %.1f GB, tile %s, %.1f ms, %s, wrong %llu\n",
               ok ? "ok  " : "FAIL", name.c_str(), c.a, c.b, c.c, static_cast<long long>(T[0].n),
               static_cast<long long>(T[1].n), static_cast<long long>(T[2].n), need * 1e-9,
-              tile >= 0 && tile < 3 ? tiles[tile] : "?", ms, imd_status_string(st), wrong);
+              tile >= 0 && tile < 5 ? tiles[tile] : "?", ms, imd_status_string(st), wrong);
   std::fflush(stdout);
   return ok ? kOk : kFail;
 }
@@ -258,6 +263,7 @@ int main(int argc, char** argv) {
       {"a_col_slab", "ki", "jk", "ij", {{'i', 135168}, {'j', 512}, {'k', 32768}}, {}, 16384, 1, 0, false, true},
       // a leading dimension over 2^32
       {"a_ld", "ik", "jk", "ij", {{'i', 2}, {'j', 512}, {'k', 32768}}, {2 * G + 4096, 1}, 0, 1, 0, true, true},
+      {"a_ld_64x64", "ik", "jk", "ij", {{'i', 2}, {'j', 512}, {'k', 32768}}, {2 * G + 4096, 1}, 0, 1, 0, false, true, 2},
       // both pack kernels: the source over 2^32 elements, the packed slab over 2^31
       {"pack_k_slow", "kaib", "jk", "abij", {{'k', 8192}, {'a', 96}, {'i', 60}, {'b', 96}, {'j', 64}}, {}, 4096, 1, 0, false, true},
       {"pack_k_fast", "iabk", "jk", "abij", {{'k', 8192}, {'a', 96}, {'i', 60}, {'b', 96}, {'j', 64}}, {}, 4096, 1, 0, false, true},
@@ -276,6 +282,7 @@ int main(int argc, char** argv) {
       {"free_limit", "aqb", "pq", "apb", {{'a', 33554432}, {'b', 65}, {'q', 2}, {'p', 1}}, {}, 0, 1, 0, false, true},
       // the largest K of one GEMM, and slabs beyond it
       {"k_max", "k", "k", "", {{'k', G - 16}}, {}, 0, 1, 0, false, true},
+      {"k_max_64x64", "k", "k", "", {{'k', G - 16}}, {}, 0, 1, 0, false, true, 2},
       {"k_slabs", "k", "k", "", {{'k', G + 40}}, {}, int64_t{1} << 30, 1, 0, false, true},
   };
   cudaDeviceProp prop;

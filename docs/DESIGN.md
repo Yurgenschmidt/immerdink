@@ -6914,8 +6914,8 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
   tiled pack and a K-fastest source 1×), write (8·b_X·rows·Σ⌈len_s⌉₁₆), chain (the grid chain
   of its launches). `hw_gemm` (13): launch, flop (the padded tiles' flops,
   2·tm·tn·tiles·Σ⌈len_s⌉₁₆, with the GEMM's own m × n: after the C^T swap of a column-major C
-  on stage 1, unswapped on the own kernel; in family 90 times 1.061 for 64×128 and 1.172 for 64×64,
-  which draw more power per flop: in this time feature only, not in the phase's work), wave (the idle
+  on stage 1, unswapped on the own kernel; in family 90 times 1.061 for 64×128, 1.172 for 64×64, 1.064 for 128×64
+  and 1.4 for 32×64, which draw more power or wait for shared memory: in this time feature only, not in the phase's work), wave (the idle
   SMs of the last round, in the same flops; a round is one tile per SM, §6i.7), byte (DRAM: a packed operand's k̂
   buffer, an affine operand's source, each once per distinct batch b_X (§6i.2),
   C written S times and read S − 1 + [β ≠ 0] times, ×4 for the 32-byte sectors of a C whose
@@ -6977,7 +6977,7 @@ not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carr
 `ptxVersion` ≥ 90), `arch::Sm80` 8×8×4 on sm_80 / sm_89 (a different kernel). One instantiation
 per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
 C^T = B^T A^T, the same K order). Tiles on sm_90: 128×128 (warp 32×64), 64×128 (warp 32×64),
-64×64 (warp 32×32), 4 stages; on the own kernel also 128×64 (4 warps, two blocks per SM; the k8 loop below); sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
+64×64 (warp 32×32), 4 stages; on the own kernel also 128×64 (4 warps, two blocks per SM; the k8 loop below) and 32×64 (8 warps); sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
 fixed at plan creation (reproducibility): the rule below, or the benchmark hook `imd_prof_set_hw_tile`.
 Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
 Tile rule (`hw_tile_rule`, `src/host/hw_rules.hpp`; planner and device call it through `hw_plan_tile`): the
@@ -6994,6 +6994,16 @@ fourth tile the mean loss over 22 cases (k = 16 to 8192) fell from 4.0 to 0.3 %.
 (H100 and H200, 9 different m × n × b) the time lost against the best of the three tiles falls from 8.5 / 11.2 %
 with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 and 256 × 256. Not measured:
 cards without 132 SMs, and partly empty tiles except for one shape; below k = 512 there is hardly any data.
+**A C of few tiles** (`hw_fits_32x64`). *What:* before the rule above, a call whose whole C is at most one 32×64 tile per SM
+(⌈m / 32⌉ · ⌈n / 64⌉ · b ≤ SMs) with k ≥ 256 takes the 32×64 tile. *Why:* an SM then has one tile whatever the tile is, and the
+others stand idle; 512 × 512 is 64 tiles of 64×64 for 132 SMs, but 128 of 32×64. The smaller tile takes 1.2 times as long per flop,
+and half as many flops per SM win. On an H200, against the library without this tile:
+512 × 512 gained 22, 48, 43 and 39 % at k = 256, 512, 1024 and 4096, 256 × 256 28, 52, 48 and 62 %; at k = 128 only 3 and 7 %, since a
+short call is mostly start and end. Batches of 32 to 132 tiles gained 15 to 50 %, least where they read their operands from memory; a call that packs
+an operand and scatters C gained 32 % (all at k ≥ 512); at k = 256 calls of these kinds gained 18 to 26 %. More tiles than SMs need a second round: 1024 × 512 (256 tiles) lost 15 % at
+k = 2048. Not measured: the H100. With K slabs (§6i.3), k is the length of a slab.
+128×64 and 32×64 are left out where only stage 1 can run the call. The move choice (§6i.2) and the staged C do not see this
+tile, since neither may depend on the card.
 **Narrow last columns** (issue 75 step 4; `hw_narrow_rule`, `src/host/hw_rules.hpp`, through `hw_plan_narrow`).
 *What:* with a 128-wide tile and n = 128·q + r, 0 < r ≤ 64, the last column of tiles is at most half full, yet
 each of its tiles takes a whole tile's time and power. The plan may run those r columns as a second launch of
@@ -7060,7 +7070,7 @@ change along K, so each copy has a fixed count. The other places in shared memor
 of A or column of B only reaches sums that are not stored. The first and last steps of K use guarded copies. A partial tile
 is a function of its own in the machine code (`run_part`): inlined next to the full tiles' loop, it took their registers and full tiles lost 1 %.
 On an H200, shapes with partial tiles gained 8 to 11 %, and full tiles lose at most about 0.5 % on short calls.
-*The 64×64 tile* is for a small C: 1764 × 256 is 112 tiles for 132 SMs, so every SM has at most one tile and the slowest tile sets the
+*The 64×64 tile* is for a C of about one tile per SM: 1764 × 256 is 112 tiles for 132 SMs, so every SM has at most one tile and the slowest tile sets the
 time of the call. Three things differ from the larger tiles. *Eight warps* of 16 × 32 elements, for the reason above. *Six buffers* in the
 ring instead of three (`IMD_K8_ST64`): a step of this tile takes about 0.3 µs, less than a read from DRAM under load, so copies leave five steps
 ahead instead of two; the FP64 unit went from 61 to 86 % busy at k = 4096. *Partial tiles without branches*: a copy whose row or column does not exist
@@ -7069,13 +7079,19 @@ reads the tile's first one instead (even sizes; odd ones keep the fixed counts).
 1 to 3 µs per call, more on partial tiles. Tried against it without success: a barrier between the first fetches (no effect), and three copies of the step's
 code with a variable ring offset (partial tiles start faster, but every step is slower: −3 to −9 % at k ≥ 4096). With three buffers short calls are 14 to 18 % faster if
 their operands are in the L2 cache and 4 to 6 % slower than CUTLASS's loop if they are not; the library cannot know which, so short calls keep CUTLASS's loop.
+*The 32×64 tile* has eight warps of 16 × 16 elements (`pair_step`). Such a warp has only two mma per step of K, so the loop goes by pairs
+of steps: a ring buffer holds two steps, and there is one wait and barrier per 32 values of K. If the last pair is only half there, its
+second half is left out rather than filled with zeros: adding +0 could turn a sum of −0 into +0. Four buffers: with five, calls with k = 1024
+were 4 % slower, and longer ones no faster. *Limits* on an H200, 256 × 256 with k = 4096: a step takes 331 clocks, 256 of them in the FP64 unit; without the
+mma it still takes 319, because the unit reads 8 fragments per mma from shared memory while the copies write to it. 512 × 512 runs into the
+power limit instead (1650 MHz at 560 W). Four warps of 16 × 32 load less but took 398 clocks.
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
 says so. The rule (`hw_route_rule`, `hw_route_kmin_of` in hw_rules.hpp) is used by both the plan and the
 host performance model, so a prediction made without a GPU charges the same kernel the call will run.
 It routes a call on the Sm90 family when the GEMM's own C is row-major and k ≥ 128 on the 128×128 tile or k ≥ 1024
-on 64×128 and 64×64; on 128×64 always, since stage 1 does not have that tile. A column-major C still routes: the lowering swaps
+on 64×128 and 64×64; on 128×64 and 32×64 always, since stage 1 does not have those tiles. A column-major C still routes: the lowering swaps
 A and B when C's fastest index belongs to A, so only an empty I or J leaves the GEMM's C column-major. Why a limit
 per tile: 128×128 runs the stream loop, 64×128 the plain one. On an H200, stream against stage 1 (immerdink-eval
 `analysis/20261224-native-fp64/k8-loop`): k = 128 to 512 gained 4 to 9 %, k = 700 0 to 1 %, k = 16 to 64 lost 1 to 2 %, where

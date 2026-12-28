@@ -215,8 +215,33 @@ def test_route(lib):
     print("ok    route")
 
 
-def rule_tile(m, n, b, sms):
+def test_32x64(lib):
+    """The 32x64 tile on 132 SMs: the time with its factor 1.4 and the own kernel's term, also below
+    64x64's k limit; with K slabs the rule sees the slab's length."""
+    text = calibrated(lib).format()
+    sms = host.Calibration.parse(text, lib).meta["sm_count"]
+    cal = host.Calibration.parse(text.replace(f"sm_count = {sms}\n", "sm_count = 132\n"), lib)
+    p = cal.params
+    for m, n, k in ((512, 512, 256), (250, 200, 1000)):
+        pr = host.predict("ik,jk->ij", dict(i=m, j=n, k=k), N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib)
+        check(pr.hw_tile == 4, f"tile of {m} x {n} x {k}: {pr.hw_tile}")
+        tiles, one = math.ceil(m / 32) * math.ceil(n / 64), 2 * 32 * 64 * up16(k)
+        flop = tiles * one
+        ns = p["hw_gemm.launch"] + p["hw_gemm.call"] + (p["hw_gemm.flop"] * 1.4 + p["hw_gemm.own"]) * flop + \
+            p["hw_gemm.wave"] * (132 - tiles) * one
+        g = pr.phases[0]
+        check(close(g.time_s, ns * 1e-9) and close(g.ops, flop), f"32x64 {m} x {n} x {k}: {g.time_s}, want {ns * 1e-9}")
+    for slab, want in ((0, 4), (512, 4), (256, 4), (240, 2), (64, 2)):
+        pr = host.predict("ik,jk->ij", dict(i=512, j=512, k=4096), N=8, mode="HWGEMM", regime="BURST", calib=cal,
+                          k_slab=slab, lib=lib)
+        check(pr.hw_tile == want, f"512 x 512 x 4096 in slabs of {slab}: tile {pr.hw_tile}, want {want}")
+    print("ok    32x64")
+
+
+def rule_tile(m, n, b, sms, k=0):
     """DESIGN §6i.7's tile rule, from its text (a call that can run on the own kernel)."""
+    if k >= 256 and math.ceil(m / 32) * math.ceil(n / 64) * b <= sms:
+        return 4  # 32x64: all of C in one round of it
     cost = {}
     for t, tm, tn, clock, power in ((0, 128, 128, 10, 16), (1, 64, 128, 10, 18), (3, 128, 64, 10, 20), (2, 64, 64, 11, 22)):
         tiles = -(-m // tm) * -(-n // tn) * b
@@ -240,12 +265,17 @@ def test_tiles(lib):
         ext = dict(i=m, j=n, k=k, **(dict(l=b) if b > 1 else {}))
         return host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib).hw_tile
 
-    for m, n, b, want in ((1536, 1536, 1, 1), (1024, 1024, 1, 1), (256, 256, 1, 2), (4096, 4096, 1, 0),
+    for m, n, b, want in ((1536, 1536, 1, 1), (1024, 1024, 1, 1), (256, 256, 1, 4), (4096, 4096, 1, 0),
                           (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 3), (8192, 64, 1, 2), (1024, 1024, 16, 0),
-                          (89, 85, 463, 0)):
+                          (89, 85, 463, 0), (512, 512, 1, 4), (1792, 256, 1, 2), (1764, 128, 1, 4), (64, 64, 66, 4)):
         check(tile(m, n, b) == want, f"tile of {m} x {n} ({b}): {tile(m, n, b)}, want {want}")
     check(tile(589824, 64, spec="ik,jk->ji") == 1, "C stored by columns: the GEMM is 64 x 589824")
+    check([tile(512, 512, k=k) for k in (16, 255, 256)] == [2, 2, 4], "32x64 from k = 256")
+    check(tile(512, 520) == 2 and tile(544, 512) == 2, "32x64 only up to one tile per SM")  # 144 and 136 tiles
     rng = random.Random(75)
+    for _ in range(300):
+        m, n, b, k = (int(2 ** rng.uniform(1, top)) for top in (11, 11, 5, 11))
+        check(tile(m, n, b, k) == rule_tile(m, n, b, 132, k), f"tile of {m} x {n} x {k} ({b}): {tile(m, n, b, k)}")
     seen = set()
     for _ in range(300):
         m, n, b = (int(2 ** rng.uniform(1, top)) for top in (13, 13, 8))  # no extent 1: see below
@@ -421,7 +451,7 @@ def main():
     cal = host.Calibration.default(lib)
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
               lambda: test_shared(lib),
-              lambda: test_calibrated(lib), lambda: test_route(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
+              lambda: test_calibrated(lib), lambda: test_route(lib), lambda: test_32x64(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
               lambda: test_stage(lib),
               lambda: test_rank(lib)):
         try:

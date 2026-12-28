@@ -277,7 +277,7 @@ imd_status_t plan_create(imd_handle_t handle, const imd_tensor_t* A, const imd_t
       const bool sm90 = imd::detail::hw_sm90_class(p->info.device.cc_major) && imd::detail::hw_sm90_usable();
       e.hw_tile = imd::detail::hw_tile_override() >= 0
                       ? imd::detail::hw_tile_override()
-                      : imd::detail::hw_plan_tile(e.hw, e.m, e.n, e.b, sm90, e.sms);
+                      : imd::detail::hw_plan_tile(e.hw, e.m, e.n, e.b, e.hw_len(), sm90, e.sms);
       // §6i.7 the narrow last columns, for that tile (the hook: never / whenever possible)
       const int ov = imd::detail::hw_narrow_override();
       const int64_t gn = imd::detail::hw_swaps(e.hw) ? e.m : e.n;

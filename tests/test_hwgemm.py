@@ -37,7 +37,7 @@ import oracle  # noqa: E402
 
 HWGEMM = 2
 DISPATCH = {0: "NOOP", 1: "EMULATE", 2: "DIRECT", 3: "SCALE", 4: "HWGEMM"}
-TILES = {0: "128x128", 1: "64x128", 2: "64x64", 3: "128x64"}
+TILES = {0: "128x128", 1: "64x128", 2: "64x64", 3: "128x64", 4: "32x64"}
 
 
 class Fail(Exception):
@@ -214,8 +214,15 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
         assert st == "SUCCESS", f"{name}: DIRECT plan {st}"
         for tile in tiles:
             lib.lib.imd_test_set_hw_tile(tile)
+            if own:  # a routed plan would run the own kernel as its own reference
+                lib.lib.imd_test_set_hw_route(-2)
             st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM, vec=vec)
             lib.lib.imd_test_set_hw_tile(-1)
+            if own:
+                lib.lib.imd_test_set_hw_route(-1)
+                r = C.c_int32(-9)
+                if st == "SUCCESS" and (lib.lib.imd_test_plan_hw_route(ph, C.byref(r)) != 0 or r.value != 0):
+                    raise Fail(f"{name}: the reference plan does not run stage 1 (route {r.value})")
             if st != "SUCCESS":
                 raise Fail(f"{name}: HWGEMM plan {st}")
             try:
@@ -390,7 +397,7 @@ def suite_stage2(lib, cuda, rng, ab, quick, verbose, cc_major):
     zero signs exact), scattered C, multi-mode batches, their combinations, every tile, with
     k on and off the K tile."""
     I1, J1, K1, K2, L = 1, 2, 3, 4, 6
-    tiles = (0, 1, 2) if cc_major == 9 else (2,)
+    tiles = (0, 1, 2, 4) if cc_major == 9 else (2,)
     n = 0
     shapes = [(6, 3, 9, 1), (70, 33, 17, 1), (130, 200, 64, 2)]
     if not quick:
@@ -473,7 +480,7 @@ def suite_orders(lib, cuda, rng, ab, quick, verbose, cc_major):
     stride. The workspace must be the vectors alone (no pack). Then INT8 packs given to a HWGEMM
     plan: checked and ignored, whatever order they prescribe."""
     I1, I2, I3, J1, J2, J3, K1, L = 1, 2, 3, 4, 5, 6, 7, 8
-    tiles = (0, 1, 2) if cc_major == 9 else (2,)
+    tiles = (0, 1, 2, 4) if cc_major == 9 else (2,)
     n = 0
 
     def vec_only(name, A, B, Cd):
@@ -539,7 +546,7 @@ def suite_batches(lib, cuda, rng, ab, quick, verbose, cc_major):
     shared by the new batches. The workspace, written out by hand, proves that the index moved.
     Then slabs, resident tables, both kernels on a fully affine call, and an INT8 pack whose row
     index is a batch in the plan: its key is that of the descriptors, so it is accepted."""
-    tiles = (0, 1, 2) if cc_major == 9 else (2,)
+    tiles = (0, 1, 2, 4) if cc_major == 9 else (2,)
     up = lambda x: (x + 255) // 256 * 256  # noqa: E731
     vec = lambda b, m, n, k: up(8 * (2 * (m + n + k) + 3 * b))  # noqa: E731
 
@@ -575,7 +582,7 @@ def suite_batches(lib, cuda, rng, ab, quick, verbose, cc_major):
         n += run_case(lib, cuda, f"batches, {name}, resident", A, B, Cd, ab[:2], rng,
                       vec=hz.VEC_RESIDENT, **kw)
         if ws == 0:
-            n += run_case(lib, cuda, f"batches, {name}, own kernel", A, B, Cd, ab[:2], rng, own=True, **kw)
+            n += run_case(lib, cuda, f"batches, {name}, own kernel", A, B, Cd, ab[:2], rng, own=True, **dict(kw, tiles=tiles[:3]))
     # slabs: A = rk at stride 2 stays packed and shared, B = ikj gives up i
     A = Desc([ord("r"), ord("k")], [64, 100], [2, 131])
     B, Cd = dense("ikj,r->irj", dict(i=3, k=100, j=64, r=64))[0::2]
@@ -732,7 +739,7 @@ def suite_slabs(lib, cuda, rng, ab, quick, verbose, cc_major):
     PA / PB, then the own GEMM), against the DIRECT slab chain; k_slab rounded up to 16 and
     a last slab shorter than L."""
     I1, J1, K1, L = 1, 2, 3, 6
-    tiles = (0, 2) if cc_major == 9 else (2,)
+    tiles = (0, 2, 4) if cc_major == 9 else (2,)
     n = 0
     for (i_, j_, k_, b_) in [(70, 33, 100, 1), (130, 65, 257, 2)][: 1 if quick else 2]:
         def mk(labels, ex, st):
@@ -799,17 +806,31 @@ def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
                 A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, lc, batch=b_ > 1, gap=gap)
                 n += run_case(lib, cuda, f"k8 {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb} C{lc}", A, B,
                               Cd, ab, rng, tiles=(0, 1), own=True, verbose=verbose)
-                if lc == "r":  # 128x64 (tile 3): stage 1 has no such tile, so against DIRECT
-                    n += run_case(lib, cuda, f"k8 128x64 {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb}", A, B, Cd, ab, rng,
-                                  tiles=(3,), verbose=verbose)
+                if lc == "r":  # 128x64 and 32x64 (tiles 3, 4): stage 1 has no such tile, so against DIRECT
+                    n += run_case(lib, cuda, f"k8 own tiles {i_}x{j_}x{k_} b{b_} gap{gap} A{la} B{lb}", A, B, Cd, ab, rng,
+                                  tiles=(3, 4), verbose=verbose)
     # K past every special first and last step of the main loop, full tiles and edge tiles
     for k_ in (48, 64, 80, 96, 112, 128, 145, 240):
         for (la, lb) in ("rr", "rc", "cr", "cc"):
             A, B, Cd = gemm_case(130, 258, k_, 1, la, lb, "r", gap=k_ % 2)
             n += run_case(lib, cuda, f"k8 130x258x{k_} A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(0, 1),
                           own=True, verbose=verbose)
-            n += run_case(lib, cuda, f"k8 128x64 130x258x{k_} A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(3,),
+            n += run_case(lib, cuda, f"k8 own tiles 130x258x{k_} A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(3, 4),
                           verbose=verbose)
+    # 32x64 goes by pairs of steps, four in its ring: one and two whole turns of it, the pairs after them, an odd number of
+    # steps (half a pair at the end), row counts around the tile's
+    for (i_, k_) in ((32, 224), (32, 288), (33, 304), (46, 333), (32, 352), (31, 416), (34, 464), (64, 1040), (45, 1040)):
+        for (la, lb) in ("rr", "rc", "cr", "cc"):
+            A, B, Cd = gemm_case(i_, 70, k_, 1, la, lb, "r", gap=i_ % 2)
+            n += run_case(lib, cuda, f"k8 32x64 {i_}x70x{k_} A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(4,), verbose=verbose)
+    for (la, lb) in ("rr", "rc", "cr", "cc"):  # odd rows and columns, even leading dimensions: 16-byte copies of partial tiles
+        A, B, Cd = gemm_case(33, 69, 333, 1, la, lb, "r", gap=1)
+        n += run_case(lib, cuda, f"k8 32x64 33x69x333 A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(4,), verbose=verbose)
+    for (la, lb) in ("rr", "rc", "cr", "cc"):  # 64x64: full tiles, many turns of its six ring buffers, 16-byte copies
+        A, B, Cd = gemm_case(128, 130, 1040, 1, la, lb, "r")
+        n += run_case(lib, cuda, f"k8 64x64 128x130x1040 A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(2,), verbose=verbose)
+        if plan_route(lib, A, B, Cd, 2) != 1:
+            raise Fail("k8 64x64: k 1040 does not run the own kernel")
     # two batch modes that do not fuse, both operands in place: their offsets come from tables. All offsets even
     # (16-byte copies), and one mode with an odd stride (8-byte copies: a 16-byte copy would be misaligned)
     I1, J1, K1, L1, L2 = 1, 2, 3, 4, 5
@@ -820,12 +841,14 @@ def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
         B = Desc([K1, J1, L1, L2], [k_, j_, 3, 2], strides([k_, j_, 3, 2], [0, 1, 2, 3]))
         Cd = Desc([I1, J1, L1, L2], [i_, j_, 3, 2], strides([i_, j_, 3, 2], [1, 0, 2, 3]))
         n += run_case(lib, cuda, f"k8 batch tables, {'odd' if odd else 'even'} offsets", A, B, Cd, ab, rng,
-                      affine=False, tiles=(0, 1, 3), verbose=verbose)
+                      affine=False, tiles=(0, 1, 3, 4), verbose=verbose)
     lib.lib.imd_test_set_hw_k8(0)
     try:
         A, B, Cd = gemm_case(129, 127, 17, 2, "r", "c", "r", batch=True)
         n += run_case(lib, cuda, "k8 off: own m16n8k4 129x127x17 b2", A, B, Cd, ab, rng,
                       tiles=(0, 1), own=True, verbose=verbose)
+        A, B, Cd = gemm_case(130, 127, 600, 1, "r", "c", "r")
+        n += run_case(lib, cuda, "k8 off: a 32x64 plan runs 64x64", A, B, Cd, ab[:2], rng, tiles=(4,), verbose=verbose)
     finally:
         lib.lib.imd_test_set_hw_k8(1)
     return n
@@ -906,7 +929,7 @@ def suite_resident(lib, cuda, rng, ab, quick, verbose, cc_major):
     reason to need them (packed A, scattered C: workspace 0, several batch modes) and a fully
     affine call, which has none."""
     I1, J1, K1, L = 1, 2, 3, 6
-    tiles = (0, 1, 2) if cc_major == 9 else (2,)
+    tiles = (0, 1, 2, 4) if cc_major == 9 else (2,)
     kw = dict(vec=hz.VEC_RESIDENT, tiles=tiles, verbose=verbose)
     A0, B0, C0 = (Desc([I1, K1], [70, 33], [33, 1]), Desc([K1, J1], [33, 41], [41, 1]),
                   Desc([I1, J1], [70, 41], [41, 1]))
@@ -983,6 +1006,14 @@ def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
     if got != want:
         raise Fail(f"plan tile on compute capability {cc_major}: {got}, want {want}")
     n += run_case(lib, cuda, "the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
+    # a C of few tiles: 32x64 from k = 256, on the own kernel (hw_rules.hpp hw_fits_32x64)
+    for k_, own_tile in ((255, 2), (256, 4)):
+        A, B, Cd = gemm_case(256, 250, k_, 1, "r", "c", "r")
+        n += run_case(lib, cuda, f"256x250x{k_}, the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
+        if NARROW_SEEN[-1][1] != (own_tile if cc_major == 9 else 2):
+            raise Fail(f"256 x 250 x {k_} on compute capability {cc_major}: tile {NARROW_SEEN[-1][1]}")
+        if plan_route(lib, A, B, Cd, -1) != (1 if cc_major == 9 and own_tile == 4 else 0):
+            raise Fail(f"256 x 250 x {k_} on compute capability {cc_major}: route")
     # C 64 columns wide and long: 128x64 (issue 75), on the own kernel whatever k is
     A, B, Cd = gemm_case(65536, 64, 40, 1, "r", "c", "r")
     if (got := plan_route(lib, A, B, Cd, -1)) != (1 if cc_major == 9 else 0):

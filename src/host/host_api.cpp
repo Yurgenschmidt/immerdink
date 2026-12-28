@@ -202,7 +202,7 @@ imd_status_t lowering_impl(const imd_tensor_t* A, const imd_tensor_t* B, const i
     const bool fused = imd::detail::fused_path(e);
     r.fused = fused ? 1 : 0;
     if (e.path == Path::kHwGemm) {  // §6i.7: the narrow launch of the tile the table's family takes
-      const int32_t tile = imd::detail::hw_plan_tile(e.hw, e.m, e.n, e.b, table == IMD_TABLE_SM90, sms);
+      const int32_t tile = imd::detail::hw_plan_tile(e.hw, e.m, e.n, e.b, e.hw_len(), table == IMD_TABLE_SM90, sms);
       e.hw_narrow = imd::detail::hw_plan_narrow(e.hw, e.m, e.n, e.b, tile, sms);
     }
     r.fused_large = imd::detail::fused_large(e, table, sms);  // issue 21: per table set and SM count (klstarve, klstrided)
