@@ -973,11 +973,8 @@ __device__ __forceinline__ void k5f_elems(const OutArgs& a, uint32_t t, uint32_t
   }
 }
 
-// k5fin launch check: the 32-bit index arithmetic must not overflow (items + one grid stride below 2^32; every extent below 2^32; b m below 2^32).
-inline bool k5f_fits(const K5Launch& L, const OutArgs& out) {
-  const int64_t lim = int64_t{1} << 32, stride = L.grid * kThreads;
-  return L.work > 0 && L.work + stride < lim && out.n >= 1 && out.m >= 1 && out.b >= 1 && out.n < lim && out.m < lim && out.b < lim && out.b * out.m < lim;
-}
+// k5fin launch check: its 32-bit index arithmetic must not overflow (host/analysis.hpp k5_index32_ok, where a CPU test reaches it).
+inline bool k5f_fits(const K5Launch& L, const OutArgs& out) { return k5_index32_ok(L, out.b, out.m, out.n); }
 
 // The body of the k5fin kernel k5f_crt_n (Ro = false) and of its k5ro twin k5r_crt_n (Ro = true): separate __global__ functions because the twin takes a
 // minimum-blocks launch bound (IMD_K5RO_MINB) and the shipped kernel must keep its own (a bound of 1 already changes ptxas's allocation).

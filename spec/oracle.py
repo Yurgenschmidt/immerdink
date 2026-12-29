@@ -679,7 +679,7 @@ def qvalue(q) -> int:
 #     exactly as §3.7.
 
 INT64_MAX = 2**63 - 1
-GEMM_DIM_MAX = 2**31 - 1        # §5 row 5: CUTLASS GemmCoord is int (EMULATE only)
+GEMM_M_MAX = 2**31 - 128        # §5 row 5: K4 holds m in an int and rounds it up to 128 (EMULATE only)
 EMULATE, DIRECT = "EMULATE", "DIRECT"
 
 
@@ -845,9 +845,8 @@ def lower(A: Desc, B: Desc, C: Desc, mode=EMULATE, build_vec=True, orders=None) 
     for x, y in ((v.m, v.k), (v.k, v.n), (v.m, v.n)):
         if v.b * x * y > INT64_MAX:
             raise InvalidValue("row 5: operand size")
-    if mode == EMULATE and not v.empty_output() and v.k >= 2 and \
-            (v.m > GEMM_DIM_MAX or -(-v.n // 16) * 16 > GEMM_DIM_MAX):
-        raise InvalidValue("row 5: m or n_hat > 2^31-1 (EMULATE, k >= 2)")
+    if mode == EMULATE and not v.empty_output() and v.k >= 2 and v.m > GEMM_M_MAX:
+        raise InvalidValue("row 5: m > 2^31-128 (EMULATE, k >= 2)")
     # step 8: canonical orders (post-swap frame, see ORACLE-CHOICE above)
     big, oth = ("A", "B") if v.m >= v.n else ("B", "A")
 

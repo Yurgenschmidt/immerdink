@@ -896,7 +896,8 @@ Properties checked by **[spec: Pipeline]**:
   multiple of every tile width and of 16), so the launches do not depend on the
   configuration; a launch of a 64- or 128-wide configuration has more than 65535 N tiles
   only when n̂ > 65535·256, which the persistent kernel handles (it has no grid limit).
-- `m, n̂ ≤ 2³¹−1` (`GemmCoord` is int), and the per-launch K is ≤ K_c'.
+- `m ≤ 2³¹−128`: `K4Gemm` holds a launch's extents in ints and rounds m up to its 128-row tile. n̂ is
+  split (above), so it has no such limit; the per-launch K is ≤ K_c'.
 - `lda = ldb = k̂` and `ldc = n̂`. The batch strides are int64, so k̂ itself may exceed 2³¹.
 
 **GEMM configuration [CUT]:**
@@ -1608,7 +1609,7 @@ this precedence order; the first failing check wins:
 | 2 | repeated label in C | NOT_SUPPORTED |
 | 3 | label only in C with extent > 1 | NOT_SUPPORTED |
 | 4 | non-empty C fails the **sorted-\|stride\| rule**: over C's modes with extent > 1, sorted by \|stride\|, each \|s₍t₎\| > Σ_{u<t} \|s₍u₎\|(e₍u₎−1) (sufficient for injectivity) | INVALID_VALUE |
-| 5 | overflow: extent products or spans exceed int64; workspace total exceeds uint64; in EMULATE mode with a non-empty output and k ≥ 2, m or n̂ > 2³¹−1 (CUTLASS limit; not applied to DIRECT, K-empty or k = 0) | INVALID_VALUE |
+| 5 | overflow: extent products or spans exceed int64; workspace total exceeds uint64; in EMULATE mode with a non-empty output and k ≥ 2, m > 2³¹−128 (one K4 launch holds all of m in an int; n̂ is split into launches and has no such limit; not applied to DIRECT, K-empty or k = 0) | INVALID_VALUE |
 | 6 | C ∩ A or C ∩ B: byte intervals of the non-empty tensors, checked even when A or B is not read (α = 0 or k = 0); workspace ∩ A, B or C, using the bytes actually used, `[ws, ws + workspace_size)`. Conservative: interleaved but disjoint tensors are rejected (an exact lattice test is a possible later refinement) | ALIASING (execute time) |
 | 7 | A, B or C not 8-byte aligned; workspace not 256-byte aligned | MISALIGNED (execute time) |
 
@@ -8430,3 +8431,12 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - The device-status list has the staged copy's kernel at index 30 (`kExtraKernels` 31); 16 to 22 are the other HWGEMM modules.
 - The H100 table gets `hw_family` and `peak_fp64_tc_flops_per_s`, as the H200's has.
 - Python: `API_VERSION` 32, the region `PC`, the phase "HWGEMM copy C".
+
+## No 2³¹ limit on n in EMULATE mode (§4, §5 row 5; no host API number, no change to any call accepted before with m ≤ 2³¹ − 128)
+
+- Row 5 limits m only, to 2³¹ − 128. K4 already runs n̂ in launches of at most 65535 · 256 columns, so its limit on n̂ guarded
+  nothing. A C whose fastest index is the large group is swapped (§5 step 8), so that group is n.
+- m = 2³¹ − 127 .. 2³¹ − 1 was accepted, but K4's count of row tiles overflowed there; it is INVALID_VALUE now.
+- K5's 32-bit kernels run only where n and b, rounded up to a tile, stay below 2³² (`k5_index32_ok`); the 64-bit kernels run past it.
+- SUCCESS says that a call is legal and how large its workspace is, not that a GPU holds it: with m = 1 and k ≤ 16 the workspace is
+  n (16 g + N + 19) bytes.

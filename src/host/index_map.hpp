@@ -83,8 +83,8 @@ IMD_HOST_INTERNAL const LabelInfo* find_label(const Lowered& lw, int32_t label);
 // order within a class is a valid GEMM view (spec IndexMap, adopted orders).
 IMD_HOST_INTERNAL void adopt_order(Lowered* lw, int g, const std::vector<int32_t>& order);
 
-// §5 row 5, GemmCoord part: m <= 2^31-1 and n_hat <= 2^31-1. DESIGN applies it in EMULATE
-// mode with a non-empty output and k >= 2 only (when the emulated GEMM runs).
+// §5 row 5, GemmCoord part: m <= kK4MaxM = 2^31 - 128 (k4_launches.hpp); n_hat is split into launches and has no such
+// limit. DESIGN applies it in EMULATE mode with a non-empty output and k >= 2 only (when the emulated GEMM runs).
 IMD_HOST_INTERNAL bool gemm_dims_ok(const Lowered& lw);
 
 // Number of int64 entries of the §4a vec region: 2m + 2k + 2n + 3b.

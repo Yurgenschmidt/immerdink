@@ -62,7 +62,7 @@ instances on sm_90: 64 / 47 / 32 / bfast 76 registers.
 `kSeqK5Fin = 128` in `src/host/seq_config.hpp`. A set with the bit needs F1 (bit 4; `seq_valid` rejects 128, 129, 130, 131 like Q1 without E1). It only acts with the limb
 CRT (a forced set 0..7 / 128+ runs the integer CRT unless the K5 hook `crt=f64` forces limbs, exactly as for every other forced set): the bit selects separate
 kernels `k5f_crt_n<N, E>` and `k5f_crt_bfast<N>` (F64 = F1 = true implied), so with the bit off the shipped K5 kernels are untouched. With the integer CRT, or if the
-32-bit index arithmetic does not fit (`k5f_fits`: items + one grid stride < 2^32, every extent < 2^32, b m < 2^32), the shipped kernel runs and the bit does
+32-bit index arithmetic does not fit (`k5f_fits`: items + one grid stride < 2^32, every extent < 2^32 and still so with b and n rounded up to a tile (`k5_index32_ok`), b m < 2^32), the shipped kernel runs and the bit does
 nothing. Plumbing as for E1 / Q1 / F1: bit constant, `kSeqSupported` (dropped with `IMMERDINK_SEQ_TWINS=OFF`, which drops the 76 k5fin kernels with the Q1 / F1
 twins), class rows (none carries it), the hooks (`imd_test_set_seq` / `imd_prof_set_seq` accept 132, 133, 135 and every valid set; the forced-set mask is now
 `kSeqForceMask = kSeqSupported`, a mask-based check instead of "0..7"), `ExecPlan::seq` (a `uint8_t`: 128 fits), bench `--seq 132|133|135` and the duel side key `seq=<decimal

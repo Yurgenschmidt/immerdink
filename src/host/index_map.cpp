@@ -7,12 +7,12 @@
 #include <utility>
 
 #include "checked.hpp"
+#include "k4_launches.hpp"
 
 namespace imd::detail {
 namespace {
 
 constexpr int kA = 0, kB = 1, kC = 2;
-constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
 
 // §5 step 9 for one label appended to a group's fused modes (canonical order): merge into the
 // last mode iff s_X(new) = s_X(last) e(last) for every tensor X (stride-0 carriers included;
@@ -246,7 +246,7 @@ void adopt_order(Lowered* lw, int g, const std::vector<int32_t>& order) {
   for (const int32_t lab : order) fuse_append(lw->fused[g], *find_label(*lw, lab));
 }
 
-bool gemm_dims_ok(const Lowered& lw) { return lw.m <= kInt32Max && lw.n <= kInt32Max - 15; }
+bool gemm_dims_ok(const Lowered& lw) { return lw.m <= kK4MaxM; }
 
 int64_t scatter_vector_count(const Lowered& lw) {
   return 2 * lw.m + 2 * lw.k + 2 * lw.n + 3 * lw.b;
