@@ -58,6 +58,13 @@
 #define IMD_K8_ST32 4
 #endif
 
+// Experiment (off): the 32x64 tile's launches overlap with the call before them (programmatic dependent launch, compute
+// capability 9.0). A block may start while the previous kernel of the stream still runs, and waits before its first read of
+// global memory until that kernel has completed and its results are visible. The next kernel may start when all blocks of
+// this one have passed their trigger: 1 right after that wait, 2 after the last mma, before C is written.
+#ifndef IMD_K8_PDL
+#define IMD_K8_PDL 0
+#endif
 #ifndef IMD_K8_EMU
 #include <cuda_runtime.h>
 
@@ -101,6 +108,16 @@ template <int N> IMD_K8_DV void wait_group() {
 #endif
 }
 IMD_K8_DV void sync() { __syncthreads(); }
+IMD_K8_DV void grid_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+}
+IMD_K8_DV void grid_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 IMD_K8_DV void sts64(int o, int64_t v) { *reinterpret_cast<int64_t*>(hw_k8_smem + o) = v; }
 IMD_K8_DV int64_t lds64(int o) { return *reinterpret_cast<const int64_t*>(hw_k8_smem + o); }
 // Special registers read again where they are needed: nothing derived from them holds a
@@ -156,6 +173,7 @@ struct HwK8 {
   static constexpr int KH = IK / 4, GR = 16 / IK;   // h per thread and mma row; groups per step
   static constexpr int STAGE = (TM + TN) * 16;      // one step's 16 values of K, in doubles: a ring buffer (kPair: half of one)
   static constexpr bool kPair = TM == 32;  // pair_step instead of stream_step
+  static constexpr int kPdl = kPair ? IMD_K8_PDL : 0;
   static constexpr int NBUF = kPair ? 2 * ST : ST;  // steps in the ring
   static constexpr int kOff = NBUF * STAGE;         // A's and B's offsets for this lambda (2 x int64)
   static constexpr int kSmemBytes = (kOff + 2) * 8;
@@ -589,6 +607,10 @@ struct HwK8 {
 
   template <bool PART>
   IMD_K8_DV static void run_tile(const Params& p) {
+#ifndef IMD_K8_EMU
+    if constexpr (kPdl != 0) k8::grid_wait();  // before the first read of a table, A, B, or C
+    if constexpr (kPdl == 1) k8::grid_trigger();
+#endif
     // The operands' offsets for this lambda, found once (a table load, a 64-bit modulo: a call) and kept in shared
     // memory, read by every step's copies: neither the call nor 4 more registers in the loop (k8 job 16885250:
     // the call in the loop cost 14 % per clock).
@@ -628,6 +650,9 @@ struct HwK8 {
       else if (kTail && Copies::even(p)) steps<Part>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       else steps<Odd>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       k8::wait_group<0>();
+#ifndef IMD_K8_EMU
+      if constexpr (kPdl == 2) k8::grid_trigger();
+#endif
       store(p, acc, p.z0 + k8::cz_());
       return;
     }
@@ -784,7 +809,16 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
                                            static_cast<int>((nn + TN - 1) / TN), static_cast<int>(nb));
       p.tiles_n = tiles.n(), p.lg_strip = HwTileOrder::get_log_tile(tiles);
       const dim3 grid = HwTileOrder::get_grid_shape(tiles);
-      hw_k8_kernel<HwK8><<<grid, kThreads, kSmemBytes, stream>>>(p);
+      if constexpr (kPdl != 0) {
+        cudaLaunchAttribute at{};
+        at.id = cudaLaunchAttributeProgrammaticStreamSerialization, at.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid, cfg.blockDim = dim3(kThreads), cfg.dynamicSmemBytes = kSmemBytes, cfg.stream = stream;
+        cfg.attrs = &at, cfg.numAttrs = 1;
+        if (cudaLaunchKernelEx(&cfg, hw_k8_kernel<HwK8>, p) != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
+      } else {
+        hw_k8_kernel<HwK8><<<grid, kThreads, kSmemBytes, stream>>>(p);
+      }
       if (cudaPeekAtLastError() != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
     }
   }
