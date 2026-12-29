@@ -1745,6 +1745,17 @@ const char*  imd_status_string(imd_status_t);
   `IMD_VEC_RESIDENT`, the plan's device allocation (and **[v1.5]** with `k4_tune`, its
   temporary allocation); any other CUDA failure, including plan creation's device-property
   and kernel-attribute calls, is CUDA_ERROR. **[v1.2: no pinned allocation any more]**
+- **Callers' kernels with programmatic dependent launch.** A kernel launched with
+  `cudaLaunchAttributeProgrammaticStreamSerialization` may start before the kernel in front of it on the stream has
+  finished. If a caller launches such a kernel Y on a stream that also carries this library's calls, every block of Y must
+  call `cudaGridDependencySynchronize()` before it touches memory of a call, and before it triggers
+  (`cudaTriggerProgrammaticLaunchCompletion`) or exits.
+  - *Why before touching memory:* without the wait, Y can read C before the call in front of it has written it.
+  - *Why also when Y touches none of our memory:* the wait covers only the kernel directly in front. In "call 1, Y, call 2",
+    with call 2 launched the same way (`IMD_K8_PDL`, an experiment that is off), call 2 waits for Y alone. If Y ended without waiting, call 2
+    could read call 1's output too early.
+  - Ordinary launches need nothing: they start after everything in front of them on the stream has finished.
+  - The library cannot detect a violation. No test covers it either: a run with right results would not prove the order.
 - **Threads [v1.2] [spec: HostAPI]:**
   - `imd_plan_create` does all host-side GEMM setup: it reads the SM count and the K4
     kernels' occupancy, sets their dynamic shared-memory attribute (CUDA runtime calls,
