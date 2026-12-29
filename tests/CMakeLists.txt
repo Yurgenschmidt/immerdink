@@ -381,6 +381,17 @@ target_link_libraries(test_hwgemm_sizes PRIVATE immerdink CUDA::cudart)
 add_test(NAME hwgemm_sizes COMMAND test_hwgemm_sizes)
 set_tests_properties(hwgemm_sizes PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900 SKIP_RETURN_CODE 77)
 
+# The 32x64 tile of the native FP64 GEMM (compute capability 9.x) in chains, reused workspaces, streams with events and
+# graphs. "base": the library's launches do not overlap (IMD_K8_PDL 0); with the switch on, run it without --control.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+  find_package(Threads REQUIRED)
+  add_executable(test_hw_overlap test_hw_overlap.cu)
+  set_target_properties(test_hw_overlap PROPERTIES CUDA_ARCHITECTURES "90")
+  target_link_libraries(test_hw_overlap PRIVATE immerdink CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
+  add_test(NAME hw_overlap COMMAND test_hw_overlap --control base)
+  set_tests_properties(hw_overlap PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1500 SKIP_RETURN_CODE 77)
+endif()
+
 # LD_PRELOAD counter of CUDA runtime allocations: imd_contract must allocate nothing (M3).
 add_library(imd_alloc_shim SHARED alloc_shim.c)
 target_include_directories(imd_alloc_shim PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
