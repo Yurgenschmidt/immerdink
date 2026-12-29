@@ -114,4 +114,123 @@ __device__ __forceinline__ void emit(const uint32_t* lo, const uint32_t* neg, in
   if constexpr (l + 1 < N) emit<N, l + 1>(lo, neg, dst + plane, plane);
 }
 
+// ---- K6S (DESIGN §6j "Small N"): X exactly in one double (N <= 6) -----------------------------------
+// So R7's step mod 255 goes, and a row's exact sum has no error term. X from the stored bytes (§3.5; PROOFS R9, cert_to_pack_small):
+//   N <= 4  z = sum_l w_l W_l mod 2^32 (one 32-bit multiply-add per plane), X0 = floor(z P / 2^32), and
+//           X = X0 + SMod(W_0 - X0, 256), since |X - X0| <= 127 (99 at N = 4)
+//   N 5, 6  z = 2^(F-1) + sum_l w_l W_l mod 2^F, F = 52 (N 5) or 64 (N 6); its top 52 bits are the
+//           fraction of f in [1, 2), and RN(f P + 1.5 2^52 - 1.5 P) = 1.5 2^52 + X by one fma, since the
+//           error of (f - 1.5) P is below 1/2 (0.033 at N 5, 0.057 at N 6)
+constexpr int small_bits(int N) { return N <= 4 ? 32 : N == 5 ? 52 : 64; }
+template <int N>
+constexpr uint64_t small_w(int l) {  // round(2^F qs_l / p_l), qs_l of the stored byte (§3.5); no tie: p_l is odd, or 256
+  const uint64_t p = c::kTables.moduli[l], q = c::kTables.qs[N][l];
+  constexpr int F = small_bits(N);
+  // q 2^F = p (h 2^32 + ..) by long division in two steps, then round half up
+  const uint64_t a = q << (F - 32), h = a / p, r = ((a % p) << 33) / p;  // r = floor(2^33 (a mod p) / p)
+  return (h << 32) + ((r + 1) >> 1);
+}
+
+// The residues' reduction at |a'| < 2^24 (N <= 6): q = RN(a' / p) = floor((a' m + 2^31) / 2^32) with
+// m = round(2^32 / p), exact while |a'| |m p - 2^32| < 2^31 (p odd: a' / p is never a tie); u = a' - p q.
+constexpr int32_t small_m(int l) {
+  const uint32_t p = c::kTables.moduli[l];
+  return static_cast<int32_t>(((uint64_t{1} << 33) / p + 1) >> 1);
+}
+constexpr bool small_bounds_ok() {
+  for (int l = 1; l < 6; ++l) {
+    const int64_t p = c::kTables.moduli[l], e = int64_t{small_m(l)} * p - (int64_t{1} << 32);
+    if (static_cast<int64_t>(c::kTables.T[6][0]) * (e < 0 ? -e : e) >= (int64_t{1} << 31)) return false;
+  }
+  return true;
+}
+static_assert(small_bounds_ok(), "K6S emitter: |a'| |m p - 2^32| < 2^31 for |a'| <= T(6)");
+
+// Byte e of w: one instruction for every e (a shift and a mask take two for the middle bytes).
+__device__ __forceinline__ uint32_t byte_of(uint32_t w, int e) {
+  return e == 0 ? w & 255u : e == 3 ? w >> 24 : __byte_perm(w, 0u, 0x4440u | static_cast<uint32_t>(e));
+}
+
+template <int N, int l = 0>
+__device__ __forceinline__ void small_acc64(uint64_t& z, uint32_t& h, const uint32_t* w, int e) {
+  constexpr uint64_t wl = small_w<N>(l);
+  const uint32_t r = byte_of(w[l], e);
+  z += uint64_t{r} * static_cast<uint32_t>(wl);
+  h += r * static_cast<uint32_t>(wl >> 32);
+  if constexpr (l + 1 < N) small_acc64<N, l + 1>(z, h, w, e);
+}
+
+// K6S's scale pass (PROOFS L8g): z32 = sum_l w32_l W_l mod 2^32, signed, = 2^32 X / P + e with |e| <= fixed32_bound(N).
+constexpr uint32_t w32(int N, int l) {  // round(2^32 qs_l / p_l)
+  const uint64_t p = c::kTables.moduli[l];
+  return static_cast<uint32_t>(((uint64_t{c::kTables.qs[N][l]} << 33) / p + 1) >> 1);
+}
+constexpr int64_t fixed32_bound(int N) {  // max over the sign of sum_l |w32_l p_l - 2^32 qs_l| >= sum |e_l| (p_l - 1)
+  int64_t up = 0, dn = 0;
+  for (int l = 0; l < N; ++l) {
+    const int64_t e = int64_t{w32(N, l)} * c::kTables.moduli[l] - (int64_t{c::kTables.qs[N][l]} << 32);
+    (e > 0 ? up : dn) += e > 0 ? e : -e;
+  }
+  return up > dn ? up : dn;
+}
+template <int N, int l = 0>
+__device__ __forceinline__ void fixed32_acc(uint32_t& z, const uint32_t* w, int e) {
+  constexpr uint32_t wl = w32(N, l);
+  z += byte_of(w[l], e) * wl;
+  if constexpr (l + 1 < N) fixed32_acc<N, l + 1>(z, w, e);
+}
+template <int N>
+__device__ __forceinline__ int32_t fixed32(const uint32_t* w, int e) {
+  uint32_t z = 0;
+  fixed32_acc<N>(z, w, e);
+  return static_cast<int32_t>(z);
+}
+__device__ __forceinline__ float pow2f(int e) { return __int_as_float((127 + e) << 23); }  // 2^e, -126 <= e <= 127
+
+// X of element e as a double, exact (N <= 6, R9).
+template <int N>
+__device__ __forceinline__ double small_x(const uint32_t* w, int e) {
+  constexpr double kMagic = 6755399441055744.0;  // 1.5 2^52
+  if constexpr (N <= 4) {
+    constexpr uint32_t P = static_cast<uint32_t>(Const<N>::kP);
+    const int32_t zs = fixed32<N>(w, e);
+    const uint32_t z = static_cast<uint32_t>(zs);
+    // floor(z P / 2^32) with z signed and P < 2^32: the unsigned high word, minus P for z < 0
+    const int32_t x0 = static_cast<int32_t>(__umulhi(z, P) - (static_cast<uint32_t>(zs >> 31) & P));
+    const int32_t d = static_cast<int8_t>((w[0] >> (8 * e)) - static_cast<uint32_t>(x0));
+    return static_cast<double>(x0 + d);
+  } else if constexpr (N <= 6) {
+    constexpr int F = small_bits(N);
+    constexpr double P = static_cast<double>(Const<N>::kP);
+    uint64_t z = 0;
+    uint32_t h = 1u << (F - 33);  // z starts at 2^(F-1)
+    small_acc64<N>(z, h, w, e);
+    uint32_t hi = static_cast<uint32_t>(z >> 32) + h, lo = static_cast<uint32_t>(z);
+    if constexpr (F == 64) lo = __funnelshift_r(lo, hi, 12), hi >>= 12;
+    else hi &= 0xFFFFFu;
+    const double f = __hiloint2double(static_cast<int>(hi | 0x3FF00000u), static_cast<int>(lo));
+    return __dsub_rn(__fma_rn(f, P, kMagic - 1.5 * P), kMagic);
+  }
+}
+
+// emit for |a'| < 2^24 (N <= 6): two multiply-adds per residue; a[e] = a' as an int32.
+template <int N, int l = 0>
+__device__ __forceinline__ void small_emit(const int32_t* a, int8_t* dst, int64_t plane) {
+  constexpr int32_t m = small_m(l);
+  constexpr uint32_t p = c::kTables.moduli[l];
+  uint32_t r[4];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    if constexpr (l == 0) {
+      r[e] = static_cast<uint32_t>(a[e]);  // p = 256: the low byte of a'
+    } else {
+      const int32_t q = static_cast<int32_t>((int64_t{a[e]} * m + (int64_t{1} << 31)) >> 32);
+      r[e] = static_cast<uint32_t>(a[e]) - static_cast<uint32_t>(q) * p;
+    }
+  }
+  *reinterpret_cast<uint32_t*>(dst) =
+      __byte_perm(__byte_perm(r[0], r[1], 0x0040u), __byte_perm(r[2], r[3], 0x0040u), 0x5410u);
+  if constexpr (l + 1 < N) small_emit<N, l + 1>(a, dst + plane, plane);
+}
+
 }  // namespace imd::kernels::to_pack

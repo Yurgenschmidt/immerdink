@@ -17,6 +17,9 @@
     error. Bad arguments: out or reader NULL, a short struct_size, request flags.
   - Fidelity: the shipped table (RTX 4090) reproduces the measured K6P + K6 + K6X within each case's
     tolerance on bench/sweep_to_pack_calib.txt, and the library equals bench/to_pack_fit.py's model.
+  - K6S (host API 31, N <= 6): to_pack.k6_small changes the K6 phase alone, for N <= 6 on the Word and
+    Shift loads alone; without it the rates of N 8 hold. The shipped tables (RTX 4090, H200) reproduce
+    the measured K6S times (SMALL_CASES).
   - Baseline (host API 28): imd_perf_predict's K5 plus imd_perf_predict_pack's prep and KL is within
     5 % of the measured K5 + imd_pack on the long-row, short-row and Byte cases, and the predicted
     saving on long rows is within 2.5 ps per element of the measured one.
@@ -172,7 +175,7 @@ def check_calibration(lib):
     ship = host.Calibration.default()
     text = ship.format()
     keys = {k.split(".", 1)[1] for k in ship.to_pack}
-    if keys != set(to_pack_fit.KEYS):
+    if keys != set(to_pack_fit.KEYS) | {to_pack_fit.SMALL}:
         raise Fail(f"the shipped table has to_pack keys {sorted(keys)}")
     # round trip: format -> parse bit-exact
     back = host.Calibration.parse(text)
@@ -236,6 +239,52 @@ def check_calibration(lib):
                 raise Fail(f"to_pack.{key} {why}: key {e.key} ({e.reason})")
         n += 1
     return n
+
+
+# Measured K6S times, ps per element of C (docs/NOTES-contract-to-pack.md "Small N"): the table, its tolerance, K6's
+# load, the tile's labels (X, Y, V, T, A) and extents, and {N: time}. The H200's one rate misses tiles by up to 20 %.
+SMALL_CASES = (
+    ("rtx4090_sm89", 0.03, "shift", "acQ bdQ abcd ijcd ijab", dict(a=256, b=8, c=64, d=1470, i=48, j=48, Q=2976),
+     {4: 16.44, 5: 21.05, 6: 25.61}),
+    ("h200_sm90", 0.22, "word", "jcd acQ ajdQ bdQ baj", dict(a=16, b=978, c=978, d=978, j=42, Q=1024),
+     {4: 4.85, 5: 6.34, 6: 6.40}),
+    ("h200_sm90", 0.22, "word", "jcd acQ ajdQ bdQ baj", dict(a=16, b=1470, c=1470, d=1470, j=30, Q=1024),
+     {4: 5.38, 5: 7.90, 6: 6.94}),
+    ("h200_sm90", 0.22, "shift", "acQ bdQ abcd ijcd ijab", dict(a=1024, b=16, c=64, d=1470, i=16, j=16, Q=2976),
+     {4: 5.42, 5: 6.39, 6: 7.30}),
+)
+
+
+def check_small(lib):
+    """K6S's rate: which cases it changes, and the shipped tables against the measured times."""
+    ship = host.Calibration.default()
+    old = host.Calibration.parse(without(ship.format(), to_pack_fit.SMALL))
+    n = 0
+    for ld, d in (("shift", 1470), ("word", 1472), ("byte", 1472)):
+        for N in range(4, 9):
+            c = ladder(256, d, Q=2976, c=64, o=48, load=ld, N=N)
+            if top.query(lib, *c)[7] != ld:
+                raise Fail(f"K6S {ld} N {N}: load {top.query(lib, *c)[7]}")
+            p, q = predict(*c), predict(*c, calib=old)
+            want = {"K6"} if N <= to_pack_fit.SMALL_MAX_N and ld != "byte" else set()
+            got = {x.name for x, y in zip(p.phases, q.phases) if x != y} - {"call"}
+            if got != want or q.uncalibrated_phases:
+                raise Fail(f"to_pack.k6_small at {ld} N {N}: changes {sorted(got)}, want {sorted(want)}")
+            n += 1
+    fid = []
+    for table, tol, load, labels, ext, times in SMALL_CASES:
+        cal = host.Calibration.load(os.path.join(ROOT, "src", "host", "calib", f"{table}.calib"))
+        X, Y, V, T, A = labels.split()
+        for N, ps in times.items():
+            rd = host.pack_desc_for(f"{T},{V}->{A}", ext, operand=1, N=N)
+            case = (host._operands(f"{X},{Y}->{V}", ext, None), N, 0, "RN", "EMULATE", "GENERATE", None, rd)
+            q = top.query(lib, *case)
+            k6 = next(x for x in predict(*case, calib=cal).phases if x.name == "K6")
+            f = k6.time_s * 1e12 / (q[5] * q[6]) / ps - 1
+            if q[7] != load or abs(f) > tol:
+                raise Fail(f"K6S {table} N {N}: load {q[7]}, fidelity {f:+.3f}, tolerance {tol}")
+            fid.append((f"{table[:4]} N{N}", f))
+    return n, fid
 
 
 def check_arguments(lib):
@@ -351,6 +400,9 @@ def main():
     print(f"  ok  monotone in rows and k: {check_monotone(lib)} predictions")
     print(f"  ok  calibration keys: {check_calibration(lib)} checks")
     print(f"  ok  arguments: {check_arguments(lib)} checks")
+    if lib.imd_host_api_version() >= 31:
+        n, small = check_small(lib)
+        print(f"  ok  K6S: {n} cases; fidelity: " + ", ".join(f"{k} {f:+.3f}" for k, f in small))
     fid = check_fidelity(lib, a.data)
     print(f"  ok  fidelity ({len(fid)} cases): " + ", ".join(f"{k} {f:+.3f}" for k, f in fid))
     if lib.imd_host_api_version() >= 28:

@@ -91,6 +91,8 @@ def bind(lib):
         L_.imd_test_set_to_pack_mark_all.restype = C.c_int
         L_.imd_test_to_pack_doubles.argtypes = [C.c_int, C.c_int64, C.POINTER(C.c_double)]
         L_.imd_test_to_pack_doubles.restype = C.c_int
+        L_.imd_test_set_to_pack_small.argtypes = [C.c_int]
+        L_.imd_test_set_to_pack_small.restype = C.c_int
         L_.imd_test_set_to_pack_vectors.argtypes = [C.c_int]
         L_.imd_test_set_to_pack_vectors.restype = C.c_int
         L_.imd_test_k6_launch_counts.argtypes = [C.c_int, C.POINTER(C.c_int64)]
@@ -792,6 +794,8 @@ def main():
     ap.add_argument("--suite", action="append", choices=sorted(SUITES))
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--mark-all", action="store_true", help="the test hook: K6 marks every row")
+    ap.add_argument("--small", type=int, choices=(0, 1), default=0,
+                    help="the test hook: 0 K6S for N <= 6 (the rule), 1 K6 at every N")
     args = ap.parse_args()
     lib, cuda = hz.Library(args.lib), hz.Cuda()
     bind(lib)
@@ -800,6 +804,11 @@ def main():
             print("FAIL  --mark-all needs a library with the test hooks")
             return 1
         MARK_ALL = True
+    if args.small:
+        if not lib.has_test_hooks or lib.lib.imd_test_set_to_pack_small(args.small) != 0:
+            print("FAIL  --small needs a library with the test hooks")
+            return 1
+        tpk.SMALL_N_MAX = 0
     if args.shim:
         lib.load_alloc_shim(args.shim)
     t0 = time.time()

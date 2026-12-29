@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 30 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 31 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -123,7 +123,11 @@ extern "C" {
                                       version-30 tail), the DRAM floor of a call (§6c.14: key l2_physical_bytes, imd_perf_t floor_s), IMD_PERF_KERNELS, imd_perf_kernels_id,
                                       imd_perf_calib_for_device_ex, IMD_PERF_SOURCE_*,
                                       IMD_PERF_SKIP_*, IMD_PERF_MARK_USER_TABLE. A version of 30
-                                      does not mean that 20-22's features exist */
+                                      does not mean that 20-22's features exist;
+                                  31: 30 plus the rate of K6S, imd_contract_to_pack's kernel for
+                                      N <= 6: the optional calibration key to_pack.k6_small
+                                      (IMD_PERF_TO_PACK_K6_SMALL, §6c.13). A version of 31 does not
+                                      mean that 20-22's features exist */
 
 typedef enum {
   IMD_STATUS_SUCCESS = 0,
@@ -657,7 +661,8 @@ enum {
   /* Host API 27 (§6c.13), past IMD_PERF_CLASS_CAPACITY: (to_pack) imd_contract_to_pack's K6P, K6
      and K6X. It has no param[] slots and no band row: its rates are imd_perf_calib_t.to_pack[], and
      its phases' interval is [t, t]. Features x of its phases: K6P {1, rows, elements}; K6 {rows, k,
-     h (the share of K6's second read of W that hits L2), the waves ceil(rows / R), the load
+     h (the share of K6's second read of W that hits L2), the waves ceil(rows / R) (v31: for N <= 6 times K6S's share of
+     k6_block, N k6_small / (k6_word or k6_shift)), the load
      IMD_OUTPUT_PACK_LOAD_*, a (ns per element)}; K6X {1, rows}. */
   IMD_PERF_CLASS_TO_PACK = 16
 };
@@ -749,7 +754,9 @@ enum { IMD_PERF_BAND_SMALL = 0, IMD_PERF_BAND_MID = 1, IMD_PERF_BAND_LARGE = 2 }
  * R = 4 sm_count (K6's resident rows), N the moduli, h = min(1, l2_bytes / (min(rows, R) k N)).
  *   K6P = k6p_launch + k6p_row rows + k6p_elem E
  *   K6  = max(rows (k6_row^p + (a k)^p)^(1/p), ceil(rows / R) k k6_block),  p = k6_p,
- *         a = k6_byte on the BYTE load; else k6_hit + (1 - h) (k6_word or k6_shift - k6_hit)
+ *         a = k6_byte on the BYTE load; else k6_hit + (1 - h) (k6_word or k6_shift - k6_hit);
+ *         v31: for N <= 6 (the kernel K6S) and with k6_small, a and k6_block times N k6_small /
+ *         (k6_word or k6_shift), on the WORD and SHIFT loads
  *   K6X = k6x_launch + k6x_row rows   (no marked rows: which rows K6 marks depends on the data)
  * k6x_marked (per element of a marked row) is documented only, never predicted. */
 enum { IMD_PERF_TO_PACK_K6P_LAUNCH = 0, /* "k6p_launch"  K6P per call                        */
@@ -769,7 +776,10 @@ enum { IMD_PERF_TO_PACK_K6P_LAUNCH = 0, /* "k6p_launch"  K6P per call           
        IMD_PERF_TO_PACK_K6X_ROW = 11,   /* "k6x_row"     K6X per reader row (none marked)    */
        IMD_PERF_TO_PACK_K6X_MARKED = 12,/* "k6x_marked"  K6X per element of a marked row (not
                                            predicted)                                        */
-       IMD_PERF_TO_PACK_COUNT = 13 };
+       IMD_PERF_TO_PACK_K6_SMALL = 13,  /* "k6_small"    v31: K6S (N <= 6) per element and modulus,
+                                           WORD or SHIFT, second read of W from DRAM; absent: the
+                                           rates above at every N                            */
+       IMD_PERF_TO_PACK_COUNT = 14 };
 #define IMD_PERF_TO_PACK_CAPACITY 16    /* imd_perf_calib_t.to_pack slots                   */
 
 /* A calibration (§6c.2): the GPU it describes, the datasheet peaks of the bounds and the

@@ -79,7 +79,7 @@ Both can be built in blocks along b. That needs b as the slowest row label of th
 - A pack handle and a plan belong to one shape. A contraction with other extents, also smaller ones, returns `PACK_MISMATCH`.
 - The memory can be reused: any packed buffer that is large enough serves a smaller pack after a new `begin`.
 - Cost per new shape on the RTX 4090, once the kernels are loaded: 1.3 us for a pack handle, 8.4 us for a packed plan (medians of 59 shapes). Older records show about 0.5 ms per plan on H200 and H100, possibly with first-use costs; the probe measures it there.
-- Any row count is legal. On H100 and H200, a pack in the GEMM's B role whose row count is not a multiple of 16 uses the older GEMM: the same bits, only slower, never an error. The time prediction shows this with the H100 and H200 tables (DESIGN §6c.11).
+- Any row count is legal. H100 and H200 serve a pack in the GEMM's B role with the fast GEMM whatever its row count (since 2026-12-25; docs/NOTES-22.md). The B200 GEMM still refuses one whose row count is not a multiple of 16 and leaves it to the older GEMM: the same bits, only slower, never an error.
 
 ## Finding a broken order
 
@@ -224,7 +224,7 @@ W is the largest coefficient of any band. It exceeds that of a single call with 
   Measured on an RTX 4090, against one piece with the whole tensor: 4 pieces with full waves cost 0.99 to 1.04 times as much; 8 pieces with 2.25 waves each, 1.31 to 1.35; pieces of 48 or 64 rows, 2.3 to 9.7. In addition each piece costs about 5 to 13 us. H100 and H200 are not measured yet.
 
   A planner can compare piece sizes with `imd_perf_predict_pack_piece`. The H100 and H200 tables count every started wave in full. The RTX 4090 table does so only in part and can underestimate the cost of a bad cut: for the 2.25 waves above it gives 1.20 to 1.24.
-- On H100 and H200, a pack used as the GEMM's B operand should have a multiple of 16 rows. Otherwise the fast GEMM is refused.
+- On B200, a pack used as the GEMM's B operand should have a multiple of 16 rows. Otherwise the fast GEMM is refused. On H100 and H200 any row count is served.
 - Create the pack handle while the GPU that will pack is current; this selects the kernels.
 
 ## Open between the repos
