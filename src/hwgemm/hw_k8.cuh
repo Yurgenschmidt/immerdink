@@ -62,12 +62,14 @@
 // capability 9.0). A block may start while the previous kernel of the stream still runs, and waits before its first read of
 // global memory until that kernel has completed and its results are visible. The next kernel may start when all blocks of
 // this one have passed their trigger: 1 right after that wait, 2 after the last mma, before C is written.
+// Every block that touches global memory must wait first: a wait covers only the kernel directly before. A stream that is
+// being captured into a graph gets ordinary launches, so that the graph keeps ordinary edges.
 #ifndef IMD_K8_PDL
 #define IMD_K8_PDL 0
 #endif
-// Experiment (off): shorter code around the 32x64 tile's loop for a whole tile with aligned operands and k a multiple of 32.
-// Bit 1: the last pairs without the guarded copies (nothing is left to copy). Bit 2: the copies before the loop with the
-// loop's own pointers instead of fetch(). The mma and their order are the same.
+// Experiment (off): shorter code around the 32x64 tile's loop for k a multiple of 32. The mma and their order are the same.
+// Bit 1: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
+// Bit 2: whole tiles with aligned operands: the copies before the loop with the loop's own pointers instead of fetch().
 #ifndef IMD_K8_LEAN
 #define IMD_K8_LEAN 0
 #endif
@@ -164,6 +166,7 @@ IMD_K8_DV void mma16(double* c, const double* a, const double* b) {
 #endif
 }
 IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: without any, a pass would mean little
+IMD_K8_DV void count_lean(int) {}   // ... and the blocks and pairs that took a path of IMD_K8_LEAN
 }  // namespace k8
 #else
 #define IMD_K8_DV inline
@@ -535,6 +538,7 @@ struct HwK8 {
     constexpr int r0 = (2 * U + 1) * STAGE, r1 = 2 * ((U + 1) % ST) * STAGE, w = 2 * ((U + ST - 1) % ST) * STAGE;
     constexpr bool Edge = M == Edge_, Copy = !Edge && M != Last_;
     if (Copy) k8::count_interior();
+    if (M == Last_) k8::count_lean(0);
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       if (c < 2 || two) k8::mma16(acc[c & 1][0], ah[c >> 1], bc[c]);
@@ -616,10 +620,8 @@ struct HwK8 {
 
   template <bool PART>
   IMD_K8_DV static void run_tile(const Params& p) {
-#ifndef IMD_K8_EMU
     if constexpr (kPdl != 0) k8::grid_wait();  // before the first read of a table, A, B, or C
     if constexpr (kPdl == 1) k8::grid_trigger();
-#endif
     // The operands' offsets for this lambda, found once (a table load, a 64-bit modulo: a call) and kept in shared
     // memory, read by every step's copies: neither the call nor 4 more registers in the loop (k8 job 16885250:
     // the call in the loop cost 14 % per clock).
@@ -655,6 +657,7 @@ struct HwK8 {
           if (s % 2 == 1) k8::commit();
         }
         sf = 2 * kPre, wr = 2 * kPre * STAGE, ahead = true;
+        k8::count_lean(1);
       }
     }
 #endif
@@ -677,9 +680,7 @@ struct HwK8 {
       else if (kTail && Copies::even(p)) steps<Part>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       else steps<Odd>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       k8::wait_group<0>();
-#ifndef IMD_K8_EMU
       if constexpr (kPdl == 2) k8::grid_trigger();
-#endif
       store(p, acc, p.z0 + k8::cz_());
       return;
     }
@@ -823,6 +824,12 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
   p.steps = static_cast<int>((c.k + 15) / 16);
   p.alpha = c.alpha, p.beta = c.beta;
   p.vec2 = c.c_pair && imd::detail::hw_own_vec2();
+  bool overlap = false;
+  if constexpr (kPdl != 0) {
+    cudaStreamCaptureStatus cs;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
+    overlap = cs == cudaStreamCaptureStatusNone;
+  }
   constexpr int64_t kMaxGrid = 65535;
   const int64_t tiles_m = (c.m - c.i_begin + TM - 1) / TM;
   if (tiles_m > INT32_MAX / kHwStrip) return IMD_STATUS_INVALID_VALUE;
@@ -841,7 +848,7 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
         at.id = cudaLaunchAttributeProgrammaticStreamSerialization, at.val.programmaticStreamSerializationAllowed = 1;
         cudaLaunchConfig_t cfg{};
         cfg.gridDim = grid, cfg.blockDim = dim3(kThreads), cfg.dynamicSmemBytes = kSmemBytes, cfg.stream = stream;
-        cfg.attrs = &at, cfg.numAttrs = 1;
+        cfg.attrs = overlap ? &at : nullptr, cfg.numAttrs = overlap ? 1 : 0;
         if (cudaLaunchKernelEx(&cfg, hw_k8_kernel<HwK8>, p) != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
       } else {
         hw_k8_kernel<HwK8><<<grid, kThreads, kSmemBytes, stream>>>(p);
