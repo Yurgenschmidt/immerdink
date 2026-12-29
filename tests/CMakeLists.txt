@@ -815,8 +815,10 @@ if(Python3_FOUND)
 endif()
 
 # The sm_75 test build (DESIGN §6h.7) leaves out the tests of what the card lacks: CUTLASS's own m16n8k32 kernels (empty below
-# sm_80; K4 does not use them there) and the FP64 tensor cores.
+# sm_80; K4 does not use them there) and the FP64 tensor cores. The small emulated case of hwgemm_sizes needs neither.
 if(IMMERDINK_SM75_TEST_BUILD)
+  add_test(NAME hwgemm_sizes_emu_small COMMAND test_hwgemm_sizes emu_small)
+  set_tests_properties(hwgemm_sizes_emu_small PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
   set_tests_properties(cutlass_int8_gemm cutlass_mod_epilogue hwgemm_sizes PROPERTIES DISABLED TRUE)
   if(Python3_FOUND)
     set_tests_properties(hwgemm_vs_direct PROPERTIES DISABLED TRUE)

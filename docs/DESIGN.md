@@ -6714,7 +6714,8 @@ The device's own shared-memory limit is read at run time, not assumed.
 - `imd_perf_calib_for_device` answers `NOT_SUPPORTED`, as for any card below 8.0.
 - Four tests are left out; ctest lists them as disabled (`tests/CMakeLists.txt`). `cutlass_int8_gemm` and
   `cutlass_mod_epilogue` multiply with CUTLASS's own `m16n8k32`, which is empty here; `hwgemm_sizes` and
-  `hwgemm_vs_direct` need FP64 tensor cores. Tests that go through the K4 tiles use those that fit the card
+  `hwgemm_vs_direct` need FP64 tensor cores; the one small emulated case of `hwgemm_sizes` runs as
+  `hwgemm_sizes_emu_small`. Tests that go through the K4 tiles use those that fit the card
   (`k4_configs` in `tests/harness.py`).
 
 **Build and run**, from the repository root on a machine whose first visible GPU is the sm_75 card. The build
