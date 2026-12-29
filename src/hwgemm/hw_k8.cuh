@@ -67,9 +67,10 @@
 #ifndef IMD_K8_PDL
 #define IMD_K8_PDL 0
 #endif
-// Experiment (off): shorter code around the 32x64 tile's loop for k a multiple of 32. The mma and their order are the same.
-// Bit 1: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
-// Bit 2: whole tiles with aligned operands: the copies before the loop with the loop's own pointers instead of fetch().
+// Experiment (off): shorter code around the 32x64 tile's loop. The mma and their order are the same.
+// Bit 1: k a multiple of 32: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
+// Bit 2: aligned operands: the copies before the loop with the loop's own pointers instead of fetch(), whose code with all
+// its guards, unrolled and run once per block, took about 1 us of a call on an H200. Bit 4: the same for the other tiles.
 #ifndef IMD_K8_LEAN
 #define IMD_K8_LEAN 0
 #endif
@@ -646,18 +647,31 @@ struct HwK8 {
     };
     bool ahead = false;
 #if IMD_K8_LOOP == 2
-    if constexpr (kPair && !PART && (IMD_K8_LEAN & 2) != 0) {
-      if (interior(p) && p.k % 32 == 0 && p.k >= 32 * kPre) {  // whole pairs of steps, 16-byte copies
-        Copies cp(p, 0);
+    if constexpr (kStream && (IMD_K8_LEAN & (kPair ? 2 : 4)) != 0) {
+      constexpr int kAhead = (kPair ? 2 : 1) * kPre;  // steps, all whole and with 16-byte copies
+      const auto start = [&](auto& cp, const auto& copy) {
 #pragma unroll
-        for (int s = 0; s < 2 * kPre; ++s) {
+        for (int s = 0; s < kAhead; ++s) {
 #pragma unroll
-          for (int x = 0; x < NA + NB; ++x) cp.copy(x, s * STAGE);
+          for (int x = 0; x < NA + NB; ++x) copy(x, s * STAGE);
           cp.next();
-          if (s % 2 == 1) k8::commit();
+          if (!kPair || s % 2 == 1) k8::commit();
         }
-        sf = 2 * kPre, wr = 2 * kPre * STAGE, ahead = true;
+        sf = kAhead, wr = kAhead * STAGE, ahead = true;
         k8::count_lean(1);
+      };
+      if constexpr (PART) {  // run() comes here only with aligned operands and interior steps, so k > 16 kAhead
+        Copies cp(p, 0);
+        if (Copies::even(p)) {
+          const int have = cp.clamp(p);
+          start(cp, [&](int x, int to) { cp.copy_clamped(x, to, have); });
+        } else {
+          const int sizes = Copies::part_sizes(p);
+          start(cp, [&](int x, int to) { cp.copy_part(x, to, sizes); });
+        }
+      } else if (interior(p) && p.k >= 16 * kAhead) {
+        Copies cp(p, 0);
+        start(cp, [&](int x, int to) { cp.copy(x, to); });
       }
     }
 #endif
