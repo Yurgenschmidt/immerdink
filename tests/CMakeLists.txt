@@ -366,9 +366,10 @@ target_link_libraries(stream_permute_example PRIVATE immerdink CUDA::cudart imd_
 add_test(NAME stream_permute_example COMMAND stream_permute_example)
 set_tests_properties(stream_permute_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
 
-# DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers. A case that does not fit the
-# card's free memory is skipped and counted (all of them fit 80 GB; two shapes fit 24 GB), and so are the two cases that
-# one SM computes alone where FP64 is slow; skipped as a test only when no large case fits.
+# DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers, and IMD_EMULATE with n over
+# 2^31 (emu_n). A case that does not fit the card's free memory is skipped and counted (emu_n needs 97 GB; all others fit 80 GB, and
+# two shapes 24 GB), and so are the two cases that one SM computes alone where FP64 is slow; skipped as a test only when no large case
+# fits: on an 80 GB card the test passes without emu_n.
 add_executable(test_hwgemm_sizes test_hwgemm_sizes.cu)
 target_link_libraries(test_hwgemm_sizes PRIVATE immerdink CUDA::cudart)
 add_test(NAME hwgemm_sizes COMMAND test_hwgemm_sizes)
