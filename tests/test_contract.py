@@ -936,7 +936,7 @@ def suite_api(lib, cuda, verbose):
               (mat(2, 2, 179 * 179 + 1), 2, hz.RN, hz.EMULATE, "NOT_SUPPORTED"),
               (mat(2, 2, 179 * 179 + 1), 2, hz.TRUNC, hz.EMULATE, "SUCCESS"),
               (mat(2, 2, 179 * 179 + 1), 2, hz.RN, hz.DIRECT, "SUCCESS"),
-              (mat(2**31, 1, 2), 9, hz.RN, hz.EMULATE, "INVALID_VALUE"),   # GemmCoord (row 5)
+              (mat(2**31 - 127, 2, 2), 9, hz.RN, hz.EMULATE, "INVALID_VALUE"),   # GemmCoord (row 5)
               (mat(0, 1, 2), 9, hz.RN, hz.EMULATE, "SUCCESS")]
     for (A, B, C), N, rnd, mode, want in checks:
         st, plan = lib.plan_create(A, B, C, N, 0, rnd, mode)

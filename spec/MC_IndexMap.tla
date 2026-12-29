@@ -85,10 +85,10 @@
 (*  pos_swap_order  4 labels, extent 2, operand strides with zeros: the    *)
 (*               orders on the POST-swap roles (K's big operand at m = n), *)
 (*               position from the caller's label order (full K ties).     *)
-(*  pos_limit_n  GemmMax = 3 (real 2^31 - 1), PadQ = 2, extents {0,2,3},   *)
-(*               EMULATE and DIRECT: m = 3 ON the boundary; n = 3 <=       *)
-(*               GemmMax but nh = 4 rejected; the post-swap nh decides;    *)
-(*               DIRECT, an empty output, k = 0 and K-empty are exempt.   *)
+(*  pos_limit_n  GemmMax = 3 (real 2^31 - 128), PadQ = 2, extents {0,2,3}, *)
+(*               EMULATE and DIRECT: m = 3 ON the boundary; nh = 4 >       *)
+(*               GemmMax accepted (n is split), also when the swap makes   *)
+(*               it; DIRECT, an empty output, k = 0 and K-empty too.      *)
 (*  pos_limit_m  GemmMax = 2: m = 2 ON, m = 3 rejected (EMULATE only).     *)
 (*  pos_kappa    §3.2 accuracy policy kappa = ceil(sqrt(k)) >= T ->        *)
 (*               NOT_SUPPORTED, symbolic T in {1,2,3} (real T(N) >= 180),  *)
@@ -125,14 +125,14 @@
 (*  neg_noswap / neg_swap_filter   SwapMakesJFastest: no swap / the swap   *)
 (*               decided over all C modes (swape1 is swapped).            *)
 (*  neg_swap_late_ws / neg_swap_late_limit   swap after sizing: a region   *)
-(*               overruns (WorkspaceFits) / a GEMM with nh > GemmMax is    *)
+(*               overruns (WorkspaceFits) / a GEMM with m > GemmMax is     *)
 (*               launched (GemmDimsFit).                                   *)
 (*  neg_order_pre_swap  orders before the swap: CanonicalOrderSorted.     *)
 (*  neg_pos_swapped     position from the swapped descriptor:              *)
 (*               CanonicalOrderExact.                                      *)
-(*  neg_limit_drop / neg_limit_n   GemmDimsFit: no limit / n checked, not  *)
-(*               nh.  neg_limit_direct / _empty / _k   LimitScope: limit   *)
-(*               applied in DIRECT / to an empty output / with k < 2.      *)
+(*  neg_limit_drop   GemmDimsFit: no limit.  neg_limit_n / _direct /       *)
+(*               _empty / _k   LimitScope: nh limited too / limit applied  *)
+(*               in DIRECT / to an empty output / with k < 2.              *)
 (*  neg_kappa_drop  Drop "Kappa": an RN GEMM with kappa >= T is accepted:  *)
 (*               KappaAccepted.                                            *)
 (*  neg_kappa_direct / _empty / _k / _trunc   KappaScope: the policy also  *)
@@ -516,18 +516,20 @@ LB(e2, e3)     == T(0, <<2, 3>>, <<e2, e3>>, <<1, 2>>)
 LC(e1, e3, s)  == T(100, <<1, 3>>, <<e1, e3>>, s)
 \* m = 3 ON the boundary, n = 2 = nh; C's fastest mode j: no swap.
 DLm3   == D(LA(3, 2), LB(2, 2), LC(3, 2, <<2, 1>>))
-\* n = 3 <= GemmMax but nh = 4 > GemmMax (the padding matters).
+\* nh = 4 > GemmMax: n has no limit.
 DLn3   == D(LA(2, 2), LB(2, 3), LC(2, 3, <<3, 1>>))
-\* user m = 3, n = 2 pass the limits, but C's fastest mode is i: after the
-\* swap m = 2, n = 3, nh = 4 > GemmMax.
+\* user m = 3, n = 2, but C's fastest mode is i: after the swap m = 2,
+\* n = 3, nh = 4 > GemmMax.
 DLswap == D(LA(3, 2), LB(2, 2), LC(3, 2, <<1, 3>>))
-\* nh = 4 but the output is empty (m = 0).
-DLempty == D(LA(0, 2), LB(2, 3), LC(0, 3, <<3, 1>>))
-\* K-empty (outer product, dispatched to DIRECT) with nh = 4.
+\* K-empty (outer product, dispatched to DIRECT).
 DLkempty == D(T(0, <<1>>, <<2>>, <<1>>), T(0, <<2>>, <<3>>, <<1>>),
               T(100, <<1, 2>>, <<2, 3>>, <<3, 1>>))
-\* k = 0 (C <- beta*C, no GEMM) with nh = 4.
+\* k = 0 (C <- beta*C, no GEMM).
 DLk0   == D(LA(2, 0), LB(0, 3), LC(2, 3, <<3, 1>>))
+\* The same two with m = 3 > GemmMax = 2 (pos_limit_m); C's fastest mode j: no swap.
+DLkempty3 == D(T(0, <<1>>, <<3>>, <<1>>), T(0, <<2>>, <<2>>, <<1>>),
+               T(100, <<1, 2>>, <<3, 2>>, <<2, 1>>))
+DLk03  == D(LA(3, 0), LB(0, 2), LC(3, 2, <<2, 1>>))
 \* pos_limit_m (GemmMax = 2): m = 2 ON the boundary.
 DLm2   == D(LA(2, 2), LB(2, 2), LC(2, 2, <<2, 1>>))
 
@@ -550,18 +552,18 @@ XE(nl, ms, wp, dw) == Ex("EMULATE", nl, ms, wp, dw)
 CovX == [
   \* --- GEMM limits, GemmMax = 3 ---
   limm3    |-> <<DLm3, XDef, "SUCCESS">>,
-  limn3    |-> <<DLn3, XDef, "INVALID_VALUE">>,
-  limdir   |-> <<DLn3, XDirect, "SUCCESS">>,
-  limswap  |-> <<DLswap, XDef, "INVALID_VALUE">>,
-  limempty |-> <<DLempty, XDef, "SUCCESS">>,
-  \* k < 2 runs no GEMM (K-empty -> DIRECT; k = 0 -> beta*C): not limited
-  \* (the k >= 2 boundary of row 5).
-  limkempty |-> <<DLkempty, XDef, "SUCCESS">>,
-  limk0    |-> <<DLk0, XDef, "SUCCESS">>,
+  limn3    |-> <<DLn3, XDef, "SUCCESS">>,
+  limswap  |-> <<DLswap, XDef, "SUCCESS">>,
   \* --- GEMM limits, GemmMax = 2 ---
   limm2    |-> <<DLm2, XDef, "SUCCESS">>,
   limm3rej |-> <<DLm3, XDef, "INVALID_VALUE">>,
   limm3dir |-> <<DLm3, XDirect, "SUCCESS">>,
+  \* k < 2 runs no GEMM (K-empty -> DIRECT; k = 0 -> beta*C): not limited
+  \* (the k >= 2 boundary of row 5).
+  limm3kempty |-> <<DLkempty3, XDef, "SUCCESS">>,
+  limm3k0  |-> <<DLk03, XDef, "SUCCESS">>,
+  \* user m = 3 > GemmMax, but the swap makes it n: the post-swap m decides.
+  limm3sw  |-> <<DLswap, XDef, "SUCCESS">>,
   \* --- §3.2 kappa >= T policy (pos_kappa, GemmMax = 100) ---
   \* kappa = T - 1 accepted, kappa = T rejected (k = 4: kappa 2; k = 6: 3).
   kapk4t3  |-> <<DK2(2, 2), ExK("EMULATE", TRUE, 3), "SUCCESS">>,
