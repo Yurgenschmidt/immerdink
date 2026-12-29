@@ -308,12 +308,14 @@ def suite_legality(lib, cuda, verbose):
         ("row 5 b m k > int64", D([2**20, 2**20, 2**30], [0, 0, 0], [l, i, x]),
          D([2**20, 2], [0, 0], [l, j]), D([2**20, 2**20, 2], [2**21, 2, 1], [l, i, j]),
          "INVALID_VALUE"),
-        ("row 5 GemmCoord m > 2^31-1 (EMULATE, k >= 2)", D([2**31, 2], [2, 1], [i, k]),
-         D([2, 1], [1, 1], [k, j]), D([2**31, 1], [1, 1], [i, j]), "INVALID_VALUE"),
+        ("row 5 GemmCoord m > 2^31-128 (EMULATE, k >= 2)", D([2**31 - 127, 2], [2, 1], [i, k]),
+         D([2, 2], [2, 1], [k, j]), D([2**31 - 127, 2], [2, 1], [i, j]), "INVALID_VALUE"),
+        ("row 5 GemmCoord: n has no limit", D([1, 2], [2, 1], [i, k]),
+         D([2, 2**32 + 1], [2**32 + 1, 1], [k, j]), D([1, 2**32 + 1], [2**32 + 1, 1], [i, j]), "SUCCESS"),
         ("row 5 GemmCoord not applied with k = 1 (K-empty)", D([2**31], [1], [i]),
-         D([1], [1], [j]), D([2**31, 1], [1, 1], [i, j]), "SUCCESS"),
+         D([2], [1], [j]), D([2**31, 2], [2, 1], [i, j]), "SUCCESS"),
         ("row 5 GemmCoord not applied with k = 0", D([2**31, 0], [1, 1], [i, k]),
-         D([0, 1], [1, 1], [k, j]), D([2**31, 1], [1, 1], [i, j]), "SUCCESS"),
+         D([0, 2], [2, 1], [k, j]), D([2**31, 2], [2, 1], [i, j]), "SUCCESS"),
         # precedence: the first failing row wins
         ("row 1 before row 2", D([2, 3], [3, 1], [i, k]), D([4, 2], [2, 1], [k, j]),
          D([2, 2], [2, 1], [i, i]), "INVALID_VALUE"),
@@ -350,8 +352,8 @@ def suite_legality(lib, cuda, verbose):
         if want != "SUCCESS":
             lowering_matches(lib, A, B, C, f"legality '{name}'")
     # Mode-dependent row 5 parts and §4a overflow (library only; the oracle does not size).
-    A, B, C = (D([2**31, 2], [2, 1], [i, k]), D([2, 1], [1, 1], [k, j]),
-               D([2**31, 1], [1, 1], [i, j]))
+    A, B, C = (D([2**31, 2], [2, 1], [i, k]), D([2, 2], [2, 1], [k, j]),
+               D([2**31, 2], [2, 1], [i, j]))
     st, _ = lib.workspace_size(tdesc(A), tdesc(B), tdesc(C), 9, mode=hz.DIRECT)
     if st != "SUCCESS":
         raise Fail(f"GemmCoord applied in DIRECT mode: {st}")

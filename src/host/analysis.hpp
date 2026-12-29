@@ -385,6 +385,15 @@ inline K5Launch k5_launch(bool batch_fast, int64_t b, int64_t m, int64_t n, int 
   L.grid = launch_blocks(L.work);
   return L;
 }
+// Whether the k5fin kernels (contract.cu k5f_crt_n, k5f_crt_bfast), which index in uint32, can run launch L; else the 64-bit
+// kernels do. Every item index plus one grid stride, every extent, and b m stay below 2^32, and so do n and b rounded up to
+// the elements of a thread or a tile (at most kK5TileElems): that sum would wrap to 0 groups, and C would stay unwritten.
+constexpr int64_t kK5TileElems = 1024;
+inline bool k5_index32_ok(const K5Launch& L, int64_t b, int64_t m, int64_t n) {
+  const int64_t lim = int64_t{1} << 32, stride = L.grid * kLaunchThreads;
+  return L.work > 0 && L.work + stride < lim && b >= 1 && m >= 1 && n >= 1 && b + kK5TileElems <= lim && n + kK5TileElems <= lim &&
+         m < lim && b * m < lim;
+}
 
 // Kernel launches of one imd_contract with alpha != 0 (DESIGN §4, §6a kernel_launches):
 // NOOP 0; DIRECT / SCALE: K0 (generate mode) + 1; EMULATE: fused ? KF : K0 (generate) + one
