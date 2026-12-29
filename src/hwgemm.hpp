@@ -33,7 +33,7 @@ struct HwView2 {
 // HwTile, kHw*: host/hw_rules.hpp (shared with the host library's performance model)
 
 struct HwGemmCall {
-  int64_t m = 0, n = 0, k = 0, b = 0;  // each <= 2^31 - 1 (§6i.6, checked at plan time)
+  int64_t m = 0, n = 0, k = 0, b = 0;  // m, n <= 2^31 - 128, k <= 2^31 - 16 (§6i.6, checked at plan time)
   HwView2 A, B;                        // A: m x k, B: n x k (rows x K views)
   double* C = nullptr;                 // element (0, 0) of batch 0
   int64_t ldc = 0;                     // C's non-unit stride

@@ -8469,8 +8469,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   call are those of the GEMMs that run.
 - Staged C (§6i.2): `imd_options_t.hw_store` (was `reserved0`), `IMD_REGION_PC` (10), and the phase
   `IMD_PERF_PHASE_HW_COPY_C`, which is 19 because 16 to 18 are §6j's (`IMD_PERF_PHASE_COUNT` 20).
-- Narrow last columns and the tile rule by predicted time (§6i.7), and routing of fully affine calls with k >= 1024 through
-  the own k8 loop on compute capability 9.0 (§6i.7).
+- Narrow last columns and the tile rule by predicted time (§6i.7), and routing of fully affine calls through the own k8 loop
+  on compute capability 9.0, from the k that §6i.7's rule gives for the tile.
 - The device-status list has the staged copy's kernel at index 30 (`kExtraKernels` 31); 16 to 22 are the other HWGEMM modules.
 - The H100 table gets `hw_family` and `peak_fp64_tc_flops_per_s`, as the H200's has.
 - Python: `API_VERSION` 32, the region `PC`, the phase "HWGEMM copy C".
