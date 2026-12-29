@@ -231,6 +231,8 @@ void test_k5_fin_counts(bool reset, int64_t* out);
 // v1.26 §6j: K6 launches ([load: Byte, Word, Shift][index: tv, tg], int64[6]; optionally zeroes them).
 void test_note_k6_launch(int load, bool group);
 void test_k6_launch_counts(bool reset, int64_t* out);
+void test_note_k6s_launch();
+int64_t test_k6s_launch_count(bool reset);
 #endif
 
 // The execution data of a plan (api.cpp), for the test hooks; nullptr for a null plan.

@@ -2510,6 +2510,9 @@ void test_k6_launch_counts(bool reset, int64_t* out) {
   for (int l = 0; l < 3; ++l)
     for (int g = 0; g < 2; ++g) out[2 * l + g] = reset ? g_k6_launches[l][g].exchange(0) : g_k6_launches[l][g].load();
 }
+static std::atomic<int64_t> g_k6s_launches;  // §6j "Small N": those of them that ran K6S
+void test_note_k6s_launch() { g_k6s_launches.fetch_add(1, std::memory_order_relaxed); }
+int64_t test_k6s_launch_count(bool reset) { return reset ? g_k6s_launches.exchange(0) : g_k6s_launches.load(); }
 void test_note_kf_launch(int E, int kf) { g_kf_launches[E == 4 ? 0 : 1][kf & 3].fetch_add(1, std::memory_order_relaxed); }
 void test_kf_launch_counts(bool reset, int64_t* out) {
   for (int e = 0; e < 2; ++e)
@@ -3744,6 +3747,9 @@ imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const 
   k6a.a32 = std::ldexp(static_cast<double>(to_pack::fixed32_bound(r.N) + 1) * (std::floor(std::sqrt(static_cast<double>(r.k))) + 1), -32);
   k6a.eta32 = std::ldexp(static_cast<double>(4 * ((r.k + kK6Step - 1) / kK6Step) + 16), -24);
   const bool small = to_pack_small() == 0 && r.N <= kK6SmallMaxN;
+#ifdef IMD_BUILD_TEST_HOOKS
+  if (small) test_note_k6s_launch();
+#endif
   if (!(small ? launch_k6s_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)
               : launch_k6_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)))
     return IMD_STATUS_NOT_SUPPORTED;

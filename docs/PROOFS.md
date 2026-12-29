@@ -399,7 +399,7 @@ signed residue mod 2^64 is that number. ∎
 **Claim L8b (zero).** Under L8a, `z = 0` iff `X = 0`.
 
 *Proof.* X = 0 gives every W_l = 0, so z = 0. If `|X| > BP/2^64`, then `|z| ≥ 2^64|X|/P − B > 0`. The finitely many
-`0 < |X| ≤ BP/2^64` (none for N ≤ 7; the 420 values `0 < |X| ≤ 210` for N = 8) are checked one by one (`cert_to_pack_fixed`). ∎
+`0 < |X| ≤ BP/2^64` (none for N ≤ 6; `X = ±1` for N = 7; the 482 values `0 < |X| ≤ 241` for N = 8) are checked one by one (`cert_to_pack_fixed`). ∎
 
 **Claim L8c (interval test).** Let `E_r` be any integer ≤ every E of the row, `d = min(E − E_r, 400)`, `x = fl(z)·2^{−64−d}`,
 s the binary64 sum of the `x²` (each `fma(x, x, ·)` or `x·x` then `+`) along any tree of depth δ, `d_m` the least d over
@@ -529,7 +529,7 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
   - `mod_p_bytes32` (the packs): `D = 2³²`, `s < 2²⁴`, `p ≤ 256`.
   - The CRT digit `(q·W) mod p` (`crt_step`, `mod_p_small32`): `q·W < 2¹⁶`, so
     `mod_p_bytes32` applies.
-  - The epilogue's `umulhi64` until DESIGN v1.27 (R8 replaced it): `D = 2⁶⁴`, `n = v + p⌈2³¹/p⌉ < 2³²`, giving `v mod p`, because
+  - The epilogue's `umulhi64` before DESIGN v1.30 (R8 replaced it): `D = 2⁶⁴`, `n = v + p⌈2³¹/p⌉ < 2³²`, giving `v mod p`, because
     p divides the bias.
     - On every reachable epilogue input this hypothesis holds (with R6's range, since
       `bias ≤ 2³¹ + p − 1`).

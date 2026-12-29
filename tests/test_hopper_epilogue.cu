@@ -6,7 +6,7 @@
 // tests/test_wgmma_layout.py). This test places a random integer matrix in the registers of a warpgroup in that
 // order and runs HopperEpilogue (src/k4/hopper/epilogue_wg.cuh); it places the same matrix in the registers of
 // the production kernel's mma.sync fragment order and runs K4Gemm's own epilogue. Both must write the same u8 plane,
-// equal to the host reference ((acc [+ W]) mod p), for every modulus (p = 256 included), store and add mode, with
+// equal to the host reference ((acc 2^-32 [+ W]) mod p; p = 256 without the factor: DESIGN §3.5), for every modulus (p = 256 included), store and add mode, with
 // partial rows and columns. This is the "permuted mma.sync layout" check of the issue; the same epilogue on
 // accumulators of a real wgmma is rung 0 of the R1 campaign (docs/NOTES-17.md).
 #include <cstdint>

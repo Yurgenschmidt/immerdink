@@ -5,7 +5,7 @@
 // CuTe's atom against the PTX text). This test places a random integer matrix in registers in that order and runs
 // Tc05RowEpilogue (src/k4/sm100/epilogue_row.cuh) chunk by chunk, as the kernel does; it places the same matrix in the
 // production mma.sync fragment order and runs K4Gemm's own epilogue. Both must write the same u8 plane, equal to the
-// host reference ((acc [+ W]) mod p), for every modulus (p = 256 included), store and add mode, with partial rows and
+// host reference ((acc 2^-32 [+ W]) mod p; p = 256 without the factor: DESIGN §3.5), for every modulus (p = 256 included), store and add mode, with partial rows and
 // column halves (n a multiple of 16), and leave every byte outside (m, n) untouched.
 #include <cstdint>
 #include <cstdio>

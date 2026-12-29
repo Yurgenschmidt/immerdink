@@ -1,7 +1,7 @@
 """DESIGN §6j (v1.26): imd_contract_to_pack, a bit-exact model of its three kernels.
 
 What it computes. A contraction C = A B (alpha = 1, beta = 0, mode EMULATE, N = 2..8, RN) ends with its residues W: for
-every output element h, the N bytes W_l(h) = X(h) mod p_l of the exact integer X(h) (DESIGN §3.5), and the shift
+every output element h, the N bytes W_l(h) = X(h) J_l^-1 mod p_l of the exact integer X(h) (J_l = 2^32 mod p_l, 1 for p_l = 256; DESIGN §3.5), and the shift
 E(h) = sigma_i + tau_j of its row and column (§3.2). imd_contract_to_pack writes, from W alone, the bytes that
 imd_contract followed by imd_pack of C under a reader's pack descriptor would write (§6b.4): per reader row the shift
 sigma', the flag and N planes of residues of a' = RN(D 2^sigma'), D = RN53(X 2^-E). No FP64 C is formed.

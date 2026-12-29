@@ -499,7 +499,7 @@ bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat) {
   u128 r = 0;  // isqrt(k 2^120) < 2^73
   for (int b = 72; b >= 0; --b)
     if (square_at_most_k120(r | (u128{1} << b), static_cast<uint64_t>(k))) r |= u128{1} << b;
-  const u128 num = static_cast<u128>(c::kToPack.b_num[N]) * (r + 1);  // < 2^40 2^73
+  const u128 num = static_cast<u128>(c::kToPack.b_num[N]) * (r + 1);  // < 2^49 2^73
   const u128 q = num / c::kToPack.b_den[N];
   const bool rem = num % c::kToPack.b_den[N] != 0;
   int bl = 0;

@@ -1,7 +1,7 @@
 // Rung 1 of the Hopper K4 ladder (issue 22, docs/NOTES-22.md): the TIMING harness for our own wgmma K4 variants.
 // Rung 0 (rung0.cu) checks exactness on a tiny problem; this program measures speed at the scale K4 runs: m = n = k in {4096, 8192},
 // L = 14 independent GEMMs in one launch (the N moduli of the emulation; batch z uses modulus slot0 + z, b = 1), int8 residue operands
-// A[z][m][k], B[z][n][k] (k contiguous), K4's modular epilogue (K4ModEpilogue: mod p -> u8 plane z of W), store mode, and, for reference,
+// A[z][m][k], B[z][n][k] (k contiguous), K4's modular epilogue (K4ModEpilogue: v 2^-32 mod p -> u8 plane z of W, DESIGN §3.5), store mode, and, for reference,
 // L = 4 and L = 1. Built for sm_90a only (tools/build_rung1.sh, one nvcc call, -O2 -DNDEBUG). On a device whose compute capability has no row
 // in the table it does nothing and exits 3.
 //
