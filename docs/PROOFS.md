@@ -189,6 +189,8 @@ constant rows.
 - `Q·K ≤ A_max`, where `A_max = 2³¹ − 1`.
 - The accumulator saturates: any partial sum in any order is clamped to `[−A_max−1, A_max]`.
 - Epilogue: `W_0 = acc_0 mod p` and `W_c = (W_{c−1} + acc_c) mod p`, with mod in `[0, p)`.
+- **[DESIGN v1.30]** The device stores `Ŵ_c = J⁻¹ W_c mod p` with `J = 2³² mod p` (1 for p = 256), from `v = acc_c + J Ŵ_{c−1}`.
+  Multiplying by the unit J maps one recurrence to the other, so L4b holds as `J Ŵ_{n−1} ≡ Σ r_h s_h`.
 
 **Claim L4a (no saturation, any order).** For every chunk and every accumulation order,
 each partial sum `Σ_{h∈S} r_h s_h` (for `S ⊆ C_c`) has absolute value `≤ Q·K ≤ A_max`.
@@ -203,6 +205,9 @@ So saturation never triggers, and `acc_c = Σ_{h∈C_c} r_h s_h` exactly. ∎
 `Q = 128²` and the chunk length `K = 131008` used since DESIGN v1.13, the maximum is
 2146435327, which is ≤ 2³¹ − 1. (With the earlier `K = 131056` it was 2147221759. The bound
 is monotone in K, and Lean's `epi_input_int32` is stated for chunks of length ≤ 131056.) ∎
+
+**[DESIGN v1.30]** With the stored bytes the input is `acc_c + J Ŵ_{c−1} ≤ Q_p·K + (p − 1)J`. For p = 256, J = 1: as above. For odd p,
+`Q_p = ((p − 1)/2)² ≤ 127²` and `(p − 1)J < 2¹⁶`, so the maximum is below `127²·131008 + 2¹⁶ = 2113093568 < 2³¹` (`cert_kc`).
 
 The hypothesis `Q·K ≤ A_max` must hold for **every** order (a bound on `Σ|products|`), not
 just for the final sum. `spec: OzakiCRT neg_order` shows a data-sized chunk failing under
@@ -379,7 +384,8 @@ claims show that its fast kernel K6 gives the bytes of K5 followed by `imd_pack`
   (L1c, L2c) and a shift `E = σ_i + τ_j ∈ [−960, 1022]`; no writer flag is set.
 - `D = RN53(X·2^{−E})` (K5, §3.7). The row's shift σ' is §3.2's RN rule over the D: `γ = ⌊log2 max|D|⌋`,
   `S = Σ⌈D²·4^{−γ}·2^60⌉`, σ' = u − γ for the largest u with `4S·4^u ≤ (2T − κ)²·2^60`, κ = ⌈√k⌉.
-- `w_l = round(2^64 q_l/p_l)`, `e_l = w_l − 2^64 q_l/p_l`, and
+- `w_l = round(2^64 q_l/p_l)`, `e_l = w_l − 2^64 q_l/p_l` (**[DESIGN v1.30]** with `q'_l = q_l J_l mod p_l` for `q_l`, because the
+  stored byte is `J_l⁻¹` times the residue, R8: `q'_l Ŵ_l ≡ q_l W_l (mod p_l)`, which is all that L8a uses), and
   `B = max(Σ_{e_l>0} e_l(p_l − 1), Σ_{e_l<0} |e_l|(p_l − 1))`.
 
 **Claim L8a (fixed point).** If `2^63 − 2^64 T²/P > B`, then `z := Σ_l w_l W_l mod 2^64`, read as a signed 64-bit
@@ -393,7 +399,7 @@ signed residue mod 2^64 is that number. ∎
 **Claim L8b (zero).** Under L8a, `z = 0` iff `X = 0`.
 
 *Proof.* X = 0 gives every W_l = 0, so z = 0. If `|X| > BP/2^64`, then `|z| ≥ 2^64|X|/P − B > 0`. The finitely many
-`0 < |X| ≤ BP/2^64` (none for N ≤ 7; the 420 values `0 < |X| ≤ 210` for N = 8) are checked one by one (`cert_to_pack_fixed`). ∎
+`0 < |X| ≤ BP/2^64` (none for N ≤ 6; `X = ±1` for N = 7; the 482 values `0 < |X| ≤ 241` for N = 8) are checked one by one (`cert_to_pack_fixed`). ∎
 
 **Claim L8c (interval test).** Let `E_r` be any integer ≤ every E of the row, `d = min(E − E_r, 400)`, `x = fl(z)·2^{−64−d}`,
 s the binary64 sum of the `x²` (each `fma(x, x, ·)` or `x·x` then `+`) along any tree of depth δ, `d_m` the least d over
@@ -457,7 +463,7 @@ binary64 sum of the `v_h²` (one fma each) along a tree of depth δ ≤ 2^16 + 6
 `f(t) = ⌊log4 fl(ρ4 / fl(s·t))⌋`. If `s ≠ 0`, `f(1 − η) = f(1 + η) = f` and `f ≤ 250`, then `σ' = E_r + f`. `s = 0` iff every X is 0.
 
 *Proof.*
-1. *Exact products.* X is one double (R8) and `1 ≤ |X| < 2^48` unless 0, so v_h is exact and `v_h² ∈ [2^-800, 2^96]`: no
+1. *Exact products.* X is one double (R9) and `1 ≤ |X| < 2^48` unless 0, so v_h is exact and `v_h² ∈ [2^-800, 2^96]`: no
    underflow, s finite, and s = 0 only for a zero row. Unclamped, `v_h = D_h 2^{E_r}` (L8d: D neither overflows nor underflows).
 2. *The rule.* With `S' = S·4^γ·2^-60` (L8c step 1), `4S·4^u ≤ (2T − κ)²·2^60 ⟺ S'·4^{σ'} ≤ (2T − κ)²/4`. So
    `σ' − E_r = ⌊log4(((2T − κ)²/4)/Q*)⌋` with `Q* = S'·4^{E_r}`, and `Q ≤ Q* ≤ Q(1 + k·2^-60)`, `Q = Σ (D_h 2^{E_r})²`.
@@ -468,8 +474,8 @@ binary64 sum of the `v_h²` (one fma each) along a tree of depth δ ≤ 2^16 + 6
 5. *The element.* a' = fma(X, 2^{f − d}, 1.5·2^52): a clamped one has `|X 2^{f − 400}| < 2^{48 + 250 − 400} < 1/2` and a' = 0 on
    both paths; an unclamped one is L8d's. ∎
 
-**Claim L8g (the scale pass in 32 bits, K6S).** Let `w32_l = round(2^32 q_l / p_l)`, `z32 = Σ w32_l W_l mod 2^32` (signed),
-`B32 = max(Σ_{e>0} e_l p_l, Σ_{e<0} |e_l| p_l)`, `e_l = w32_l − 2^32 q_l / p_l`, `x_h = fl32(z32_h)·2^{−32 − min(E_h − E_r, 40)}`, s the sum of the
+**Claim L8g (the scale pass in 32 bits, K6S).** Let `w32_l = round(2^32 q'_l / p_l)`, `z32 = Σ w32_l W_l mod 2^32` (signed),
+`B32 = max(Σ_{e>0} e_l p_l, Σ_{e<0} |e_l| p_l)`, `e_l = w32_l − 2^32 q'_l / p_l`, `x_h = fl32(z32_h)·2^{−32 − min(E_h − E_r, 40)}`, s the sum of the
 `x_h²`, in binary32 in each of 256 threads (at most `4⌈k/1024⌉` terms) and then in binary64, `A = (B32 + 1)(⌊√k⌋ + 1)·2^-32`, and
 `η = (4⌈k/1024⌉ + 16)·2^-24`. If `s > 2^-40`, `lo = √s(1 − η) − A > 0`, `hi = √s(1 + η) + A`, and
 `⌊log4(ρ/lo²)⌋ = ⌊log4(ρ/hi²)⌋ = f` (ρ of L8c, all in binary64), then `σ' = E_r + f`.
@@ -523,13 +529,29 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
   - `mod_p_bytes32` (the packs): `D = 2³²`, `s < 2²⁴`, `p ≤ 256`.
   - The CRT digit `(q·W) mod p` (`crt_step`, `mod_p_small32`): `q·W < 2¹⁶`, so
     `mod_p_bytes32` applies.
-  - The epilogue's `umulhi64`: `D = 2⁶⁴`, `n = v + p⌈2³¹/p⌉ < 2³²`, giving `v mod p`, because
+  - The epilogue's `umulhi64` before DESIGN v1.30 (R8 replaced it): `D = 2⁶⁴`, `n = v + p⌈2³¹/p⌉ < 2³²`, giving `v mod p`, because
     p divides the bias.
     - On every reachable epilogue input this hypothesis holds (with R6's range, since
       `bias ≤ 2³¹ + p − 1`).
     - The same `umulhi64` reduces the residue map's `r·(2^ε mod p)`, with both factors `< p`.
 - The device's 64-bit `umulhi` is built from 32-bit pieces (`src/device/modp.hpp`). That
   decomposition is not modelled; Lean models `⌊n·m/2⁶⁴⌋` directly.
+
+**R8 (the epilogue's pair reduction, DESIGN §3.5 v1.30).** Let p be odd, `128 < p < 256`, `c = 256 − p`, `g = −p⁻¹ mod 2³²`,
+`B = βp`, and let v be an integer with `0 ≤ B − v` and `B − v + 255c·2¹⁶ < 2³²`. With `f = (v g + β) mod 2³²` and its bytes
+`b3 = ⌊f/2²⁴⌋`, `b2 = ⌊f/2¹⁶⌋ mod 256`, let `t = ⌊f/2¹⁶⌋ − c·b3`. Then `0 ≤ t < 2¹⁶`, `k := ⌊t/256⌋` is in `[0, p)`, and
+`k ≡ v·2⁻³² (mod p)`.
+- *Proof.* Put `n = B − v`. Then `f ≡ p⁻¹n (mod 2³²)`, so `p f = κ·2³² + n` for an integer κ, and `0 ≤ κ < p` because `f < 2³²` and
+  `0 ≤ n < 2³²`. Modulo p, `κ·2³² ≡ −n ≡ v`. It remains to show `⌊t/256⌋ = κ`. Here `t = 256b3 + b2 − c b3 = p b3 + b2 ≥ 0`.
+  - *Upper side.* `f ≥ 2²⁴b3 + 2¹⁶b2`, so `2²⁴t = 2²⁴p b3 + 2²⁴b2 = p(2²⁴b3 + 2¹⁶b2) + c·2¹⁶b2 ≤ p f + 255c·2¹⁶ = κ2³² + n + 255c·2¹⁶
+    < (κ + 1)2³²`, so `t < 256(κ + 1)`, which is also ≤ 2¹⁶.
+  - *Lower side.* `f ≥ κ2³²/p`. If `b3 > ⌊256κ/p⌋`, then `t ≥ p b3 > 256κ`. Otherwise `b3 = ⌊256κ/p⌋`; with `ρ = 256κ − p b3 ∈ [0, p)`,
+    `b2 ≥ ⌊256ρ/p⌋ ≥ ρ`, so `t ≥ p b3 + ρ = 256κ`. ∎
+- Two values share one multiply: the two t are the 16-bit halves of `a − c·h` with a the halves of the f and h their top bytes. As
+  integers `a − c·h = t₀ + 2¹⁶t₁` with both t in `[0, 2¹⁶)`, so the word arithmetic mod 2³² gives them without a borrow.
+- **CRT digit.** `q'_l = q_l J_l mod p_l` and `Ŵ_l ≡ J_l⁻¹W_l` give `(q'_l Ŵ_l) mod p_l = (q_l W_l) mod p_l`: K5's digit is the one of L2.
+- Hand proof, not in Lean. `cert_pair_epilogue` checks the hypotheses for all 19 odd moduli and `cert_crt_y_reduction` the digit;
+  `tests/test_mod_exhaustive.cpp` runs the device's code on every reachable v.
 
 **R6 (the CRT word, DESIGN §2, §3.6).** Let `R_l = ∏_{j≥l} p_j`.
 - **Peak bound.** `R_l | x_l`, so `x_l ≤ P − R_l` and `x'_l ≤ (P − R_l) + M_l(p_l − 1)`.
@@ -556,7 +578,7 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
   - The multipliers `q_l = M_l⁻¹ mod p_l` satisfy `M_l q_l ≡ 1` for every N ≤ 20.
 
 **R7 (X from the fixed point, DESIGN §6j).** Let `z = 2^64 X/P + e`, `|e| ≤ B`, `|X| ≤ T²` (L8a), `W_0 = X mod 256`,
-`W_1 = X mod 255`, and `D = ⌈BP/2^64⌉` (1 for N ≤ 7, 211 for N = 8; `cert_to_pack_fixed`).
+`W_1 = X mod 255`, and `D = ⌈BP/2^64⌉` (1 for N ≤ 6, 2 for N = 7, 242 for N = 8; `cert_to_pack_fixed`).
 - `X0 = ⌊zP/2^64⌋` is `umulhi64(z mod 2^64, P) − P·[z < 0]`, and `Δ = X − X0` satisfies `|Δ| ≤ D`: `X0 ≤ X + eP/2^64 < X0 + 1`.
 - `u = (W_0 − X0) mod 256` equals `Δ mod 256`, since `p_0 = 256`. Write `Δ = u + 256 j`. As `256 ≡ 1 (mod 255)`,
   `j ≡ W_1 − X0 − u (mod 255)`.
@@ -569,12 +591,12 @@ exponent), each term is `≤ 2⁶²`, so `S < 2¹²⁸` for `k < 2⁶⁶`.
   `0 < 257(r + 1) − q < 65536` for `q ≤ 256`, `r ≤ 254`.
 - `X = X0 + u + 256 j` computed mod 2^64 is X read as a signed word, since `|X| < 2^63`. ∎
 
-**R8 (X in one double, K6S, N ≤ 6).** Let `w_l = round(2^F q_l / p_l)` and `z = Σ w_l W_l mod 2^F`, signed. As in L8a,
+**R9 (X in one double, K6S, N ≤ 6).** Let `w_l = round(2^F q'_l / p_l)` (`q'_l` and the stored byte W_l as in L8a) and `z = Σ w_l W_l mod 2^F`, signed. As in L8a,
 `z P / 2^F = X + ε` with ε in an exact range [lo, hi] (`to_pack_small_constants`), and z does not wrap.
-- *N ≤ 4, F = 32* (`P < 2^32`): `X0 = ⌊z P / 2^32⌋` has `X − X0 ∈ [−127, 127]` (76 at N = 4, 1 below), so
+- *N ≤ 4, F = 32* (`P < 2^32`): `X0 = ⌊z P / 2^32⌋` has `X − X0 ∈ [−127, 127]` (99 at N = 4, 1 below); `W_0 = X mod 256`, as p = 256 is stored without a factor (R8), so
   `X − X0 = SMod(W_0 − X0, 256)`. One 32-bit multiply-add per plane, and no residue mod 255.
 - *N = 5 (F = 52), N = 6 (F = 64)*: the top 52 bits of `z + 2^{F−1} mod 2^F` are the fraction of a double `φ ∈ [1, 2)` with
-  `(φ − 1.5) P = X + ε'`, `|ε'| < 1/2` (0.053 and 0.056: ε and, at F = 64, the 12 bits cut off, `P / 2^52`). The addend
+  `(φ − 1.5) P = X + ε'`, `|ε'| < 1/2` (0.033 and 0.057: ε and, at F = 64, the 12 bits cut off, `P / 2^52`). The addend
   `1.5·2^52 − 1.5 P` is an integer, hence exact, and `fma(φ, P, 1.5·2^52 − 1.5 P)` lies in [2^52, 2^53), where binary64 holds
   the integers: it is `1.5·2^52 + X`.
 - *Residues of a', |a'| ≤ T < 2^24*: for odd p, `q = ⌊(a' m + 2^31) / 2^32⌋`, `m = round(2^32 / p)`, is RN(a' / p), since a' / p is
@@ -620,7 +642,7 @@ Still taken as hypotheses:
   - the composition of the pack path (byte weights → reduction → SMod → sign) into a single
     "emitted byte = SMod(a', p)" statement.
 
-- **[v1.26] L8, R7, and R8 (DESIGN §6j) are hand proofs only, not in Lean.** `params.py` checks their real-width
+- **[v1.26] L8, R7, and R9 (DESIGN §6j) are hand proofs only, not in Lean.** `params.py` checks their real-width
   instances (`cert_to_pack_fixed`, `cert_to_pack_interval`: the margin, B, D, the zero values of L8b, the four
   inequalities of L8c, the range facts of L8c step 8 and L8d), and `spec/to_pack.py` is tested against the oracle
   (`spec/test_to_pack.py`, test (15)). L8c also takes as hypotheses the IEEE properties of one rounding (relative error

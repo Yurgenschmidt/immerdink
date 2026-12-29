@@ -143,7 +143,7 @@ imd_status_t k4_tune(const ExecPlan& p, int32_t* cfg, K4TuneReport* report);
 int& k4_config_override();
 
 // K4 for one residue group (gemm_k4.cu): every K-chunk (store-mod, then add-mod) of the
-// batched int8 TN GEMMs W_l[lambda] = RA_s[lambda] RB_s[lambda]^T mod p_l, l = g0 + s,
+// batched int8 TN GEMMs W_l[lambda] = RA_s[lambda] RB_s[lambda]^T J^-1 mod p_l (§3.5), l = g0 + s,
 // s < gsize, over RA [s][lambda][m][k_hat], RB [s][lambda][n_hat][k_hat] and the u8 planes
 // W [l][lambda][m][n_hat]. Splits the batch count (<= 65535 per launch) and n_hat
 // (gridDim.y <= 65535). Copies the prepared parameters, sets this call's pointers and
@@ -231,6 +231,8 @@ void test_k5_fin_counts(bool reset, int64_t* out);
 // v1.26 §6j: K6 launches ([load: Byte, Word, Shift][index: tv, tg], int64[6]; optionally zeroes them).
 void test_note_k6_launch(int load, bool group);
 void test_k6_launch_counts(bool reset, int64_t* out);
+void test_note_k6s_launch();
+int64_t test_k6s_launch_count(bool reset);
 #endif
 
 // The execution data of a plan (api.cpp), for the test hooks; nullptr for a null plan.

@@ -1,10 +1,11 @@
 // PLAN M1: the modular reductions, verified EXHAUSTIVELY on the CPU against the oracle's
 // definition (spec/oracle.py: the non-negative residue, Python's `%`), running the very
 // code the kernels run (src/device/modp.hpp is host/device):
-//   §3.5 epilogue  mod_p_epilogue(v, p) for EVERY reachable int32 accumulator value
-//                  v in [epi_vmin, epi_vmax] of every modulus (6.4e10 values);
+//   §3.5 epilogue  epi_word, the byte K4 stores (v 2^-32 mod p; v mod 256), for EVERY reachable int32
+//                  value v in [epi_vmin, epi_vmax] of every modulus (6.4e10 values), and epi_byte;
+//                  add-mod (epi_add_old) with every old byte in every lane; wrong constants are noticed;
 //   §3.6 CRT step  mod_p_small(n, p) for every n in [0, 2^16) and every modulus.
-// The reference is incremental (r = v mod p is advanced with v), so no division is
+// The reference is incremental (the byte of v + 1 is that of v plus 2^-32 mod p), so no division is
 // involved. Work is split over all hardware threads.
 #include <algorithm>
 #include <atomic>
@@ -20,35 +21,83 @@
 namespace {
 
 namespace c = imd::constants;
-using imd::device::mod_p_epilogue;
 using imd::device::mod_p_small;
 
 std::atomic<uint64_t> g_bad{0}, g_done{0};
 
-// v in [lo, hi] for modulus l; returns mismatches.
-uint64_t check_range(int l, int64_t lo, int64_t hi) {
-  const uint32_t p = c::kTables.moduli[l], bias = c::kTables.epi_bias[l];
-  const uint64_t magic = c::kTables.epi_magic[l];
-  int64_t r = lo % static_cast<int64_t>(p);  // the oracle's non-negative residue of lo
-  if (r < 0) r += p;
-  auto ref = static_cast<uint32_t>(r);
+// 2^-32 mod p by search (1 for p = 256): the factor a stored byte of W carries (DESIGN 3.5), without the constants under test.
+uint32_t inv_two32(uint32_t p) {
+  if (p == 256u) return 1;
+  for (uint32_t x = 1; x < p; ++x)
+    if ((uint64_t{1} << 32) % p * x % p == 1) return x;
+  return 0;
+}
+
+// v in [lo, hi] for modulus l, four consecutive values per word; returns the number of wrong bytes.
+template <bool k256>
+uint64_t check_words(int l, int64_t lo, int64_t hi, const c::EpiConst& k) {
+  const uint32_t p = c::kTables.moduli[l], inv = inv_two32(p);
+  const int64_t r = lo % static_cast<int64_t>(p);
+  uint32_t ref = static_cast<uint32_t>(r < 0 ? r + p : r) * inv % p;
   uint64_t bad = 0;
-  for (int64_t v = lo; v <= hi; ++v) {
-    bad += mod_p_epilogue(static_cast<int32_t>(v), p, bias, magic) != ref;
-    if (++ref == p) ref = 0;
+  for (int64_t v = lo; v <= hi; v += 4) {
+    int32_t x[4];
+    uint32_t want = 0;
+    for (int e = 0; e < 4; ++e) {
+      const int64_t y = v + e <= hi ? v + e : hi;  // the last word repeats hi
+      x[e] = static_cast<int32_t>(y);
+      want |= ref << (8 * e);
+      if (y < hi && (ref += inv) >= p) ref -= p;
+    }
+    const uint32_t diff = imd::device::epi_word<k256>(x, k) ^ want;
+    if (diff != 0)
+      for (int e = 0; e < 4; ++e) bad += ((diff >> (8 * e)) & 255u) != 0;
   }
+  return bad;
+}
+uint64_t check_range(int l, int64_t lo, int64_t hi, const c::EpiConst& k) {
+  return c::kTables.moduli[l] == 256u ? check_words<true>(l, lo, hi, k) : check_words<false>(l, lo, hi, k);
+}
+
+// epi_byte against epi_word, unrelated lanes, and add-mod with every old byte in every lane at the ends of the accumulator's range.
+uint64_t check_lanes(int l, const c::EpiConst& k) {
+  const auto p = static_cast<int64_t>(c::kTables.moduli[l]), inv = static_cast<int64_t>(inv_two32(c::kTables.moduli[l]));
+  const int64_t lo = c::kTables.epi_vmin[l], hi = c::kTables.epi_vmax[l];
+  const int64_t acc_hi = hi - (p - 1) * (p == 256 ? 1 : (int64_t{1} << 32) % p);
+  const auto stored = [&](int64_t v) { return static_cast<uint32_t>(((v % p) + p) % p * inv % p); };
+  const auto word = [&](const int32_t(&x)[4]) { return p == 256 ? imd::device::epi_word<true>(x, k) : imd::device::epi_word<false>(x, k); };
+  uint64_t bad = 0, y = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(l);
+  const auto next = [&] { return y ^= y << 13, y ^= y >> 7, y ^= y << 17; };
+  for (int t = 0; t < 200000; ++t) {
+    int32_t x[4];
+    for (auto& e : x) {
+      const uint64_t r = next();
+      e = static_cast<int32_t>(r % 8 == 0 ? ((r >> 8) % 2 ? lo : hi) : lo + static_cast<int64_t>((r >> 8) % static_cast<uint64_t>(hi - lo + 1)));
+    }
+    const uint32_t got = word(x);
+    for (int e = 0; e < 4; ++e)
+      bad += ((got >> (8 * e)) & 255u) != stored(x[e]) || imd::device::epi_byte(x[e], c::kTables.moduli[l], k) != stored(x[e]);
+  }
+  for (int64_t o = 0; o < p; ++o)
+    for (int64_t a : {lo, lo + 1, int64_t{-1}, int64_t{0}, int64_t{1}, acc_hi - 1, acc_hi}) {
+      const auto b0 = static_cast<uint32_t>(o), b1 = static_cast<uint32_t>(p - 1 - o), old = b0 | b1 << 8 | b0 << 16 | b1 << 24;
+      int32_t x[4];
+      for (int e = 0; e < 4; ++e) x[e] = imd::device::epi_add_old(static_cast<int32_t>(a), old, e, k.j);
+      const uint32_t got = word(x);
+      for (int e = 0; e < 4; ++e) bad += ((got >> (8 * e)) & 255u) != (stored(a) + (e % 2 ? b1 : b0)) % static_cast<uint32_t>(p);
+    }
   return bad;
 }
 
 }  // namespace
 
 int main() {
-  // §3.6: n = q_l W_l < 2^16 (exhaustive, every modulus).
+  // §3.6: n = qs_l W_l < 2^16 (exhaustive, every modulus).
   uint64_t small_bad = 0;
   for (int l = 0; l < c::kNMax; ++l) {
     const uint32_t p = c::kTables.moduli[l];
     for (uint32_t n = 0; n < (1u << 16); ++n)
-      small_bad += mod_p_small(n, p, c::kTables.epi_magic[l]) != n % p;
+      small_bad += mod_p_small(n, p, c::kTables.magic64[l]) != n % p;
   }
   for (int l = 0; l < c::kNMax; ++l) {  // the 32-bit-magic variant used by K5 (M4)
     const uint32_t p = c::kTables.moduli[l];
@@ -57,6 +106,19 @@ int main() {
   }
   std::printf("CRT step (q W) mod p: 2 x 20 x 65536 values, %llu mismatches\n",
               static_cast<unsigned long long>(small_bad));
+
+  // §3.5: lanes, add-mod, and constants off by one (g, negc, j; beta by 2^24, which leaves its window)
+  uint64_t lanes_bad = 0, missed = 0;
+  for (int l = 0; l < c::kNMax; ++l) {
+    const c::EpiConst& k = c::kTables.epi[l];
+    lanes_bad += check_lanes(l, k);
+    c::EpiConst m[4] = {k, k, k, k};
+    m[0].g += 1, m[1].negc += 1, m[2].j += 1, m[3].beta += 1u << 24;
+    for (int i = 0; i < 4; ++i)
+      if (c::kTables.moduli[l] != 256u || i == 2) missed += check_lanes(l, m[i]) == 0;
+  }
+  std::printf("epilogue lanes and add-mod: %llu wrong bytes; wrong constants not noticed: %llu of 77\n",
+              static_cast<unsigned long long>(lanes_bad), static_cast<unsigned long long>(missed));
 
   // §3.5: every reachable accumulator of every modulus, split into work items.
   struct Item {
@@ -77,12 +139,12 @@ int main() {
   for (unsigned t = 0; t < nthreads; ++t)
     pool.emplace_back([&] {
       for (size_t i; (i = next.fetch_add(1)) < items.size();) {
-        g_bad += check_range(items[i].l, items[i].lo, items[i].hi);
+        g_bad += check_range(items[i].l, items[i].lo, items[i].hi, c::kTables.epi[items[i].l]);
         g_done += static_cast<uint64_t>(items[i].hi - items[i].lo + 1);
       }
     });
   for (auto& th : pool) th.join();
-  std::printf("epilogue v mod p: %llu reachable values of 20 moduli (%u threads), %llu mismatches\n",
+  std::printf("epilogue stored bytes: %llu reachable values of 20 moduli (%u threads), %llu mismatches\n",
               static_cast<unsigned long long>(g_done.load()), nthreads,
               static_cast<unsigned long long>(g_bad.load()));
   // §3.4 pack residue by byte weights (mod_p_bytes, M4): (1) every byte weight equals
@@ -95,7 +157,7 @@ int main() {
     const imd::device::ByteWeights& bw = imd::device::kByteWeights;
     for (int l = 0; l < c::kNMax; ++l) {
       const uint32_t p = c::kTables.moduli[l];
-      const uint64_t magic = c::kTables.epi_magic[l];
+      const uint64_t magic = c::kTables.magic64[l];
       uint32_t pw = 1 % p;
       for (int i = 0; i < 8; ++i) {
         const uint32_t w = i < 4 ? (bw.lo[l] >> (8 * i)) & 255u

@@ -115,8 +115,7 @@ class K4ModEpilogue {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kN / 2; ++i) r[i] = acc(rep * (kN / 2) + i);
         imd::kernels::HopperEpilogue::run<kN, kAdd>(r, warp, lane, row0 + 64 * (wg + kWG * rep), col0, plane,
-                                                    params.ldw, M, N, mod, imd::device::c_tables.epi_bias[l],
-                                                    imd::device::c_tables.epi_magic[l]);
+                                                    params.ldw, M, N, mod, imd::device::c_tables.epi[l]);
       }
     } else {
       // generic: one byte per accumulator at its CuTe coordinate
@@ -129,10 +128,8 @@ class K4ModEpilogue {
         if (r < M && c < N) {
           uint8_t* dst = plane + int64_t(r) * params.ldw + c;
           int32_t v = acc(i);
-          if constexpr (kAdd) v += int32_t(*dst);
-          *dst = mod == 256u ? uint8_t(uint32_t(v) & 255u)
-                             : uint8_t(imd::device::mod_p_barrett_neg(v, 0u - mod, imd::device::c_tables.epi_bias[l],
-                                                                      imd::device::c_tables.epi_magic[l]));
+          if constexpr (kAdd) v = imd::device::epi_add_old(v, *dst, 0, imd::device::c_tables.epi[l].j);
+          *dst = uint8_t(imd::device::epi_byte(v, mod, imd::device::c_tables.epi[l]));
         }
       }
     }

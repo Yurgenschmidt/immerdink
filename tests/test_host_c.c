@@ -919,9 +919,9 @@ int main(void) {
       size_t hn = 0;
       int32_t mk = -1;
       imd_perf_calib_error_t e;
-      /* the shipped H100 and H200 tables were measured with kernel set 1; the library has set 2 */
+      /* the shipped H100 and H200 tables were measured with kernel set 1; the library has set 3 */
       const int32_t kH90 = IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_KERNELS;
-      CHECK(IMD_PERF_SM90_KERNELS == 2);
+      CHECK(IMD_PERF_SM90_KERNELS == 3);
       memset(&card, 0, sizeof card);
       card.struct_size = sizeof card, card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
       strcpy(card.name, "NVIDIA H200");
@@ -1041,16 +1041,16 @@ int main(void) {
         k4.struct_size = sizeof k4;
         CHECK(imd_perf_calib_default(&k4) == IMD_STATUS_SUCCESS &&
               imd_perf_calib_format(&k4, kt, sizeof kt - 64, &kn) == IMD_STATUS_SUCCESS);
-        strcat(kt, "cc = 8.9\nkernels = 1\nlibrary = abc1234\nscope = full\n");
+        snprintf(kt + strlen(kt), 64, "cc = 8.9\nkernels = %d\nlibrary = abc1234\nscope = full\n", IMD_PERF_KERNELS);
         CHECK(imd_perf_calib_parse(kt, strlen(kt), &k4, NULL) == IMD_STATUS_SUCCESS && k4.cc_major == 8 &&
-              k4.cc_minor == 9 && k4.kernels == 1 && strcmp(k4.library, "abc1234") == 0 &&
+              k4.cc_minor == 9 && k4.kernels == IMD_PERF_KERNELS && strcmp(k4.library, "abc1234") == 0 &&
               strcmp(k4.scope, "full") == 0 && k4.source == 0);
         CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
         k4.kernels = IMD_PERF_KERNELS + 1;
         CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_OTHER_KERNELS);
         k4.kernels = 0;  /* cc without kernels is not a calibration */
         CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
-        k4.kernels = 1, k4.source = IMD_PERF_SOURCE_USER;
+        k4.kernels = IMD_PERF_KERNELS, k4.source = IMD_PERF_SOURCE_USER;
         CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_USER_TABLE);
         k4.cc_major = 9, k4.cc_minor = 0;  /* a 9.0 table without the sm90 class */
         CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_INVALID_VALUE);

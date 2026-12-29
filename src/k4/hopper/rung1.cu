@@ -1,7 +1,7 @@
 // Rung 1 of the Hopper K4 ladder (issue 22, docs/NOTES-22.md): the TIMING harness for our own wgmma K4 variants.
 // Rung 0 (rung0.cu) checks exactness on a tiny problem; this program measures speed at the scale K4 runs: m = n = k in {4096, 8192},
 // L = 14 independent GEMMs in one launch (the N moduli of the emulation; batch z uses modulus slot0 + z, b = 1), int8 residue operands
-// A[z][m][k], B[z][n][k] (k contiguous), K4's modular epilogue (K4ModEpilogue: mod p -> u8 plane z of W), store mode, and, for reference,
+// A[z][m][k], B[z][n][k] (k contiguous), K4's modular epilogue (K4ModEpilogue: v 2^-32 mod p -> u8 plane z of W, DESIGN §3.5), store mode, and, for reference,
 // L = 4 and L = 1. Built for sm_90a only (tools/build_rung1.sh, one nvcc call, -O2 -DNDEBUG). On a device whose compute capability has no row
 // in the table it does nothing and exits 3.
 //
@@ -57,7 +57,7 @@
 //
 // "exact" and how it is decided (independent checks, all reported):
 //   ref_mismatches   a sample of output bytes (--samples random ones plus corners and tile-edge positions) is compared with a HOST reference:
-//                    sum over k of A * B (int64) reduced with the same modular definition ((s mod p) + p) mod p, p = moduli[slot0 + z].
+//                    sum over k of A * B (int64) reduced with the same modular definition, s 2^-32 mod p (DESIGN 3.5), p = moduli[slot0 + z].
 //                    Operands come from a counter-based hash, so the host recomputes any element. This is the check against the definition.
 //   hash_eq_first    a position-dependent sum-hash of the whole W plane stack equals the hash of the first row run on the same (shape, batch,
 //                    slot0) (named in hash_ref_variant); all rows compute the same function, so equality across tile shapes, clusters, schedules,
@@ -334,7 +334,12 @@ double median(std::vector<double> v) {
   const size_t n = v.size();
   return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
-int mod_of(int64_t v, int p) { return int(((v % p) + p) % p); }
+// The byte K4 stores for the sum v (DESIGN 3.5): v 2^-32 mod p, v mod 256 for p = 256; the factor by search.
+int stored_of(int64_t v, int p) {
+  int inv = 1;
+  while (p != 256 && (int64_t{1} << 32) % p * inv % p != 1) ++inv;
+  return int(((v % p) + p) % p * inv % p);
+}
 
 // ------------------------------------------------------------------ the rows
 enum class Kind { Fast, Generic, Mma, Peak };
@@ -400,7 +405,7 @@ Check verify(Ctx& c, Fixture& fx, const Task& t) {
     const long long z = p[0], i = p[1], j = p[2];
     long long s = 0;
     for (long long kk = 0; kk < K; ++kk) s += (long long)val(1, uint64_t(z * M + i), uint64_t(kk)) * (long long)val(2, uint64_t(z * N + j), uint64_t(kk));
-    const int want = mod_of(s, int(imd::constants::kTables.moduli[t.slot0 + z]));
+    const int want = stored_of(s, int(imd::constants::kTables.moduli[t.slot0 + z]));
     uint8_t got = 0;
     CU(cudaMemcpy(&got, W + z * per + i * N + j, 1, cudaMemcpyDeviceToHost));
     ++ck.checked;
