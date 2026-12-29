@@ -28,9 +28,9 @@
 (*           1 extents (INVALID_VALUE), 2 repeated C label                 *)
 (*           (NOT_SUPPORTED), 3 C-only label with extent > 1              *)
 (*           (NOT_SUPPORTED), 4 the sorted-|stride| rule on a non-empty C  *)
-(*           (INVALID_VALUE), 5 the CUTLASS GemmCoord limit m, nh <=       *)
-(*           GemmMax when the emulated GEMM runs (EMULATE, non-empty       *)
-(*           output, k >= 2), on the POST-swap m and nh (INVALID_VALUE);   *)
+(*           (INVALID_VALUE), 5 the GemmCoord limit m <= GemmMax when the  *)
+(*           emulated GEMM runs (EMULATE, non-empty output, k >= 2), on    *)
+(*           the POST-swap m (INVALID_VALUE);                              *)
 (*           then the §3.2 RN accuracy policy: kappa = ceil(sqrt(k)) >= T  *)
 (*           -> NOT_SUPPORTED, only when the emulated GEMM runs (EMULATE,  *)
 (*           non-empty output, k >= 2) with rounding RN (T = T(N) is an    *)
@@ -139,8 +139,9 @@
 (*  "SwapLate"   §5 step 8      the swap happens AFTER sizing: §4a sizes   *)
 (*                              and the GEMM limits use the pre-swap m, n  *)
 (*                              (the lowering itself still swaps)          *)
-(*  "GemmLimit"  §5 row 5       m, nh <= GemmMax not checked               *)
-(*  "GemmLimitN"      row 5     checks n instead of nh = ceil_Q(n)         *)
+(*  "GemmLimit"  §5 row 5       m <= GemmMax not checked                   *)
+(*  "GemmLimitN"      row 5     nh <= GemmMax checked too (n has no limit: *)
+(*                              K4 splits it into launches, Pipeline)      *)
 (*  "GemmLimitDirect" row 5     also applied in DIRECT mode                *)
 (*  "GemmLimitEmpty"  row 5     also applied to an empty output            *)
 (*  "GemmLimitK"      row 5     also applied when k < 2 (no GEMM runs)     *)
@@ -277,7 +278,7 @@ CONSTANTS
     MustCover,       \* names of coverage descriptors (defined in MC) that
                      \*   this model must enumerate AND accept (ASSUME in MC)
     Execs,           \* set of execute-time argument records (see XDef)
-    GemmMax,         \* CUTLASS GemmCoord limit on m and nh (real 2^31 - 1);
+    GemmMax,         \* GemmCoord limit on m (real 2^31 - 128);
                      \*   HWGEMM: m, n (real 2^31 - 128) and k (real 2^31 - 16)
     AlignWS,         \* workspace region alignment (real 256 bytes)
     Packing,         \* D1: the caller's operands packed: "none" | "A" | "B" | "AB"
@@ -994,7 +995,7 @@ LimitExceeded(d, x) == LET u == SDims(d) IN
                        THEN \/ u.m > GemmMax \/ u.n > GemmMax
                             \/ Drop # "HwGemmLimitNoK" /\ u.k > GemmMax
                        ELSE \/ u.m > GemmMax
-                            \/ (IF Drop = "GemmLimitN" THEN u.n ELSE CeilQ(u.n)) > GemmMax
+                            \/ Drop = "GemmLimitN" /\ CeilQ(u.n) > GemmMax
 
 \* §3.2 "RN acceptance", accuracy policy: plan time rejects kappa >= T,
 \* kappa = ceil(sqrt(k)) exact (NOT_SUPPORTED, "N too small for this k"),
@@ -1415,7 +1416,7 @@ ReasonsP(d, x, p) ==
        <<"COnly",     COnlyBig(d),                               "NOT_SUPPORTED">>,
        <<"CStride",   ~Empty(d, "C") /\ ~StrideRule(d, "C"),     "INVALID_VALUE">>,
        <<"GemmLimit", ~EmptyOut(d) /\ u.k >= 2
-                      /\ \/ x.mode = "EMULATE" /\ (u.m > GemmMax \/ CeilQ(u.n) > GemmMax)
+                      /\ \/ x.mode = "EMULATE" /\ u.m > GemmMax
                          \/ x.mode = "HWGEMM" /\ (u.m > GemmMax \/ u.n > GemmMax \/ u.k > GemmMax),
                                                                  "INVALID_VALUE">>,
        <<"PackCheck", PackMis(d, p),                             "PACK_MISMATCH">>,
@@ -1598,17 +1599,19 @@ WorkspaceExact ==
     ok => UsedCells = wz.cells
 
 \* §4 launch limits / §5 row 5: every CUTLASS GEMM that is launched has
-\* m <= GemmMax and nh <= GemmMax (GemmCoord is int).
+\* m <= GemmMax (GemmCoord is int). Its columns are a part of nh: that the
+\* parts cover nh and stay below the launch limit is Pipeline's claim.
 \* HWGEMM (NOTES-HWGEMM §4.2 "Limits"): m, n and k <= GemmMax.
 GemmDimsFit ==
-    /\ ok /\ low.kind = "GEMM" => low.m <= GemmMax /\ low.nh <= GemmMax
+    /\ ok /\ low.kind = "GEMM" => low.m <= GemmMax
     /\ ok /\ low.kind = "HWGEMM" => low.m <= GemmMax /\ low.n <= GemmMax /\ low.k <= GemmMax
 
 \* §5 row 5 scope: a call that runs no CUTLASS GEMM (DIRECT mode, an empty
 \* output, k = 0, or K-empty with k = 1) is never rejected because of the
-\* GEMM limits.
+\* GEMM limits, and neither is an EMULATE call because of its n.
 LimitScope ==
-    (xa.mode = "DIRECT" \/ EmptyOut(desc) \/ PDims(desc).k < 2) =>
+    (\/ xa.mode = "DIRECT" \/ EmptyOut(desc) \/ PDims(desc).k < 2
+     \/ xa.mode = "EMULATE" /\ PDims(desc).m <= GemmMax) =>
         st = StatusXP(desc, xa, pk, {Drop, "GemmLimit"})
 
 \* §3.2 accuracy policy: every accepted call that runs the emulated GEMM

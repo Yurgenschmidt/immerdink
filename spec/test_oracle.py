@@ -2403,11 +2403,11 @@ def test_lazy_lower():
                 assert vl.vec == ve.vec == {}
     assert compared > 100, compared
 
-    # Legal huge descriptors: 'ik,kj->ij' with m = 2^31 - 1 (EMULATE, ON the GemmCoord
+    # Legal huge descriptors: 'ik,kj->ij' with m = 2^31 - 128 (EMULATE, ON the GemmCoord
     # limit) and m = 2^31 (DIRECT; EMULATE rejects it at row 5), n = 3, k = 4.
     i, j, kk = 1, 2, 3
     budget_bytes, budget_s = 4 * 2**20, 2.0
-    for m, mode in ((2**31 - 1, o.EMULATE), (2**31, o.DIRECT), (2**31, o.EMULATE)):
+    for m, mode in ((2**31 - 128, o.EMULATE), (2**31, o.DIRECT), (2**31 - 127, o.EMULATE)):
         A = o.Desc([m, 4], [4, 1], [i, kk])
         B = o.Desc([4, 3], [1, 4], [kk, j])
         C = o.Desc([m, 3], [3, 1], [i, j])
@@ -2421,7 +2421,7 @@ def test_lazy_lower():
         dt = time.perf_counter() - t1
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
-        want = "INVALID_VALUE" if (mode == o.EMULATE and m > o.GEMM_DIM_MAX) else "SUCCESS"
+        want = "INVALID_VALUE" if (mode == o.EMULATE and m > o.GEMM_M_MAX) else "SUCCESS"
         assert st == want, (m, mode, st)
         assert peak <= budget_bytes and dt <= budget_s, (m, mode, peak, dt)
         if v is not None:

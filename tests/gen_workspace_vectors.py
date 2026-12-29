@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "spec"))
 import params  # noqa: E402
 
 INT64_MAX = 2**63 - 1
-INT32_MAX = 2**31 - 1
+K4_MAX_M = 2**31 - 128  # DESIGN §5 row 5
 RN, TRUNC = 0, 1
 EMULATE, DIRECT = 0, 1
 VEC_GENERATE, VEC_RESIDENT = 0, 1
@@ -117,8 +117,8 @@ def expect(A, B, C, N, g, rnd, mode, vec=VEC_GENERATE):
         m, n, k, b, sw = lower(A, B, C)
     except Bad as e:
         return e.status, None, None, None
-    # row 5, GemmCoord is int: EMULATE mode with a non-empty output only (DESIGN v1.1)
-    if mode == EMULATE and b * m * n != 0 and (m > INT32_MAX or params.align_up(n, 16) > INT32_MAX):
+    # row 5, K4 holds m in an int (n is split): EMULATE mode with a non-empty output and k >= 2 only (DESIGN v1.1)
+    if mode == EMULATE and b * m * n != 0 and k >= 2 and m > K4_MAX_M:
         return INVALID, None, None, None
     try:
         ws = params.workspace_size(m, n, k, b, N, g, MODE_NAME[mode], VEC_NAME[vec])
@@ -287,15 +287,20 @@ def tensors():
         want=(INVALID,))
     # Row 5: overflow.
     big = 2**31 - 1
-    add("row5_m_int32", *matrix(2**31, 1, 2, 1), want=(INVALID,))
-    add("row5_m_int32_ok", *matrix(big, 2, 2, 1), want=(OK, big, 2, 2, 1, False))
-    add("row5_nhat_int32", *matrix(2, 2**31 - 15, 2, 1), want=(INVALID,))
-    add("row5_nhat_int32_ok", *matrix(2, 2**31 - 16, 2, 1), want=(OK, 2, 2**31 - 16, 2, 1, False))
+    m_max = 2**31 - 128
+    add("row5_m_int32", *matrix(m_max + 1, 2, 2, 1), want=(INVALID,))
+    add("row5_m_int32_ok", *matrix(m_max, 2, 2, 1), want=(OK, m_max, 2, 2, 1, False))
+    # n has no limit of its own; a C with j of extent 1 is swapped, so its large group is n.
+    for n in (2**31 - 16, 2**31 - 15, 2**32 - 1, 2**32 + 1, 7445017296):
+        add(f"row5_n_{n}_ok", *matrix(2, n, 2, 1), want=(OK, 2, n, 2, 1, False))
+    add("row5_n_swapped_ok", *matrix(2**31, 1, 2, 1), want=(OK, 1, 2**31, 2, 1, True))
     add("row5_nhat_int32_direct", *matrix(2, 2**31 - 15, 2, 1), mode=DIRECT,
         want=(OK, 2, 2**31 - 15, 2, 1, False))
-    add("row5_m_int32_direct", *matrix(2**31, 1, 2, 1), mode=DIRECT, want=(OK, 1, 2**31, 2, 1, True))
+    add("row5_m_int32_direct", *matrix(2**31, 2, 2, 1), mode=DIRECT, want=(OK, 2**31, 2, 2, 1, False))
+    add("row5_m_int32_k1", *matrix(2**31, 2, 1, 1), want=(OK, 2**31, 2, 1, 1, False))
+    add("row5_m_int32_k0", *matrix(2**31, 2, 0, 1), want=(OK, 2**31, 2, 0, 1, False))
     add("row5_m_int32_empty", *matrix(2**31, 0, 2, 1), want=(OK, 2**31, 0, 2, 1, False))
-    add("row5_workspace_u64", *matrix(big, 2**31 - 16, 2, 1), N=20, want=(INVALID,))
+    add("row5_workspace_u64", *matrix(m_max, 2**31 - 16, 2, 1), N=20, want=(INVALID,))
     add("row5_workspace_u64_direct", *matrix(big, 2**31 - 16, 2, 1), N=20, mode=DIRECT,
         want=(OK, big, 2**31 - 16, 2, 1, False))
     add("row5_extent_product", T([2**32, 2**32], [i, x]), T([2**32, 2**32], [y, j]),

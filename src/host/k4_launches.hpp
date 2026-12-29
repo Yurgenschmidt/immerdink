@@ -16,6 +16,9 @@ namespace imd::detail {
 constexpr int64_t kK4TileN = 256;
 constexpr int64_t kK4MaxBatch = 65535;   // gridDim.z
 constexpr int64_t kK4MaxNTiles = 65535;  // gridDim.y (identity swizzle: N tiles)
+// The most rows m of one K4 launch, hence of a call (§5 row 5): K4 holds m in an int and rounds it up to its row tile,
+// (m + 127) / 128 at most. n_hat has no such limit: it is split into launches of at most kK4MaxNTiles * kK4TileN columns.
+constexpr int64_t kK4MaxM = (int64_t{1} << 31) - 128;
 
 // Launch limits of K4. Production values are the hardware / DESIGN limits: K-chunk K_c'
 // (§3.5), batch count <= 65535 (gridDim.z) and N tiles <= 65535 (gridDim.y) per launch.

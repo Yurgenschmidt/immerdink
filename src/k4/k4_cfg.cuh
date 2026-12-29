@@ -15,6 +15,7 @@
 
 #include "cutlass/cutlass.h"
 #include "host/k4_config.hpp"
+#include "host/k4_launches.hpp"
 #include "k4/k4_ops.hpp"
 #include "kernels/k4_gemm.cuh"
 
@@ -68,6 +69,7 @@ using Warp = cutlass::gemm::GemmShape<kCfg.warp_m, kCfg.warp_n, 64>;
 using G = imd::kernels::K4Gemm<TB, Warp, kCfg.stages, IMD_K4_OP>;
 using Params = typename G::Params;
 static_assert(G::kThreads == k4_threads(kCfg), "host/k4_config.hpp warp count");
+static_assert(kK4MaxM <= INT32_MAX - (kCfg.tile_m - 1), "K4Gemm rounds m up to its row tile in int");
 static_assert(sizeof(Params) <= kK4BlobBytes && alignof(Params) <= alignof(K4Blob),
               "K4Gemm::Params does not fit k4/k4_ops.hpp K4Blob");
 static_assert(std::is_trivially_copyable_v<Params>, "K4Blob holds Params by bytes");

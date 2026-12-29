@@ -453,10 +453,10 @@ imd_status_t k4_prepare(const ExecPlan& p, int cfg, std::shared_ptr<const K4Plan
     return IMD_STATUS_CUDA_ERROR;
   }
   if (occ_store < 1 || occ_add < 1) return IMD_STATUS_NOT_SUPPORTED;
-  // GEMM sizes are ints (DESIGN §4 launch limits: m, n_hat <= 2^31 - 1, kc <= K_c'); k_hat
+  // GEMM sizes are ints (DESIGN §4 launch limits: m <= kK4MaxM, nc of a launch, kc <= K_c'); k_hat
   // and n_hat are multiples of 16, so every 128-bit access is aligned (correctness), and
   // (v1.13 §4b) k_hat is a multiple of the plan's A (the plan contract: 64-aligned loads).
-  bool ok = k->m >= 1 && k->m <= INT32_MAX && k->n_hat % 16 == 0 && k->k_hat % 16 == 0 &&
+  bool ok = k->m >= 1 && k->m <= kK4MaxM && k->n_hat % 16 == 0 && k->k_hat % 16 == 0 &&
             (p.k_align == 16 || p.k_align == 64) && k->k_hat % p.k_align == 0;
   for (int g0 = 0; ok && g0 < p.N; g0 += p.g) {
     k->for_each_launch(std::min(p.g, p.N - g0), [&](const Launch& L) {
