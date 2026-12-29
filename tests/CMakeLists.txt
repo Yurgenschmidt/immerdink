@@ -79,6 +79,11 @@ if(Python3_FOUND)
   target_link_libraries(test_to_pack_index PRIVATE imd_host_internal imd_warnings)
   add_test(NAME host_to_pack_index COMMAND test_to_pack_index)
 
+  # K5's 32-bit kernels run only where their index arithmetic fits (k5_index32_ok). CPU only.
+  add_executable(test_k5_index test_k5_index.cpp)
+  target_link_libraries(test_k5_index PRIVATE imd_host_internal imd_warnings)
+  add_test(NAME host_k5_index COMMAND test_k5_index)
+
   # Issue 21: K1's L2 budgets as fractions of the card's L2 (the 4090's values exactly). CPU only.
   add_executable(test_l2_knobs test_l2_knobs.cpp)
   target_link_libraries(test_l2_knobs PRIVATE imd_host_internal imd_warnings)
