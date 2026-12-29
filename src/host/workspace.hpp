@@ -11,7 +11,7 @@
 namespace imd::detail {
 
 // PA, PB (v1.21 §6i.2, stage 2): IMD_HWGEMM's FP64 pack buffers; 0 bytes in the other modes.
-// PC (§6i.2 staged C, host API 31): one group of batches of C, dense, batch slowest.
+// PC (§6i.2 staged C, host API 32): one group of batches of C, dense, batch slowest.
 enum class Region : int { sA, sB, fA, fB, vec, RA, RB, W, PA, PB, PC, count };
 
 struct WorkspaceShape {

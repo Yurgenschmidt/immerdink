@@ -258,12 +258,22 @@ IMD_API int imd_test_set_to_pack_vectors(int on) {
   return 0;
 }
 
+// §6j "Small N": which row kernel runs: 0 the rule (K6S for N <= 6), 1 K6 at every N.
+IMD_API int imd_test_set_to_pack_small(int mode) {
+  if (mode != 0 && mode != 1) return 1;
+  imd::detail::to_pack_small() = mode;
+  return 0;
+}
+
 // v1.26 §6j: K6 launches since the last reset, int64[6]: [load: Byte, Word, Shift][index: tv, tg].
 IMD_API int imd_test_k6_launch_counts(int reset, int64_t* out) {
   if (out == nullptr) return 1;
   imd::detail::test_k6_launch_counts(reset != 0, out);
   return 0;
 }
+
+// §6j "Small N": how many of those launches ran K6S (reset != 0 zeroes the count).
+IMD_API int64_t imd_test_k6s_launch_count(int reset) { return imd::detail::test_k6s_launch_count(reset != 0); }
 
 // v1.26 §6j: K6's per-call doubles (rho, Ahat) for N and the reader's row length k
 // (host/pack.hpp to_pack_doubles). Returns 0, or 1 outside N = 2..8, k = 1..2^24.

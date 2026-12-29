@@ -268,7 +268,7 @@ __device__ __forceinline__ int8_t residue(uint64_t mu, bool neg, int eps, int l)
   const uint32_t p = c_tables.moduli[l];
   uint32_t r = static_cast<uint32_t>(mu % p);
   if (neg && r != 0) r = p - r;
-  r = imd::device::mod_p_small(r * c_tables.pow2_mod[l][eps], p, c_tables.epi_magic[l]);
+  r = imd::device::mod_p_small(r * c_tables.pow2_mod[l][eps], p, c_tables.magic64[l]);
   return static_cast<int8_t>(r >= (p + 1) / 2 ? static_cast<int32_t>(r) - static_cast<int32_t>(p)
                                                : static_cast<int32_t>(r));
 }
@@ -336,7 +336,7 @@ __device__ __forceinline__ double round_scaled(const uint32_t (&x)[L], bool neg,
   return from_bits(neg ? bits | kSignBit : bits);
 }
 
-// §3.6 running CRT over the N planes for one element: x <- 0; for l: y = (q_l W_l) mod p_l;
+// §3.6 running CRT over the N planes for one element: x <- 0; for l: y = (qs_l W_l) mod p_l;
 // x += M_l y (one carry chain); if x >= P: x -= P. Then z = x <= H ? x : x - P, returned as
 // (|z| limbs, sign). L = L32(N) limbs suffice (2P <= 2^(32 L)).
 // x += M y; if x >= P: x -= P, on L u32 limbs, as one PTX carry chain (two mad chains for
@@ -374,14 +374,14 @@ __device__ __forceinline__ void crt_mac_sub<5>(uint32_t (&x)[5], const uint32_t 
 }
 
 
-// One §3.6 step for plane l: y = (q_l W_l) mod p_l (q_l W_l < 2^16: the 32-bit magic,
+// One §3.6 step for plane l: y = (qs_l W_l) mod p_l (qs_l W_l < 2^16: the 32-bit magic,
 // device/modp.hpp mod_p_small32); x += M_l y; if x >= P: x -= P.
 template <int L>
 __device__ __forceinline__ void crt_step(uint32_t (&x)[L], uint32_t Wl, int l, int N) {
   using imd::device::c_tables;
   const uint32_t p = c_tables.moduli[l];
   const uint32_t y =
-      imd::device::mod_p_small32(c_tables.q[N][l] * Wl, p, imd::device::c_magic32.m[l]);
+      imd::device::mod_p_small32(c_tables.qs[N][l] * Wl, p, imd::device::c_magic32.m[l]);
   uint32_t M[L], P[L];
 #pragma unroll
   for (int w = 0; w < L; ++w) {

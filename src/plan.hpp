@@ -75,7 +75,7 @@ cudaError_t kernel_occupancy_w(int32_t kernel, int32_t w, int32_t* out);
 cudaError_t kernel_versions(int32_t kernel, int32_t w, int32_t* binary, int32_t* ptx);
 // The same for the launches without an IMD_PERF_KERNEL_* id (index 0 .. kExtraKernels - 1; cudaErrorInvalidValue
 // beyond). Their failing_kernel id in imd_device_info_t is IMD_PERF_KERNEL_COUNT + index.
-constexpr int32_t kExtraKernels = 30;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions); 23: k5_nan, 24: kp_begin (§6b.12), 25: permute_chunk; 26, 27, 28: k6p, k6x, k6 (§6j); 29: the eighth HWGEMM module
+constexpr int32_t kExtraKernels = 31;  // 16..22: the HWGEMM modules (hwgemm.hpp hw_kernel_versions); 23: k5_nan, 24: kp_begin (§6b.12), 25: permute_chunk; 26 .. 29: k6p, k6x, k6, k6s (§6j); 30: the eighth HWGEMM module
 cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx);
 
 // K0 (contract.cu): write the p.vec_count scatter vectors to `vec` from p.vec_desc, on
@@ -143,7 +143,7 @@ imd_status_t k4_tune(const ExecPlan& p, int32_t* cfg, K4TuneReport* report);
 int& k4_config_override();
 
 // K4 for one residue group (gemm_k4.cu): every K-chunk (store-mod, then add-mod) of the
-// batched int8 TN GEMMs W_l[lambda] = RA_s[lambda] RB_s[lambda]^T mod p_l, l = g0 + s,
+// batched int8 TN GEMMs W_l[lambda] = RA_s[lambda] RB_s[lambda]^T J^-1 mod p_l (§3.5), l = g0 + s,
 // s < gsize, over RA [s][lambda][m][k_hat], RB [s][lambda][n_hat][k_hat] and the u8 planes
 // W [l][lambda][m][n_hat]. Splits the batch count (<= 65535 per launch) and n_hat
 // (gridDim.y <= 65535). Copies the prepared parameters, sets this call's pointers and
@@ -187,6 +187,9 @@ int& to_pack_mark_all();
 // v1.26 §6j test hook (imd_test_set_to_pack_vectors): K6 reads the index vectors tv, not the
 // group records tg, when nonzero (both index layouts stay covered by the byte tests).
 int& to_pack_force_tv();
+// §6j "Small N" test hook (imd_test_set_to_pack_small): 0 the rule (K6S for N <= 6, K6 above), 1 K6
+// at every N.
+int& to_pack_small();
 // A5: K5's elements per thread forced to 1, 2 or 4 (0: the launch rule), read by
 // imd_contract; changed only by the hooks imd_test_set_k5_elems / imd_prof_set_k5_elems.
 int& k5_elems_override();
@@ -228,6 +231,8 @@ void test_k5_fin_counts(bool reset, int64_t* out);
 // v1.26 §6j: K6 launches ([load: Byte, Word, Shift][index: tv, tg], int64[6]; optionally zeroes them).
 void test_note_k6_launch(int load, bool group);
 void test_k6_launch_counts(bool reset, int64_t* out);
+void test_note_k6s_launch();
+int64_t test_k6s_launch_count(bool reset);
 #endif
 
 // The execution data of a plan (api.cpp), for the test hooks; nullptr for a null plan.

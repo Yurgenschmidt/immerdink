@@ -9,6 +9,7 @@
 #include <random>
 #include <vector>
 
+#include "host/k4_launches.hpp"
 #include "host/k4_tile_order.hpp"
 #include "host/k4_wgmma.hpp"
 
@@ -319,7 +320,8 @@ int main() {
   never(lib_launch(int64_t{1} << 31, 4096, 4096, 1), "m beyond int32");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.k_hat = 4088; return L; }(), "k_hat 8 mod 16 and shorter than kc");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_a -= 16; return L; }(), "overlapping A planes");
-  never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_b = 4096ll * 4096 - 16; return L; }(), "overlapping B planes (a packed operand)");
+  never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_b = 4096ll * 4096 - 16; return L; }(), "overlapping B planes, not whole rows");
+  never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_b = 4080ll * 4096; return L; }(), "B planes 16 rows short: columns of the GEMM, not padding");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_a += 8; return L; }(), "A batch stride 8 mod 16");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.k_hat = int64_t{1} << 40; L.batch_a = L.m * L.k_hat; L.batch_b = L.n_hat * L.k_hat; return L; }(), "TMA stride limit");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.plane_w = 4096ll * 4096 - 16; return L; }(), "W planes overlap");
@@ -329,10 +331,44 @@ int main() {
     never(L, "tile count beyond int32");
   }
 
+  // ---- a packed B with r rows a plane (DESIGN §6b.4): served like the padded operand, with a descriptor that ends at the plane
+  for (int64_t r = 4081; r <= 4096; ++r) {
+    K4WgmmaLaunch L = lib_launch(4096, 4096, 4096, 14);
+    L.batch_b = r * L.k_hat;
+    CHECK(k4_wgmma_pick(L, false, IMD_TABLE_SM90).variant == 0 && k4_wgmma_rows_b(L) == r);
+  }
+  // Every launch of a pack read as B, for all r and several splits, from the buffer's point of view: the descriptor's planes do not
+  // overlap, it holds every real column, and no address is outside the N planes and the pack's tail of (n_hat - r) rows.
+  for (int64_t r = 1; r <= 70; ++r)
+    for (int64_t per : {16, 32, 48, 65536})        // columns of one launch (K4Grid::n_per_launch)
+      for (int64_t max_batch : {1, 3, 65535})
+        for (int64_t chunk : {16, 32, 131008}) {
+          constexpr int64_t kN = 5, kB = 2, kK = 48, kM = 7;
+          const int64_t n_hat = (r + 15) / 16 * 16, plane = r * kK, end = kN * kB * plane + (n_hat - r) * kK, base = 0x7f0100000000ll;
+          std::vector<int> col(size_t(r), 0);      // real columns served, each once per plane and K chunk
+          K4Grid G{n_hat, kK, kB, chunk, max_batch, per};
+          bool ok = true;
+          k4_for_each_launch(G, int(kN), [&](const K4Launch& l) {
+            K4WgmmaLaunch L = lib_launch(kM, n_hat, l.kc, l.zc, kK);
+            L.nc = l.nc, L.batch_b = plane;
+            const int64_t off = l.z0 * plane + l.j0 * kK + l.k0, rows = k4_wgmma_rows_b(L);
+            L.b = uintptr_t(base + off);
+            ok = ok && k4_wgmma_pick(L, true, IMD_TABLE_SM90).variant == 0 && rows >= 1 && rows <= l.nc && rows * kK <= L.batch_b;
+            ok = ok && off + (l.zc - 1) * plane + (rows - 1) * kK + l.kc <= end;
+            for (int64_t c = l.j0; c < l.j0 + l.nc && c < r; ++c) {
+              ok = ok && c - l.j0 < rows;          // a real column is never one the TMA unit fills with zeros
+              col[size_t(c)] += int(l.zc);
+            }
+          });
+          const int64_t chunks = (kK + chunk - 1) / chunk;
+          for (int64_t c = 0; c < r; ++c) ok = ok && col[size_t(c)] == kN * kB * chunks;
+          CHECK(ok);
+        }
+
   // ---- property: whatever a random launch is, a served one satisfies every requirement the encoders have (a re-statement, independent of
   // the code under test: 16-byte alignment of the three bases, strides multiples of 16 below 2^40, extents within int32)
   std::mt19937_64 rng(22);
-  int served = 0, declined = 0;
+  int served = 0, declined = 0, padded = 0, packed = 0;
   for (int it = 0; it < 200000; ++it) {
     K4WgmmaLaunch L{};
     const int64_t kinds[] = {1, 16, 48, 64, 128, 130, 256, 1000, 1024, 4096, 8192, 131008};
@@ -344,6 +380,7 @@ int main() {
     L.n_hat = L.nc + (rng() % 3 == 0 ? 16 * int64_t(rng() % 5) : 0);
     L.batch_a = L.m * L.k_hat + (rng() % 8 == 0 ? int64_t(rng() % 64) - 32 : 0);
     L.batch_b = L.n_hat * L.k_hat + (rng() % 8 == 0 ? int64_t(rng() % 64) - 32 : 0);
+    if (rng() % 4 == 0) L.batch_b = (L.n_hat - int64_t(rng() % 20)) * L.k_hat;  // a packed B: fewer than 16 rows missing is padding
     L.plane_w = L.m * L.n_hat + (rng() % 8 == 0 ? int64_t(rng() % 48) - 16 : 0);
     L.a = 0x7f0000000000ull + 16 * (rng() % 100) + (rng() % 8 == 0 ? rng() % 16 : 0);
     L.b = 0x7f0100000000ull + 16 * (rng() % 100) + (rng() % 8 == 0 ? rng() % 16 : 0);
@@ -361,7 +398,11 @@ int main() {
     CHECK(L.k_hat < (int64_t{1} << 40) && L.batch_a < (int64_t{1} << 40) && L.batch_b < (int64_t{1} << 40));
     CHECK(L.m >= 1 && L.nc >= 1 && L.kc >= 1 && L.zc >= 1 && L.zc <= 65535 && L.m <= INT32_MAX && L.nc <= INT32_MAX && L.kc <= INT32_MAX);
     CHECK(L.nc % 16 == 0 && L.kc % 16 == 0 && L.kc <= L.k_hat);
-    CHECK(L.batch_a >= L.m * L.k_hat && L.batch_b >= L.n_hat * L.k_hat && L.plane_w >= L.m * L.n_hat);
+    CHECK(L.batch_a >= L.m * L.k_hat && L.plane_w >= L.m * L.n_hat);
+    const int64_t rows = k4_wgmma_rows_b(L);  // the B descriptor: whole planes, and only padding columns left out
+    CHECK(rows >= 1 && rows <= L.nc && rows * L.k_hat <= L.batch_b);
+    CHECK(L.batch_b >= L.n_hat * L.k_hat ? rows == L.nc : L.batch_b % L.k_hat == 0 && L.batch_b / L.k_hat > L.n_hat - 16);
+    padded += L.batch_b >= L.n_hat * L.k_hat, packed += L.batch_b < L.n_hat * L.k_hat;
     CHECK(p.swizzle == 1 || p.swizzle == 8);
     CHECK(p.raster == kRasterHeuristic || p.raster == kRasterAlongN);
     if (!force) {  // the rule restated independently of the header (integers where it can): tiles, k steps, fill, time estimate
@@ -375,7 +416,7 @@ int main() {
     const K4WgmmaPick q = k4_wgmma_pick(L, force, IMD_TABLE_SM90);
     CHECK(q.variant == p.variant && q.swizzle == p.swizzle && q.raster == p.raster);
   }
-  CHECK(served > 1000 && declined > 1000);  // the generator reaches both sides
+  CHECK(served > 1000 && declined > 1000 && padded > 1000 && packed > 1000);  // the generator reaches both sides
   std::printf("k4_wgmma_select: %d checks, %d failed (%d launches served, %d declined in the random sweep)\n", g_checks, g_fail, served, declined);
   return g_fail == 0 ? 0 : 1;
 }

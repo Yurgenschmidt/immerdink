@@ -40,6 +40,8 @@ extern "C" void imd_prof_reset(void) __attribute__((weak));
 // Test hooks (IMMERDINK_BUILD_TESTS=ON): every row to K6X, and K6's launches by load and index.
 extern "C" int imd_test_set_to_pack_mark_all(int) __attribute__((weak));
 extern "C" int imd_test_k6_launch_counts(int, int64_t*) __attribute__((weak));
+// K6SMALL=1 (K6 at every N) in the environment: DESIGN §6j "Small N"; unset: the library's rule.
+extern "C" int imd_test_set_to_pack_small(int) __attribute__((weak));
 extern "C" int imd_prof_read(int, const char**, float*) __attribute__((weak));
 
 #define CU(x) do { cudaError_t e_ = (x); if (e_) { printf("CUDA %s line %d\n", cudaGetErrorString(e_), __LINE__); exit(1); } } while (0)
@@ -107,6 +109,10 @@ int main(int argc, char** argv) {
   const int64_t Q = X.e.back();
   printf("CASE X %s Y %s V %s T %s A %s extents %s N %d mixed %d markall %d\n", argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], N, mixed, markall);
   imd_options_t opt{sizeof(imd_options_t), N, 0, IMD_RN, IMD_EMULATE, IMD_VEC_GENERATE, IMD_K4_TUNE_OFF, IMD_F64, IMD_COMPUTE_DEFAULT, 0, 0};
+  if (const char* z = getenv("K6SMALL")) {
+    if (!imd_test_set_to_pack_small || imd_test_set_to_pack_small(atoi(z))) { puts("no K6SMALL hook"); return 1; }
+    printf("K6SMALL %s\n", z);
+  }
   imd_handle_t h; CI(imd_create(&h));
   imd_pack_desc_t pd; memset(&pd, 0, sizeof pd); pd.struct_size = sizeof pd; int32_t lab[8];  // V's labels (rank up to 8)
   CI(imd_pack_desc_for(&t.t, &V.t, &A.t, &opt, 1, &pd, lab, 8));

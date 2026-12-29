@@ -179,7 +179,7 @@ const char* const kPhaseNames[IMD_PERF_PHASE_COUNT] = {
 // optional, format 2 only, and > 0 when present (k6_p >= 1); 0 = absent.
 const char* const kToPackNames[IMD_PERF_TO_PACK_COUNT] = {
     "k6p_launch", "k6p_row", "k6p_elem", "k6_row", "k6_p", "k6_byte", "k6_word", "k6_shift",
-    "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked"};
+    "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked", "k6_small"};
 constexpr const char* kToPackPrefix = "to_pack.";
 constexpr double kToPackPMax = 64;  // k6_p's range [1, 64]: a p-norm, 64 is a max for any purpose
 static_assert(IMD_PERF_TO_PACK_COUNT <= IMD_PERF_TO_PACK_CAPACITY, "to_pack slots");
@@ -1098,9 +1098,12 @@ bool to_pack_has(const imd_perf_calib_t& cal, std::initializer_list<int> keys) {
 
 // K6's per-element rate a (ns) and the share h of its second read of W that hits L2 (§6c.13): BYTE
 // a = k6_byte, no L2 term (h = 0); WORD / SHIFT a = k6_hit + (1 - h) (k6_word or k6_shift - k6_hit),
-// h = min(1, l2_bytes / F) with F = min(rows, R) k N the W bytes of the rows in flight.
+// h = min(1, l2_bytes / F) with F = min(rows, R) k N the W bytes of the rows in flight. The rates are
+// N 8's. For N <= 6 (K6S) with k6_small, that a and k6_block are scaled by `small`, which makes a K6S's
+// own rate from DRAM, N k6_small; that the L2 hit scales alike is an assumption. No k6_small, or BYTE
+// (K6S not measured there): N 8's.
 struct K6Rate {
-  double a = 0, h = 0;
+  double a = 0, h = 0, small = 1;
 };
 K6Rate k6_rate(const imd_perf_calib_t& cal, int32_t load, double rows, double k, double N) {
   K6Rate r;
@@ -1115,6 +1118,9 @@ K6Rate k6_rate(const imd_perf_calib_t& cal, int32_t load, double rows, double k,
                                                                     : IMD_PERF_TO_PACK_K6_SHIFT];
   const double hit = cal.to_pack[IMD_PERF_TO_PACK_K6_HIT];
   r.a = hit + (1 - r.h) * (dram - hit);
+  const double small = cal.to_pack[IMD_PERF_TO_PACK_K6_SMALL];
+  if (N <= kToPackSmallMaxModuli && small > 0 && dram > 0) r.small = N * small / dram;
+  r.a *= r.small;
   return r;
 }
 
@@ -1128,7 +1134,8 @@ double to_pack_ns(const imd_perf_calib_t& cal, const PerfPhase& p) {
              t[IMD_PERF_TO_PACK_K6P_ELEM] * p.x[2];
     case IMD_PERF_PHASE_K6: {
       // rows x the p-norm of the row floor and the row's elements, against one wave of blocks per
-      // ceil(rows / R), each a single block over its row (the few-rows term)
+      // ceil(rows / R), each a single block over its row (the few-rows term; x[3] is the waves, times
+      // K6S's share of k6_block for N <= 6)
       const double rows = p.x[0], k = p.x[1], pp = t[IMD_PERF_TO_PACK_K6_P];
       const double row = std::pow(std::pow(t[IMD_PERF_TO_PACK_K6_ROW], pp) + std::pow(p.x[5] * k, pp), 1 / pp);
       return std::max(rows * row, p.x[3] * k * t[IMD_PERF_TO_PACK_K6_BLOCK]);
@@ -1166,7 +1173,7 @@ void perf_to_pack_phases(const ExecPlan& e, const PackLowered& pl, int32_t load,
   const double waves = std::ceil(rows / static_cast<double>(kK6RowsPerSm * cal.sm_count));
   const double k6_bytes = N * E * (3 - r.h) + 3 * rows;
   PerfPhase& b = add_phase(&P, IMD_PERF_PHASE_K6, IMD_PERF_CLASS_TO_PACK, 1,
-                           {rows, k, r.h, waves, static_cast<double>(load), r.a}, k6_bytes);
+                           {rows, k, r.h, waves * r.small, static_cast<double>(load), r.a}, k6_bytes);
   b.roofline = load == IMD_OUTPUT_PACK_LOAD_BYTE
                    ? !to_pack_has(cal, {IMD_PERF_TO_PACK_K6_ROW, IMD_PERF_TO_PACK_K6_P,
                                         IMD_PERF_TO_PACK_K6_BLOCK, IMD_PERF_TO_PACK_K6_BYTE})

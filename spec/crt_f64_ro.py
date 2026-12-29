@@ -3,12 +3,12 @@ https://github.com/Yurgenschmidt/immerdink/issues/21#issuecomment-6750980047. CP
 
 What K5 does, and what changes
 ------------------------------
-K5 is the last kernel of a contraction. For one output element it gets the N residues W_l = z mod p_l (one byte per modulus, from K4) and must return
+K5 is the last kernel of a contraction. For one output element it gets the N stored bytes W_l = z J_l^-1 mod p_l (J_l = 2^32 mod p_l, 1 for p_l = 256; from K4, DESIGN §3.5) and must return
 D = RN(z 2^e): the exact integer z (the "CRT value", centred in [-P/2, P/2), P = p_1 ... p_N) rebuilt by the Chinese remainder theorem, times the
 unscaling power 2^e, rounded once to binary64 (RN = round to nearest, ties to even). The reference is spec/oracle.py (`crt`, then `round_dyadic`).
 spec/crt_f64.py (the shipped "limb CRT") already forms the CRT sum in the FP64 pipe:
 
-    s_j = sum_l W_l k_lj        exact binary64 integers below 2^53 (K_l = q_l M_l cut into J limbs of w = 40 bits, k_lj < 2^40)
+    s_j = sum_l W_l k_lj        exact binary64 integers below 2^53 (K_l = q'_l M_l, q'_l = q_l J_l mod p_l, cut into J limbs of w = 40 bits, k_lj < 2^40)
     S   = sum_j s_j 2^(40 j)     congruent to z modulo P, 0 <= S < tmax P with tmax = 255 N
 
 and then leaves the FP64 pipe: an F2I for the quotient floor(S / P), F2I conversions of the limb remainders, a 40-to-32-bit repack into integer words,

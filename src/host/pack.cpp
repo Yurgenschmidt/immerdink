@@ -499,7 +499,7 @@ bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat) {
   u128 r = 0;  // isqrt(k 2^120) < 2^73
   for (int b = 72; b >= 0; --b)
     if (square_at_most_k120(r | (u128{1} << b), static_cast<uint64_t>(k))) r |= u128{1} << b;
-  const u128 num = static_cast<u128>(c::kToPack.b_num[N]) * (r + 1);  // < 2^40 2^73
+  const u128 num = static_cast<u128>(c::kToPack.b_num[N]) * (r + 1);  // < 2^49 2^73
   const u128 q = num / c::kToPack.b_den[N];
   const bool rem = num % c::kToPack.b_den[N] != 0;
   int bl = 0;
@@ -509,6 +509,11 @@ bool to_pack_doubles(int N, int64_t k, double* rho, double* ahat) {
   if (rem || (q & ((u128{1} << sh) - 1)) != 0) ++m;  // round up: the smallest double >= the bound
   *ahat = std::ldexp(static_cast<double>(m), sh - 124);
   return true;
+}
+
+double to_pack_rho4(int N, int64_t k) {
+  const uint64_t a = 2 * uint64_t{c::kTables.T[N][0]} - ceil_sqrt_u64(static_cast<uint64_t>(k));
+  return static_cast<double>(static_cast<u128>(a) * a) * 0.25;  // the conversion rounds to nearest; / 4 is exact
 }
 
 }  // namespace imd::detail
