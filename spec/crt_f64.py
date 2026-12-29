@@ -1,13 +1,14 @@
 """The CRT of DESIGN §3.6 with the sums in binary64 limbs (issue 21, docs/NOTES-21.md "CRT in FP64 limbs").
 
-The reference (oracle.crt) adds M_l y_l to a running L_w-bit word with a conditional subtraction of P at every one of the N steps, y_l = (q_l W_l) mod p_l:
+The reference (oracle.crt) adds M_l y_l to a running L_w-bit word with a conditional subtraction of P at every one of the N steps, y_l = (q'_l W_l) mod p_l
+(W_l is the stored byte z J_l^-1 mod p_l, J_l = 2^32 mod p_l, 1 for p_l = 256, and q'_l = q_l J_l mod p_l undoes the factor: DESIGN §3.5, §3.6):
 about 46 integer instructions per term on the GPU. Here the sum is formed without any per-term reduction and in the FP64 pipe, which Hopper has at the
 rate of its integer pipe (the RTX 4090 and the RTX PRO 6000 do not: this is a per-device-class choice):
 
-    K_l = q_l M_l                (an integer below P; congruent to M_l y_l / W_l ... see below)
+    K_l = q'_l M_l               (an integer below P; congruent to M_l y_l / W_l ... see below)
     S   = sum_l K_l W_l          W_l in [0, p_l)          S is congruent to the §3.6 value z0 modulo P
 
-  because K_l W_l - M_l ((q_l W_l) mod p_l) = M_l p_l t = P t: the difference is a multiple of P (t = floor(q_l W_l / p_l)).
+  because K_l W_l - M_l ((q'_l W_l) mod p_l) = M_l p_l t = P t: the difference is a multiple of P (t = floor(q'_l W_l / p_l)).
 
 K_l is cut into J limbs of w bits, K_l = sum_j k_lj B^j with B = 2^w, and the limb sums s_j = sum_l W_l k_lj are exact binary64 integers when
 N * 255 * (B - 1) < 2^53 (one fma per limb per term; every partial sum is an integer below 2^53). Then S = sum_j s_j B^j exactly, and
@@ -53,7 +54,7 @@ class F64Crt:
         assert N * MAX_W * ((1 << self.w) - 1) < TWO53, "limb sums would not be exact"
         self.J = -(-bits // self.w)
         self.B = 1 << self.w
-        self.K = [pl.q[l] * pl.M[l] for l in range(N)]
+        self.K = [pl.qs[l] * pl.M[l] for l in range(N)]
         assert all(0 < k < pl.P for k in self.K)
         self.k = [self._limbs(k) for k in self.K]            # k[l][j]
         self.Pj = self._limbs(pl.P)

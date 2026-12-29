@@ -70,6 +70,22 @@ and "today" is K5 + `imd_pack`:
 
 Break-even: k ≈ 310; none in rows from 32 to 4096; about 13 % of the elements in marked rows. The Byte load always loses.
 
+### Small N
+
+For N ≤ 6 the kernel K6S runs in K6's place (DESIGN §6j "Small N"): the same reads and writes, about a third fewer instructions. ps per
+element of C, K6 forced by the test hook against K6S:
+
+| Card | Tile | Load | N 4 | N 5 | N 6 |
+|---|---|---|---|---|---|
+| H200, 560 W | V(ajdQ), a 16, d 978, j 42, Q 1024 | Word | 7.49 → 4.85 | 8.88 → 6.34 | 9.28 → 6.40 |
+| H200, 560 W | V(ajdQ), a 16, d 1470, j 30, Q 1024 | Word | 7.97 → 5.38 | 9.58 → 7.90 | 9.89 → 6.94 |
+| H200, 560 W | V(abcd), a 1024, b 16, c 64, d 1470 | Shift | 8.00 → 5.42 | 9.16 → 6.39 | 10.69 → 7.39 |
+| RTX 4090, 450 W | V(abcd), a 256, b 8, c 64, d 1470 | Shift | 16.35 → 16.44 | 21.01 → 21.05 | 25.58 → 25.61 |
+
+The H200 is bound by instructions there, so K6S gains 1.7 to 3.3 ps. The 4090 is bound by its memory, so it gains nothing. H200:
+means of two passes, without the pairs whose clocks differed by more than 5 %. Every pack byte was equal in every run.
+The model prices K6S by one rate, `to_pack.k6_small` (DESIGN §6c.13).
+
 **What limits each kernel** (ncu, one call each):
 
 | Kernel, case | DRAM bytes per element | DRAM % of peak | Limiter |
@@ -109,7 +125,7 @@ element of C:
 A caller should still expect two misses: k 16380 (41.4 predicted against 37.9: KL's own fit at four chunks per row) and
 128 rows (44.6 against 40.5). The gather ratio rests on one measured stride.
 
-**Other cards need their own fit.** Only the RTX 4090 table has the to_pack keys. Without them, every K6 phase is an
+**Other cards need their own fit.** Only the RTX 4090 and H200 tables have the to_pack keys. Without them, every K6 phase is an
 uncalibrated roofline and is marked NOT_MEASURED, so a caller that requires calibrated phases never chooses the call
 there. The H200 has a 50 MB L2 and 132 SMs, which move the k where the second read stops hitting L2. Its fit is the same
 sweep, run with `bench/to_pack_tile.cu` and fitted with `bench/to_pack_fit.py`; the sweep took a few minutes of GPU
@@ -119,7 +135,7 @@ time on the 4090. The rates were measured at N 8 only.
 
 - **Emulation, moduli, N.** immerdink computes an FP64 product exactly with integer arithmetic modulo N small
   pairwise coprime numbers p_l (the *moduli*: 256, 255, 253, 251, ...). P is their product.
-- **Residues W.** For every output element, the N bytes `X mod p_l` of the exact integer X of the product, before
+- **Residues W.** For every output element, the N bytes `X·J_l⁻¹ mod p_l` (`J_l = 2³² mod p_l`, DESIGN §3.5) of the exact integer X of the product, before
   they are turned into FP64 (the step called K5).
 - **Pack.** immerdink's INT8 form of an operand: per row a shift σ, a flag byte, and N planes of residues (DESIGN
   §6b.4). A **row** is all contracted elements of one combination of the other indices; it shares one scale.

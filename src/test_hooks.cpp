@@ -25,6 +25,8 @@
 //   imd_test_k4_wgmma_available(handle) / imd_test_k4_wgmma_counts(reset, out[2]) / imd_test_k4_wgmma_dry_run(...)
 //       issue 22: the Hopper (wgmma) K4 backend: force it or the mma.sync K4 for plans created afterwards, read back what a plan
 //       tries first, whether the build and the device have it, the launches it served / declined, and a host-only dry run of one launch.
+//   imd_test_k4_tc05_built() / imd_test_k4_tc05_available(handle) / imd_test_k4_tc05_dry_run(...)
+//       issue 109: the same for the B200 tcgen05 backend (request and plan value 3, forced-only; served / declined in the wgmma counters).
 //
 //   imd_test_set_k4_config(config)
 //       config -1: plans created afterwards run the K4 configuration of the plan-time rule
@@ -150,6 +152,7 @@
 #include "host/seq_config.hpp"
 #include "hwgemm.hpp"
 #include "k4/hopper/k4_wgmma_ops.hpp"
+#include "k4/sm100/k4_tc05_ops.hpp"
 #include "plan.hpp"
 
 extern "C" {
@@ -179,15 +182,17 @@ IMD_API int imd_test_set_k4_config(int config) {
 }
 
 // Issue 22 (docs/NOTES-22.md "Library integration (design)"): the K4 backend REQUEST of plans created afterwards (-1 the device class's rule, 0 mma.sync,
-// 1 wgmma: the plan is then "wgmma, forced" = backend 2: every legal launch of that plan, the profitability floor lifted, for the plan's life; a
-// device without the backend runs mma.sync whatever is asked). The request is read at plan creation only; resetting it later does not change plans.
+// 1 wgmma: the plan is then "wgmma, forced" = backend 2: every legal launch of that plan, the profitability floor lifted, for the plan's life;
+// 3 tcgen05 (issue 109): the plan is then "tcgen05, forced" = backend 3; a device without the backend runs mma.sync whatever is asked). The
+// request is read at plan creation only; resetting it later does not change plans.
 IMD_API int imd_test_set_k4_backend(int backend) {
   if (!imd::detail::k4_backend_valid(backend)) return 1;
   imd::detail::k4_backend_override() = backend;
   return 0;
 }
 IMD_API int imd_test_get_k4_backend(void) { return imd::detail::k4_backend_override().load(); }
-// The backend a plan tries first (0 mma.sync, 1 wgmma with the profitability floor, 2 wgmma forced; -1 for a null plan or a plan without K4).
+// The backend a plan tries first (0 mma.sync, 1 wgmma with the profitability floor, 2 wgmma forced, 3 tcgen05 forced; -1 for a null plan or a
+// plan without K4).
 IMD_API int imd_test_plan_k4_backend(imd_plan_t plan) {
   const imd::detail::ExecPlan* e = imd::detail::exec_of(plan);
   return e == nullptr || !e->k4 ? -1 : imd::detail::k4_backend_of(*e->k4);
@@ -215,6 +220,23 @@ IMD_API int imd_test_k4_wgmma_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t
   return imd::detail::k4_wgmma_dry_run(m, nc, kc, zc, k_hat, n_hat, batch_a, batch_b, sms, clusters, add != 0, force != 0, out) ? 0 : 1;
 }
 
+// Issue 109: 1 if this build has the B200 tcgen05 backend (IMMERDINK_K4_TCGEN05), 0 if not; whether it can run on the current device
+// (compute capability 10.0, probe) as imd_plan_create would see it for a tcgen05 request; and the host half of a forced launch (out[5] =
+// variant (-1 not served), can_implement, grid x / y / z; the grid only on sm_90+, where the driver encodes tensor maps). Returns 0, 1 if the
+// backend is absent, the launch is not served or can_implement refused.
+IMD_API int imd_test_k4_tc05_built(void) { return imd::detail::k4_tc05_ops(0) != nullptr ? 1 : 0; }
+IMD_API int imd_test_k4_tc05_available(imd_handle_t handle) {
+  imd_device_info_t info{};
+  info.struct_size = sizeof info;
+  if (imd_device_info(handle, &info) != IMD_STATUS_SUCCESS) return -1;
+  return imd::detail::k4_tc05_available(info.device.cc_major, info.device.cc_minor) ? 1 : 0;
+}
+IMD_API int imd_test_k4_tc05_dry_run(int64_t m, int64_t nc, int64_t kc, int64_t zc, int64_t k_hat, int64_t n_hat, int64_t batch_a,
+                                     int64_t batch_b, int sms, int add, int32_t* out) {
+  if (out == nullptr) return 1;
+  return imd::detail::k4_tc05_dry_run(m, nc, kc, zc, k_hat, n_hat, batch_a, batch_b, sms, add != 0, out) && out[0] >= 0 ? 0 : 1;
+}
+
 IMD_API int imd_test_set_k5_one_elem(int64_t per_sm) {
   if (per_sm < -1) return 1;
   static const int64_t production = imd::detail::k5_one_elem_per_sm();
@@ -236,12 +258,22 @@ IMD_API int imd_test_set_to_pack_vectors(int on) {
   return 0;
 }
 
+// §6j "Small N": which row kernel runs: 0 the rule (K6S for N <= 6), 1 K6 at every N.
+IMD_API int imd_test_set_to_pack_small(int mode) {
+  if (mode != 0 && mode != 1) return 1;
+  imd::detail::to_pack_small() = mode;
+  return 0;
+}
+
 // v1.26 §6j: K6 launches since the last reset, int64[6]: [load: Byte, Word, Shift][index: tv, tg].
 IMD_API int imd_test_k6_launch_counts(int reset, int64_t* out) {
   if (out == nullptr) return 1;
   imd::detail::test_k6_launch_counts(reset != 0, out);
   return 0;
 }
+
+// §6j "Small N": how many of those launches ran K6S (reset != 0 zeroes the count).
+IMD_API int64_t imd_test_k6s_launch_count(int reset) { return imd::detail::test_k6s_launch_count(reset != 0); }
 
 // v1.26 §6j: K6's per-call doubles (rho, Ahat) for N and the reader's row length k
 // (host/pack.hpp to_pack_doubles). Returns 0, or 1 outside N = 2..8, k = 1..2^24.

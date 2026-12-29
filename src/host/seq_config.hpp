@@ -92,6 +92,11 @@ constexpr int kSeqForceMask = kSeqSupported;
 // limb CRT are on for sm_90 only, since the Hopper measurements (R2, 2026-10-25, H100 and H200): the pre-registered combination rule gave E1 + F1 + the limb CRT
 // for sm_90 and Q1 off (docs/NOTES-21.md "R2 outcome and the sm_90 default"); R4 (2026-10-26) added klload and k5fin (docs/NOTES-24.md). Walking sm_90 back is this one table row. The limb CRT must stay off
 // on cards with a 1/64-rate FP64 pipe (RTX 4090 sm_89, Blackwell sm_120: measured 0.44-0.84x): their rows do not carry kSeqLimbCrt.
+// B200 (cc 10.0, issue 109, docs/NOTES-B200.md): the sm_90 set, chosen WITHOUT a B200 measurement (Eric's go, 2026-12-10). Every set
+// computes the same bytes (the oracle is the gate) and the twins compile for every architecture; cc 10.0 has the sm_90 FP64 rate (64
+// results per clock per SM), which the limb CRT, klf64 and kff64 need. Predicted 1.1-1.5x over the baseline with the mma.sync K4
+// (docs/NOTES-B200.md); sm_100 code generation of the twins is not yet run, so the first B200 run checks set 0 against this one by
+// output hash before timing anything. B300 (cc 10.3) is NOT listed: its FP64 rate is a small fraction of the B200's.
 struct SeqClass {
   int32_t cc_major, cc_minor;
   int bits;
@@ -99,6 +104,7 @@ struct SeqClass {
 constexpr SeqClass kSeqClasses[] = {
     {8, 9, kSeqEmit},  // RTX 4090: E1 (integer only; fewer instructions in every pack kernel counted). Q1 / F1 / the limb CRT would sit on a 1/64-rate FP64 pipe
     {9, 0, kSeqEmit | kSeqQuant | kSeqFinish | kSeqLimbCrt | kSeqKlWarp | kSeqKlLoad | kSeqK5Fin | kSeqKlF64 | kSeqKlLong | kSeqOffset | kSeqFloatQ | kSeqKlCs | kSeqK5Ro | kSeqKfF64 | kSeqKfAff},  // 65471 = 16319 + kff64 + kfaff (k18, H200 job 15594318: t_batch 1.101, sq1024 1.117, s512 1.041, s256 1.026, r_lowk 1.018; H100 job 15594320)  // H100, H200: 16319 = 8127 + k5ro (issue 21, 2026-11-13, k17 duels of 16311 against 8119, bit-identical; H200 job 15575945 / H100 job 15575947: r_lowk 1.022 / 1.022, r_lowk N=16 1.117 / 1.112, t_batch 1.016 / 1.012, sq1024 1.011 / 1.009, sq4096 1.010 / 1.009; no shape slower). Before: 8127 = 447 + kllong + O1 + fq + klcs (issue 21, 2026-11-12, k15e duels of the twin 8119 against 439 with crt f64, all bit-identical; H200 job 15535376 / H100 job 15535380: r_mm 1.820 / 1.665, r_bigk 1.397 / 1.381, mid16k 1.284 / 1.278, r_skinny 1.115 / 1.105, N=8 r_bigk 1.516 / 1.496, sq4096 1.045 / 1.043, t_df 1.035 / 1.035, s512 1.029 / 1.040, r_lowk 1.013 / 1.011; no shape slower on either card). Before: 447 = 189 + Q1 + klf64 (issue 21, 2026-11-08, H200 duels with crt f64, all bit-identical: klf64 437 vs 181 1.04-1.09; Q1 439 vs 437 sq4096 1.035, r_skinny 1.081, r_bigk 1.041, r_mm 1.055, N=8 1.03-1.05; H100: findings/hopper-tuning-20261108.md). Before: E1 + F1 + limb CRT + klwarp + klload + k5fin = 189 (R2 chose 13; R4 added klload + k5fin = 173, bit-identical; R5 added klwarp, docs/NOTES-26.md; set 165 + crt f64 against 13 on both cards: 4096^3 N=14 1.07 / 1.05, 8192^3 N=14 1.05, N=8 8192 1.075, r_lowk 1.05, t_df 1.08; klshape is 4-6% slower and stays off; docs/NOTES-24.md)
+    {10, 0, kSeqEmit | kSeqQuant | kSeqFinish | kSeqLimbCrt | kSeqKlWarp | kSeqKlLoad | kSeqK5Fin | kSeqKlF64 | kSeqKlLong | kSeqOffset | kSeqFloatQ | kSeqKlCs | kSeqK5Ro | kSeqKfF64 | kSeqKfAff},  // B200: the sm_90 set, predicted, not measured (issue 109)
 };
 
 constexpr int seq_default_for(int32_t cc_major, int32_t cc_minor) {
@@ -151,6 +157,7 @@ constexpr bool seq_kl_direct(int bits, int64_t nc) { return (bits & (nc > 2 ? kS
 // The class table, checked at compile time (tests/test_seq_table.cpp checks the shipped rows, which depend on IMD_NO_SEQ_TWINS).
 static_assert(seq_default_for(8, 9) == kSeqEmit, "sm_89 default");
 static_assert(seq_default_for(12, 0) == 0 && seq_default_for(7, 5) == 0, "sm_120 and unlisted classes keep the baseline");
+static_assert(seq_default_for(10, 0) == seq_default_for(9, 0) && seq_default_for(10, 3) == 0, "B200 takes the sm_90 set; B300 the baseline");
 static_assert(seq_valid(-1) && seq_valid(0) && seq_valid(kSeqEmit) && !seq_valid(kSeqLimbCrt) && !seq_valid(kSeqLimbCrt | kSeqEmit), "the limb CRT bit is not forceable");
 
 }  // namespace imd::detail

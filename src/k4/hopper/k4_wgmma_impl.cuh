@@ -84,10 +84,22 @@ struct W {
     return args;
   }
 
+  // The kernel's parameters, the TMA descriptors included. A packed B may have fewer rows a plane than the launch has columns: then the
+  // two descriptors are encoded again with B's own rows (k4_wgmma_rows_b). Tiles, epilogue, and grid keep nc.
+  static typename Kernel::Params parameters(const K4WgmmaArgs& a, const typename Kernel::Arguments& args) {
+    typename Kernel::Params p = Kernel::to_underlying_arguments(args, nullptr);
+    if (a.rows_b < a.nc) {
+      auto shape = args.problem_shape;
+      cute::get<1>(shape) = a.rows_b;
+      p.mainloop = V::Main::to_underlying_arguments(shape, args.mainloop, nullptr);
+    }
+    return p;
+  }
+
   static int launch(const K4WgmmaArgs& a, const K4Call& c, cudaStream_t stream) {
     const auto args = arguments(a, c);
     if (!Kernel::can_implement(args)) return K4WgmmaOps::kLaunchRefused;  // before anything is encoded or queued
-    const typename Kernel::Params params = Kernel::to_underlying_arguments(args, nullptr);  // the TMA descriptors, on the stack
+    const typename Kernel::Params params = parameters(a, args);  // the TMA descriptors, on the stack
     cudaLaunchAttribute at{};
     const cudaLaunchConfig_t cfg = config(&at, Kernel::get_grid_shape(params), stream);
     void* kargs[] = {const_cast<typename Kernel::Params*>(&params)};
@@ -99,7 +111,7 @@ struct W {
     const auto args = arguments(a, c);
     if (!Kernel::can_implement(args)) return false;
     if (!encode) return true;
-    const typename Kernel::Params params = Kernel::to_underlying_arguments(args, nullptr);
+    const typename Kernel::Params params = parameters(a, args);
     const dim3 g = Kernel::get_grid_shape(params);
     *gx = int(g.x), *gy = int(g.y), *gz = int(g.z);
     return true;

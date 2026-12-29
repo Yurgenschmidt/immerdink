@@ -9,6 +9,7 @@
 #include <random>
 #include <vector>
 
+#include "host/k4_launches.hpp"
 #include "host/k4_tile_order.hpp"
 #include "host/k4_wgmma.hpp"
 
@@ -93,20 +94,23 @@ int main() {
   CHECK(kK4BackendMma == 0 && kK4BackendWgmma == 1 && kK4BackendWgmmaForced == 2);  // the values the hooks and records report
   for (int o = -1; o <= 1; ++o)
     for (int c = 0; c < 2; ++c) CHECK(k4_backend_resolve(o, false, c != 0) == kK4BackendMma);  // unavailable: never wgmma
-  CHECK(k4_backend_valid(-1) && k4_backend_valid(0) && k4_backend_valid(1) && !k4_backend_valid(2) && !k4_backend_valid(-2));
+  CHECK(k4_backend_valid(-1) && k4_backend_valid(0) && k4_backend_valid(1) && !k4_backend_valid(2) && k4_backend_valid(3) &&
+        !k4_backend_valid(4) && !k4_backend_valid(-2));
+  // issue 109: the tcgen05 request never gives a wgmma plan (host/k4_tc05.hpp resolves it; tests/test_k4_tc05_select.cpp)
+  for (int c = 0; c < 4; ++c) CHECK(k4_backend_resolve(kK4BackendTc05, c & 1, c & 2) == kK4BackendMma);
 
   // ---- the R2 table (batch 14, 4, 1)
   for (int64_t zc : {14, 4, 1}) {
     for (bool force : {false, true}) {
-      K4WgmmaPick p = k4_wgmma_pick(lib_launch(4096, 4096, 4096, zc), force);
+      K4WgmmaPick p = k4_wgmma_pick(lib_launch(4096, 4096, 4096, zc), force, IMD_TABLE_SM90);
       CHECK(p.variant == 0 && p.swizzle == 1 && p.raster == kRasterHeuristic);  // 4096^3: the default scheduler (R2: 1360 / 1357 TOPS-eq)
-      p = k4_wgmma_pick(lib_launch(8192, 8192, 8192, zc), force);
+      p = k4_wgmma_pick(lib_launch(8192, 8192, 8192, zc), force, IMD_TABLE_SM90);
       CHECK(p.variant == 0 && p.swizzle == 8 && p.raster == kRasterAlongN);     // 8192^3: swizzle 8 AlongN (R2: 1408 / 1328)
     }
   }
   // tiles per batch 1024 is the swizzle threshold: 4096 x 8192 (512 x ... ) has 32 x 32 tiles = 1024
-  CHECK(k4_wgmma_pick(lib_launch(4096, 8192, 4096, 14), false).swizzle == 8);
-  CHECK(k4_wgmma_pick(lib_launch(4096, 7936, 4096, 14), false).swizzle == 1);   // 32 x 31 = 992 tiles
+  CHECK(k4_wgmma_pick(lib_launch(4096, 8192, 4096, 14), false, IMD_TABLE_SM90).swizzle == 8);
+  CHECK(k4_wgmma_pick(lib_launch(4096, 7936, 4096, 14), false, IMD_TABLE_SM90).swizzle == 1);   // 32 x 31 = 992 tiles
   // ---- tile order: exhaustive over small grids, then the shapes that led to it (84 x 42, 84 x 61, 121 x 61 tiles with a 2 x 1 cluster),
   // 8192^2, and the last id of a grid near the 2^31 tiles legality allows
   for (uint32_t width : {1u, 2u, 4u, 8u})
@@ -120,25 +124,25 @@ int main() {
     CHECK(c.minor == 32766 && c.major == 65534);
   }
   // ---- profitability rule (auto) against force: spot checks (the full R3 table is below)
-  CHECK(k4_wgmma_pick(lib_launch(512, 512, 512, 14), false).variant < 0);       // small: mma.sync (R3: 1.03, inside the margin)
-  CHECK(k4_wgmma_pick(lib_launch(512, 512, 512, 14), true).variant == 0);       // forced: served
-  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 512, 14), false).variant == 0);    // short K: R3 measured +22 % (the old floor declined it)
-  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 1024, 14), false).variant == 0);
-  CHECK(k4_wgmma_pick(lib_launch(1024, 1024, 4096, 1), false).variant < 0);     // 32 tiles of 132 SMs: below the fill prior
-  CHECK(k4_wgmma_pick(lib_launch(1024, 1024, 4096, 14), false).variant == 0);   // 448 tiles
-  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 2048, 14), false).variant == 0);
-  CHECK(k4_wgmma_pick(lib_launch(8192, 8192, 8192, 1), false).variant == 0);
-  CHECK(k4_wgmma_pick(lib_launch(16, 16, 16, 1), false).variant < 0);           // tiny: never by default
-  CHECK(k4_wgmma_pick(lib_launch(1, 16, 16, 1), false).variant < 0);
-  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 16, 14), false).variant < 0);      // a K chunk below 128: outside the measured envelope (R4 smallest K chunk 128)
-  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 64, 14), false).variant < 0);
-  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 128, 14), false).variant == 0 && k4_wgmma_pick(lib_launch(4096, 4096, 256, 14), false).variant == 0);  // R4: k = 128 +10 %
-  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 128, 14), false).variant == 0);    // R4: +8.6 / 9.0 %
-  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 128, 4), false).variant < 0);      // one k step with 512 tiles per launch: unmeasured (smallest measured 1792), the model alone would serve it
-  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 128, 1), false).variant < 0);      // 128 tiles: fill
-  CHECK(k4_wgmma_pick(lib_launch(256, 4096, 4096, 14), false).variant == 0 && k4_wgmma_pick(lib_launch(4096, 256, 4096, 14), false).variant == 0);  // R4: +12-14 % (m or n-part 256)
-  CHECK(k4_wgmma_pick(lib_launch(128, 4096, 4096, 14), false).variant < 0 && k4_wgmma_pick(lib_launch(4096, 128, 4096, 14), false).variant < 0);  // R4: m = 128 ties (1.000): outside the envelope
-  CHECK(k4_wgmma_pick(lib_launch(192, 4096, 4096, 14), false).variant < 0);     // between the tie and the smallest winner: unmeasured
+  CHECK(k4_wgmma_pick(lib_launch(512, 512, 512, 14), false, IMD_TABLE_SM90).variant < 0);       // small: mma.sync (R3: 1.03, inside the margin)
+  CHECK(k4_wgmma_pick(lib_launch(512, 512, 512, 14), true, IMD_TABLE_SM90).variant == 0);       // forced: served
+  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 512, 14), false, IMD_TABLE_SM90).variant == 0);    // short K: R3 measured +22 % (the old floor declined it)
+  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 1024, 14), false, IMD_TABLE_SM90).variant == 0);
+  CHECK(k4_wgmma_pick(lib_launch(1024, 1024, 4096, 1), false, IMD_TABLE_SM90).variant < 0);     // 32 tiles of 132 SMs: below the fill prior
+  CHECK(k4_wgmma_pick(lib_launch(1024, 1024, 4096, 14), false, IMD_TABLE_SM90).variant == 0);   // 448 tiles
+  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 2048, 14), false, IMD_TABLE_SM90).variant == 0);
+  CHECK(k4_wgmma_pick(lib_launch(8192, 8192, 8192, 1), false, IMD_TABLE_SM90).variant == 0);
+  CHECK(k4_wgmma_pick(lib_launch(16, 16, 16, 1), false, IMD_TABLE_SM90).variant < 0);           // tiny: never by default
+  CHECK(k4_wgmma_pick(lib_launch(1, 16, 16, 1), false, IMD_TABLE_SM90).variant < 0);
+  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 16, 14), false, IMD_TABLE_SM90).variant < 0);      // a K chunk below 128: outside the measured envelope (R4 smallest K chunk 128)
+  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 64, 14), false, IMD_TABLE_SM90).variant < 0);
+  CHECK(k4_wgmma_pick(lib_launch(4096, 4096, 128, 14), false, IMD_TABLE_SM90).variant == 0 && k4_wgmma_pick(lib_launch(4096, 4096, 256, 14), false, IMD_TABLE_SM90).variant == 0);  // R4: k = 128 +10 %
+  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 128, 14), false, IMD_TABLE_SM90).variant == 0);    // R4: +8.6 / 9.0 %
+  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 128, 4), false, IMD_TABLE_SM90).variant < 0);      // one k step with 512 tiles per launch: unmeasured (smallest measured 1792), the model alone would serve it
+  CHECK(k4_wgmma_pick(lib_launch(2048, 2048, 128, 1), false, IMD_TABLE_SM90).variant < 0);      // 128 tiles: fill
+  CHECK(k4_wgmma_pick(lib_launch(256, 4096, 4096, 14), false, IMD_TABLE_SM90).variant == 0 && k4_wgmma_pick(lib_launch(4096, 256, 4096, 14), false, IMD_TABLE_SM90).variant == 0);  // R4: +12-14 % (m or n-part 256)
+  CHECK(k4_wgmma_pick(lib_launch(128, 4096, 4096, 14), false, IMD_TABLE_SM90).variant < 0 && k4_wgmma_pick(lib_launch(4096, 128, 4096, 14), false, IMD_TABLE_SM90).variant < 0);  // R4: m = 128 ties (1.000): outside the envelope
+  CHECK(k4_wgmma_pick(lib_launch(192, 4096, 4096, 14), false, IMD_TABLE_SM90).variant < 0);     // between the tie and the smallest winner: unmeasured
   // the device-class row: the sm_89 row has no rule (and no backend): nothing by default, force still serves a legal launch (the host gate
   // never reaches this on such a device; this is the table's own behaviour)
   CHECK(!kK4WgmmaProfit[IMD_TABLE_SM89].enabled && kK4WgmmaProfit[IMD_TABLE_SM90].enabled);
@@ -180,7 +184,7 @@ int main() {
     bool all = true;
     for (int z = 14; z > 0; z -= r.g) {
       const K4WgmmaLaunch L = lib_launch(r.m, (r.n + 15) / 16 * 16, (r.k + 15) / 16 * 16, z < r.g ? z : r.g);  // n-hat, k-hat as the plan pads them
-      const bool s = use_pick ? k4_wgmma_pick(L, false).variant >= 0 : k4_wgmma_estimate(L, P).serve;
+      const bool s = use_pick ? k4_wgmma_pick(L, false, IMD_TABLE_SM90).variant >= 0 : k4_wgmma_estimate(L, P).serve;
       all = all && s;
     }
     return all;
@@ -205,14 +209,14 @@ int main() {
       for (const char* g : stay) if (!std::strcmp(r.name, g)) CHECK(!call_served(r, kK4WgmmaProfit[IMD_TABLE_SM90], true) && std::fmin(r.h100, r.h200) < 1.04);
     }
     // sq1024 g=3 is served in part (three launches of 3 moduli = 96 tiles; the tail of 2 = 64 tiles is below the fill prior): R4's default run 1.034 / 1.044
-    CHECK(k4_wgmma_pick(lib_launch(1024, 1024, 1024, 3), false).variant == 0 && k4_wgmma_pick(lib_launch(1024, 1024, 1024, 2), false).variant < 0);
+    CHECK(k4_wgmma_pick(lib_launch(1024, 1024, 1024, 3), false, IMD_TABLE_SM90).variant == 0 && k4_wgmma_pick(lib_launch(1024, 1024, 1024, 2), false, IMD_TABLE_SM90).variant < 0);
   }
   {  // the one loser: 1024^3 with one modulus per launch, forced 0.928 / 0.930: declined, and the model predicts a loss (not merely a small gain)
     const K4WgmmaLaunch L = lib_launch(1024, 1024, 1024, 1);
     const K4WgmmaEstimate e = k4_wgmma_estimate(L, kK4WgmmaProfit[IMD_TABLE_SM90]);
     CHECK(!e.serve && !e.fill_ok && e.delta_us > 0);
-    CHECK(k4_wgmma_pick(L, false).variant < 0 && std::strcmp(k4_wgmma_pick(L, false).why, "below the profitability rule (fill)") == 0);
-    CHECK(k4_wgmma_pick(L, true).variant == 0);                                // forced is still served (that is what the duel measured)
+    CHECK(k4_wgmma_pick(L, false, IMD_TABLE_SM90).variant < 0 && std::strcmp(k4_wgmma_pick(L, false, IMD_TABLE_SM90).why, "below the profitability rule (fill)") == 0);
+    CHECK(k4_wgmma_pick(L, true, IMD_TABLE_SM90).variant == 0);                                // forced is still served (that is what the duel measured)
     K4WgmmaProfit nofill = kK4WgmmaProfit[IMD_TABLE_SM90];
     nofill.min_fill = 0;                                                       // without the fill prior the fitted model alone still declines it
     CHECK(!k4_wgmma_estimate(L, nofill).serve && k4_wgmma_estimate(L, nofill).delta_us > 0);
@@ -278,28 +282,28 @@ int main() {
   for (int64_t zc : {1, 2, 4, 14, 56})
     for (int64_t m : {128, 640, 1024, 2048, 4096})
       for (int64_t kc : {128, 256, 512, 1024, 4096}) {
-        const bool s = k4_wgmma_pick(lib_launch(m, 2048, kc, zc), false).variant >= 0;
+        const bool s = k4_wgmma_pick(lib_launch(m, 2048, kc, zc), false, IMD_TABLE_SM90).variant >= 0;
         if (s) {
-          CHECK(k4_wgmma_pick(lib_launch(m, 2048, kc * 2, zc), false).variant >= 0);
-          CHECK(k4_wgmma_pick(lib_launch(m, 2048, kc, zc * 2), false).variant >= 0);
-          CHECK(k4_wgmma_pick(lib_launch(m * 2, 2048, kc, zc), false).variant >= 0);
+          CHECK(k4_wgmma_pick(lib_launch(m, 2048, kc * 2, zc), false, IMD_TABLE_SM90).variant >= 0);
+          CHECK(k4_wgmma_pick(lib_launch(m, 2048, kc, zc * 2), false, IMD_TABLE_SM90).variant >= 0);
+          CHECK(k4_wgmma_pick(lib_launch(m * 2, 2048, kc, zc), false, IMD_TABLE_SM90).variant >= 0);
         }
       }
   // sms: the rule reads the plan's SM count (an H100 PCIe has 114); unknown (0) means 132
   CHECK(k4_wgmma_estimate(lib_launch(2048, 2048, 2048, 1, 0, 0), kK4WgmmaProfit[IMD_TABLE_SM90]).delta_us == k4_wgmma_estimate(lib_launch(2048, 2048, 2048, 1, 0, 132), kK4WgmmaProfit[IMD_TABLE_SM90]).delta_us);
   // ---- edge shapes: legal and forced
-  CHECK(k4_wgmma_pick(lib_launch(1, 16, 16, 1), true).variant == 0);            // one row, one 16-wide chunk: TMA zero-fills the tile
-  CHECK(k4_wgmma_pick(lib_launch(129, 272, 1040, 3, 1040), true).variant == 0); // m, n not multiples of the tile, k not a multiple of 128
-  CHECK(k4_wgmma_pick(lib_launch(4097, 4112, 4112, 14), true).variant == 0);
+  CHECK(k4_wgmma_pick(lib_launch(1, 16, 16, 1), true, IMD_TABLE_SM90).variant == 0);            // one row, one 16-wide chunk: TMA zero-fills the tile
+  CHECK(k4_wgmma_pick(lib_launch(129, 272, 1040, 3, 1040), true, IMD_TABLE_SM90).variant == 0); // m, n not multiples of the tile, k not a multiple of 128
+  CHECK(k4_wgmma_pick(lib_launch(4097, 4112, 4112, 14), true, IMD_TABLE_SM90).variant == 0);
   {  // the library chunk K_c' = 131008 inside a longer row (odd chunk starts at phase 64 mod 128): legal, a 16-byte aligned base
     K4WgmmaLaunch L = lib_launch(4096, 4096, 131008, 14, 262016);
     L.a += 131008, L.b += 131008;
-    CHECK(k4_wgmma_pick(L, false).variant == 0);
+    CHECK(k4_wgmma_pick(L, false, IMD_TABLE_SM90).variant == 0);
   }
   // ---- illegal launches are never served, forced or not
   const auto never = [&](K4WgmmaLaunch L, const char* what) {
     for (bool force : {false, true}) {
-      const K4WgmmaPick p = k4_wgmma_pick(L, force);
+      const K4WgmmaPick p = k4_wgmma_pick(L, force, IMD_TABLE_SM90);
       if (p.variant >= 0) std::printf("served an illegal launch: %s\n", what);
       CHECK(p.variant < 0 && p.why[0] != '\0');
     }
@@ -316,7 +320,8 @@ int main() {
   never(lib_launch(int64_t{1} << 31, 4096, 4096, 1), "m beyond int32");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.k_hat = 4088; return L; }(), "k_hat 8 mod 16 and shorter than kc");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_a -= 16; return L; }(), "overlapping A planes");
-  never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_b = 4096ll * 4096 - 16; return L; }(), "overlapping B planes (a packed operand)");
+  never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_b = 4096ll * 4096 - 16; return L; }(), "overlapping B planes, not whole rows");
+  never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_b = 4080ll * 4096; return L; }(), "B planes 16 rows short: columns of the GEMM, not padding");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.batch_a += 8; return L; }(), "A batch stride 8 mod 16");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.k_hat = int64_t{1} << 40; L.batch_a = L.m * L.k_hat; L.batch_b = L.n_hat * L.k_hat; return L; }(), "TMA stride limit");
   never([] { auto L = lib_launch(4096, 4096, 4096, 14); L.plane_w = 4096ll * 4096 - 16; return L; }(), "W planes overlap");
@@ -326,10 +331,44 @@ int main() {
     never(L, "tile count beyond int32");
   }
 
+  // ---- a packed B with r rows a plane (DESIGN §6b.4): served like the padded operand, with a descriptor that ends at the plane
+  for (int64_t r = 4081; r <= 4096; ++r) {
+    K4WgmmaLaunch L = lib_launch(4096, 4096, 4096, 14);
+    L.batch_b = r * L.k_hat;
+    CHECK(k4_wgmma_pick(L, false, IMD_TABLE_SM90).variant == 0 && k4_wgmma_rows_b(L) == r);
+  }
+  // Every launch of a pack read as B, for all r and several splits, from the buffer's point of view: the descriptor's planes do not
+  // overlap, it holds every real column, and no address is outside the N planes and the pack's tail of (n_hat - r) rows.
+  for (int64_t r = 1; r <= 70; ++r)
+    for (int64_t per : {16, 32, 48, 65536})        // columns of one launch (K4Grid::n_per_launch)
+      for (int64_t max_batch : {1, 3, 65535})
+        for (int64_t chunk : {16, 32, 131008}) {
+          constexpr int64_t kN = 5, kB = 2, kK = 48, kM = 7;
+          const int64_t n_hat = (r + 15) / 16 * 16, plane = r * kK, end = kN * kB * plane + (n_hat - r) * kK, base = 0x7f0100000000ll;
+          std::vector<int> col(size_t(r), 0);      // real columns served, each once per plane and K chunk
+          K4Grid G{n_hat, kK, kB, chunk, max_batch, per};
+          bool ok = true;
+          k4_for_each_launch(G, int(kN), [&](const K4Launch& l) {
+            K4WgmmaLaunch L = lib_launch(kM, n_hat, l.kc, l.zc, kK);
+            L.nc = l.nc, L.batch_b = plane;
+            const int64_t off = l.z0 * plane + l.j0 * kK + l.k0, rows = k4_wgmma_rows_b(L);
+            L.b = uintptr_t(base + off);
+            ok = ok && k4_wgmma_pick(L, true, IMD_TABLE_SM90).variant == 0 && rows >= 1 && rows <= l.nc && rows * kK <= L.batch_b;
+            ok = ok && off + (l.zc - 1) * plane + (rows - 1) * kK + l.kc <= end;
+            for (int64_t c = l.j0; c < l.j0 + l.nc && c < r; ++c) {
+              ok = ok && c - l.j0 < rows;          // a real column is never one the TMA unit fills with zeros
+              col[size_t(c)] += int(l.zc);
+            }
+          });
+          const int64_t chunks = (kK + chunk - 1) / chunk;
+          for (int64_t c = 0; c < r; ++c) ok = ok && col[size_t(c)] == kN * kB * chunks;
+          CHECK(ok);
+        }
+
   // ---- property: whatever a random launch is, a served one satisfies every requirement the encoders have (a re-statement, independent of
   // the code under test: 16-byte alignment of the three bases, strides multiples of 16 below 2^40, extents within int32)
   std::mt19937_64 rng(22);
-  int served = 0, declined = 0;
+  int served = 0, declined = 0, padded = 0, packed = 0;
   for (int it = 0; it < 200000; ++it) {
     K4WgmmaLaunch L{};
     const int64_t kinds[] = {1, 16, 48, 64, 128, 130, 256, 1000, 1024, 4096, 8192, 131008};
@@ -341,13 +380,14 @@ int main() {
     L.n_hat = L.nc + (rng() % 3 == 0 ? 16 * int64_t(rng() % 5) : 0);
     L.batch_a = L.m * L.k_hat + (rng() % 8 == 0 ? int64_t(rng() % 64) - 32 : 0);
     L.batch_b = L.n_hat * L.k_hat + (rng() % 8 == 0 ? int64_t(rng() % 64) - 32 : 0);
+    if (rng() % 4 == 0) L.batch_b = (L.n_hat - int64_t(rng() % 20)) * L.k_hat;  // a packed B: fewer than 16 rows missing is padding
     L.plane_w = L.m * L.n_hat + (rng() % 8 == 0 ? int64_t(rng() % 48) - 16 : 0);
     L.a = 0x7f0000000000ull + 16 * (rng() % 100) + (rng() % 8 == 0 ? rng() % 16 : 0);
     L.b = 0x7f0100000000ull + 16 * (rng() % 100) + (rng() % 8 == 0 ? rng() % 16 : 0);
     L.w = 0x7f0200000000ull + 16 * (rng() % 100) + (rng() % 8 == 0 ? rng() % 16 : 0);
     L.sms = 114 + int(rng() % 40);
     const bool force = rng() % 2 != 0;
-    const K4WgmmaPick p = k4_wgmma_pick(L, force);
+    const K4WgmmaPick p = k4_wgmma_pick(L, force, IMD_TABLE_SM90);
     if (p.variant < 0) {
       ++declined;
       continue;
@@ -358,7 +398,11 @@ int main() {
     CHECK(L.k_hat < (int64_t{1} << 40) && L.batch_a < (int64_t{1} << 40) && L.batch_b < (int64_t{1} << 40));
     CHECK(L.m >= 1 && L.nc >= 1 && L.kc >= 1 && L.zc >= 1 && L.zc <= 65535 && L.m <= INT32_MAX && L.nc <= INT32_MAX && L.kc <= INT32_MAX);
     CHECK(L.nc % 16 == 0 && L.kc % 16 == 0 && L.kc <= L.k_hat);
-    CHECK(L.batch_a >= L.m * L.k_hat && L.batch_b >= L.n_hat * L.k_hat && L.plane_w >= L.m * L.n_hat);
+    CHECK(L.batch_a >= L.m * L.k_hat && L.plane_w >= L.m * L.n_hat);
+    const int64_t rows = k4_wgmma_rows_b(L);  // the B descriptor: whole planes, and only padding columns left out
+    CHECK(rows >= 1 && rows <= L.nc && rows * L.k_hat <= L.batch_b);
+    CHECK(L.batch_b >= L.n_hat * L.k_hat ? rows == L.nc : L.batch_b % L.k_hat == 0 && L.batch_b / L.k_hat > L.n_hat - 16);
+    padded += L.batch_b >= L.n_hat * L.k_hat, packed += L.batch_b < L.n_hat * L.k_hat;
     CHECK(p.swizzle == 1 || p.swizzle == 8);
     CHECK(p.raster == kRasterHeuristic || p.raster == kRasterAlongN);
     if (!force) {  // the rule restated independently of the header (integers where it can): tiles, k steps, fill, time estimate
@@ -368,11 +412,11 @@ int main() {
       CHECK(L.m >= 256 && L.nc >= 256 && L.kc >= 128 && (kt > 1 || tiles >= 8.0 * L.sms));
     }
     // determinism and monotonicity in `force`: forcing never serves less
-    CHECK(k4_wgmma_pick(L, true).variant >= 0);
-    const K4WgmmaPick q = k4_wgmma_pick(L, force);
+    CHECK(k4_wgmma_pick(L, true, IMD_TABLE_SM90).variant >= 0);
+    const K4WgmmaPick q = k4_wgmma_pick(L, force, IMD_TABLE_SM90);
     CHECK(q.variant == p.variant && q.swizzle == p.swizzle && q.raster == p.raster);
   }
-  CHECK(served > 1000 && declined > 1000);  // the generator reaches both sides
+  CHECK(served > 1000 && declined > 1000 && padded > 1000 && packed > 1000);  // the generator reaches both sides
   std::printf("k4_wgmma_select: %d checks, %d failed (%d launches served, %d declined in the random sweep)\n", g_checks, g_fail, served, declined);
   return g_fail == 0 ? 0 : 1;
 }

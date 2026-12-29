@@ -199,8 +199,8 @@ inline KAffine k_affine_of(const VecDesc& vd, int x) {
 // K1 (the row-scaling kernel) reads a row twice; the second pass hits L2 only while the rows in flight fit there. Two byte budgets
 // decide how many rows it keeps in flight: the grid cap of a two-pass kernel (about 40 MiB of the RTX 4090's 72 MiB L2: 5/9) and
 // the budget of the long-row variants (64 MiB: 8/9, "the L2 less what the rest of the GPU keeps there"). They were constants;
-// they are now these fractions of the device's L2, which gives exactly the old values on the 4090 and 44.4 / 27.8 MiB (H100 and H200, 50 MiB: one GH100 die; R1 records
-// the value the driver reports) and 113.8 / 71.1 MiB (RTX PRO 6000, 128 MiB). l2_bytes <= 0: the reference 72 MiB.
+// they are now these fractions of the device's L2, which gives exactly the old values on the 4090 and 44.4 / 27.8 MiB (H100, 50 MiB), 53.3 / 33.3 MiB
+// (H200, 60 MiB; both as the driver reports them) and 113.8 / 71.1 MiB (RTX PRO 6000, 128 MiB). l2_bytes <= 0: the reference 72 MiB.
 constexpr int64_t kReferenceL2Bytes = int64_t{72} << 20;
 inline double k1_l2_budget_bytes(int64_t l2_bytes) {
   return static_cast<double>(l2_bytes > 0 ? l2_bytes : kReferenceL2Bytes) * 8.0 / 9.0;
@@ -300,16 +300,19 @@ inline KlLaunch kl_launch(bool along_rows, int32_t lg_rows, int64_t k_hat, int64
 // depend on it. `table`: an IMD_TABLE_* (out of range: neither rule's class); `sms` <= 0: the
 // reference kK4ReferenceSms. KL's grid is 1-D (each block loops over the group's moduli), so the
 // tile count of kl_launch is its block count.
-constexpr bool kKlStridedTable[IMD_TABLE_COUNT] = {
+constexpr bool kKlStridedTable[] = {
     false,  // IMD_TABLE_SM89: RTX 4090 (and sm_120)
     true,   // IMD_TABLE_SM90: H100, H200
 };
 constexpr int64_t kKlStridedNcMin = 64;  // H200 evidence at nc 64 and 98; H100 thresholds pending
-constexpr bool kKlStarvedTable[IMD_TABLE_COUNT] = {
+constexpr bool kKlStarvedTable[] = {
     true,  // IMD_TABLE_SM89: RTX 4090 (and sm_120, no evidence of its own)
     true,  // IMD_TABLE_SM90: H100, H200
 };
 constexpr int64_t kKlStarvedNcMin = 4;  // smallest measured nc (4090: +3% at nc 4)
+// Issue 109: sized by their initialisers, one row per table set (a missing row fails here instead of reading as false)
+static_assert(sizeof kKlStridedTable / sizeof kKlStridedTable[0] == IMD_TABLE_COUNT, "kKlStridedTable needs one row per IMD_TABLE_*");
+static_assert(sizeof kKlStarvedTable / sizeof kKlStarvedTable[0] == IMD_TABLE_COUNT, "kKlStarvedTable needs one row per IMD_TABLE_*");
 inline bool kl_strided_rule(int32_t table) {
   return table >= 0 && table < IMD_TABLE_COUNT && kKlStridedTable[table];
 }
@@ -377,6 +380,15 @@ inline K5Launch k5_launch(bool batch_fast, int64_t b, int64_t m, int64_t n, int 
   L.work = b * m * ((n + e - 1) / e);
   L.grid = launch_blocks(L.work);
   return L;
+}
+// Whether the k5fin kernels (contract.cu k5f_crt_n, k5f_crt_bfast), which index in uint32, can run launch L; else the 64-bit
+// kernels do. Every item index plus one grid stride, every extent, and b m stay below 2^32, and so do n and b rounded up to
+// the elements of a thread or a tile (at most kK5TileElems): that sum would wrap to 0 groups, and C would stay unwritten.
+constexpr int64_t kK5TileElems = 1024;
+inline bool k5_index32_ok(const K5Launch& L, int64_t b, int64_t m, int64_t n) {
+  const int64_t lim = int64_t{1} << 32, stride = L.grid * kLaunchThreads;
+  return L.work > 0 && L.work + stride < lim && b >= 1 && m >= 1 && n >= 1 && b + kK5TileElems <= lim && n + kK5TileElems <= lim &&
+         m < lim && b * m < lim;
 }
 
 // Kernel launches of one imd_contract with alpha != 0 (DESIGN §4, §6a kernel_launches):

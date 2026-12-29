@@ -1,4 +1,4 @@
-# immerdink — design (v1.22)
+# immerdink — design (v1.30)
 
 This is the single source of truth for *what* v1 computes and *how*.
 - TLA+ specs in `spec/` check the claims marked **[spec: X]** (see `spec/README.md`).
@@ -106,11 +106,13 @@ v1.21 (§6i, issue #75, docs/NOTES-HWGEMM.md) specifies a hardware-GEMM mode, `I
 stage: per-operand in-place or packed operand access, optional k-slabs, the `store_out` epilogue, its accuracy and
 reproducibility contract, and the planning-API reporting ehrenfest needs (footprint, predicted time and FLOPs,
 error bound). Spec: `HwGemmPipeline` (new) and `IndexMap` (HWGEMM dispatch, in-place addressing, sizing, limits).
-Not implemented yet: no library, API or layout change until §6i's gates pass. Changed text is marked **[v1.21]**.
+Implemented since host API 15 (§6i.5). Changed text is marked **[v1.21]**.
 
-v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is implemented too (host API 25), marked **[v1.25]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 by the time tables made by users.)
+v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand without its FP64 data is implemented, marked **[v1.24]**. Packing an operand in pieces is implemented too (host API 25), marked **[v1.25]**. (v1.21 is used by the native FP64 branch, v1.22 by the H100 / H200 time model, v1.23 was planned for the time tables made by users, now v1.28.)
 
 v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the host query (host API 26) and the call are implemented: K6P, then K6 for the rows it can decide, then K6X for the rest. The Python front end is not yet. Marked **[v1.26]**.
+
+v1.27 (§6c.11, issue 109, host API 29) adds a predicted time table for the B200. v1.28 (§6c.12 and §6c.14, issue 23, host API 30) adds time tables made by users, and a lower bound on every predicted call time: the call's bytes at the card's peak memory rate. Marked **[v1.27]** and **[host API 30]**. Host API 31 adds the rate of K6S, `imd_contract_to_pack`'s kernel for N ≤ 6 (§6c.13, §6j "Small N").
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -417,28 +419,32 @@ N = 13; the product A/B is in the v1.14 changelog entry.
     128²·K_c ≤ 2³¹−1`, which bounds every partial sum.
   - K_c must **not** be sized from data: a final sum that fits is not enough under
     `.satfinite` **[spec: OzakiCRT neg_order]**.
+- **What a byte of W is [v1.30].** Not the residue of the sum v, but `W = v·J_l⁻¹ mod p_l` in [0, p_l), with
+  `J_l = 2³² mod p_l`, and `J = 1` for p = 256. The factor makes the reduction cheaper (below) and costs nothing
+  later: every reader of W multiplies the byte by a constant anyway, and the constants contain `J_l` (§3.6, §6j).
 - The epilogue stores u8:
-  - `c = 0`: `W ← acc mod p_l`;
-  - `c > 0`: `W ← (W + acc) mod p_l`.
-- Here `mod` is the **non-negative residue in [0, p_l)**. It must be exact over the
-  reachable input `v ∈ [−K_c'·128², (p_l−1) + K_c'·128²]`.
+  - `c = 0`: v = acc;
+  - `c > 0`: v = acc + J_l·W, because the old byte already has the factor `J_l⁻¹`.
+- It must be exact over the reachable input `v ∈ [−K_c'·128², (p_l−1)·J_l + K_c'·128²]`.
   - Per-modulus exact ranges are in `params_out.json`.
-  - **[v1.13]** For p = 256 the range is `[−2129666048, 2146435327]` (−128·127·K_c' and
+  - **[v1.13]** For p = 256, the widest one, the range is `[−2129666048, 2146435327]` (−128·127·K_c' and
     128²·K_c' + 255); it fits int32 **[cert: cert_kc]** **[spec: apalache Epilogue]**. With
     the old 131056 the maximum was 2147221759.
-- **Realization [cert: cert_barrett; proof: PROOFS R5 `barrett_epilogue`, `barrett_epilogue_v113`]:**
+- **Realization, "pair Montgomery" [cert: cert_pair_epilogue; proof: PROOFS R8; every reachable v:
+  tests/test_mod_exhaustive.cpp]:** all arithmetic mod 2³²,
   - p = 256: `v & 255`;
-  - otherwise: `n = v + bias` (u32, `bias = p·⌈2³¹/p⌉`), `q = umulhi64(⌈2⁶⁴/p⌉, n)`,
-    `v mod p = n − p·q`.
-  - A 32×32 Granlund–Montgomery multiply is **insufficient** for 7 of the moduli.
+  - otherwise: `f = v·g + β` with `g = −p⁻¹ mod 2³²` and `β = B/p`, B a multiple of p;
+    `t = (f ≫ 16) − (256 − p)(f ≫ 24)`; `W = t ≫ 8`.
+  - `t` fits 16 bits, so two values share its multiply: four sums take 6 low multiplies and 5 byte permutes. The
+    Barrett reduction it replaced took 3 multiplies per value, two of them high or wide.
   - The CUTLASS `rem.s32` plus saturating u8 store would silently clamp negative
     remainders to 0. That is wrong.
-- Result: `W_l ≡ (A'B')_īj̄ (mod p_l)`. **[spec: OzakiCRT WCongruent, CRTExact, neg_carry]**
+- Result: `J_l·W_l ≡ (A'B')_īj̄ (mod p_l)`. **[spec: OzakiCRT WCongruent, CRTExact, neg_carry]**
 
 ### 3.6 CRT reconstruction (exact, multi-word) — **[deviation from D10 as first stated]**
 ```
 x ← 0                                        (unsigned L_w-bit word: L32 little-endian u32 limbs)
-for l = 1..N:  y ← (q_l·W_l) mod p_l         (q_l·W_l < 2¹⁶; the 32-bit magic umulhi(·, ⌈2³²/p⌉), mod_p_small32)
+for l = 1..N:  y ← (q'_l·W_l) mod p_l        (q'_l = q_l·J_l mod p_l, §3.5; q'_l·W_l < 2¹⁶; the 32-bit magic umulhi(·, ⌈2³²/p⌉), mod_p_small32)
                x ← x + M_l·y                 (one fused carry chain: t = x_k + M_l,k·y + carry in u64)
                if x ≥ P: x ← x − P           (invariant x < P; peak < 2P ≤ 2^{L_w})
 z ← (x ≤ H) ? x : x − P                      (z ∈ [H+1−P, H] = [−P/2, P/2−1])
@@ -839,7 +845,7 @@ v1.2 keeps the one-launch K1.
 **Per-batch modulus in K4.**
 - One batched launch covers several moduli. A plain `VisitorScalarBroadcast` cannot
   express `slot = z div b`, because that is not linear in z.
-- The epilogue therefore reads `p` and the Barrett constants from a `__constant__` table
+- The epilogue therefore reads `p` and the reduction's constants from a `__constant__` table
   indexed by `g0 + (z0 + z) / b` (z: the tile's batch in the launch, z0: the launch's first
   batch), once per tile.
 - That table is at most 20 entries and needs no workspace.
@@ -888,7 +894,8 @@ Properties checked by **[spec: Pipeline]**:
   multiple of every tile width and of 16), so the launches do not depend on the
   configuration; a launch of a 64- or 128-wide configuration has more than 65535 N tiles
   only when n̂ > 65535·256, which the persistent kernel handles (it has no grid limit).
-- `m, n̂ ≤ 2³¹−1` (`GemmCoord` is int), and the per-launch K is ≤ K_c'.
+- `m ≤ 2³¹−128`: `K4Gemm` holds a launch's extents in ints and rounds m up to its 128-row tile. n̂ is
+  split (above), so it has no such limit; the per-launch K is ≤ K_c'.
 - `lda = ldb = k̂` and `ldc = n̂`. The batch strides are int64, so k̂ itself may exceed 2³¹.
 
 **GEMM configuration [CUT]:**
@@ -902,7 +909,7 @@ Properties checked by **[spec: Pipeline]**:
 - Persistent CTAs (grid = SMs × occupancy) over the launch's tiles in swizzle-8 order;
   each CTA issues the next tile's cp.async prologue before the current tile's epilogue.
 - Epilogue in registers: each thread reduces its accumulators with §3.5's exact reduction
-  (chunk 0: `acc mod p`; later chunks: `(W + acc) mod p` with the old W bytes loaded and
+  (chunk 0: v = acc; later chunks: v = acc + J·W with the old W bytes loaded and
   shuffled to the accumulator layout), packs u8, and a 4×4 word transpose within each lane
   quad gives each thread 16 consecutive bytes of a row (one 128-bit store). No shared
   memory, no barriers. (Until A2: CUTLASS `GemmUniversal` with an `Sm80EVT` epilogue —
@@ -1600,7 +1607,7 @@ this precedence order; the first failing check wins:
 | 2 | repeated label in C | NOT_SUPPORTED |
 | 3 | label only in C with extent > 1 | NOT_SUPPORTED |
 | 4 | non-empty C fails the **sorted-\|stride\| rule**: over C's modes with extent > 1, sorted by \|stride\|, each \|s₍t₎\| > Σ_{u<t} \|s₍u₎\|(e₍u₎−1) (sufficient for injectivity) | INVALID_VALUE |
-| 5 | overflow: extent products or spans exceed int64; workspace total exceeds uint64; in EMULATE mode with a non-empty output and k ≥ 2, m or n̂ > 2³¹−1 (CUTLASS limit; not applied to DIRECT, K-empty or k = 0) | INVALID_VALUE |
+| 5 | overflow: extent products or spans exceed int64; workspace total exceeds uint64; in EMULATE mode with a non-empty output and k ≥ 2, m > 2³¹−128 (one K4 launch holds all of m in an int; n̂ is split into launches and has no such limit; not applied to DIRECT, K-empty or k = 0) | INVALID_VALUE |
 | 6 | C ∩ A or C ∩ B: byte intervals of the non-empty tensors, checked even when A or B is not read (α = 0 or k = 0); workspace ∩ A, B or C, using the bytes actually used, `[ws, ws + workspace_size)`. Conservative: interleaved but disjoint tensors are rejected (an exact lattice test is a possible later refinement) | ALIASING (execute time) |
 | 7 | A, B or C not 8-byte aligned; workspace not 256-byte aligned | MISALIGNED (execute time) |
 
@@ -1970,9 +1977,10 @@ there is no budget option (BENCHMARKS "Residue-group size g" gives the speed sid
 - `imd_lowering_t` is versioned by `struct_size`: an older caller's smaller struct gets the
   fields it knows; a newer caller's larger struct keeps its unknown trailing fields
   untouched. Callers check `imd_host_api_version() >= ` the version they need.
-- `imd_tensor_t` and `imd_options_t` are §6's; `imd_options_t` has no size field (v1.2 grew
-  it; a further change would need a rebuild, as v1.2 did). That is why stage 2 (§4b) adds
-  no option: its K alignment is a function of k.
+- `imd_tensor_t` and `imd_options_t` are §6's. `imd_options_t` had no size field when stage 2
+  (§4b) was designed, which is why that adds no option: its K alignment is a function of k. Since
+  host API 16 it starts with `struct_size` (§6i.5). That was the one change of an existing layout;
+  later options are appended.
 - **Integration contract [stage 2].** Callers size workspaces and packs only through
   libimmerdink_host (never by mirroring §4a). Pack bytes carry no format header: a caller
   that **persists pack bytes** (across processes or library versions) must persist
@@ -2205,7 +2213,10 @@ pack_bytes = Σ align₂₅₆(region) in this order;  0 if b·r·k = 0
   block, or the tail after the last block. Those rows only feed W columns ≥ n, which K5
   never reads (§4 Padding; Pipeline "B padding rows: nothing"), are finite int8 (no
   saturation: K_c' counts every position) and initialized, and the tail keeps the last
-  block in bounds **[spec: NoOOBRead; neg_notail, neg_brole]**. Padding rows to ⌈r⌉₁₆
+  block in bounds **[spec: NoOOBRead; neg_notail, neg_brole]**. The Hopper K4 reads fewer: its
+  TMA descriptor has min(nc, r) rows for a launch of nc columns, and the unit supplies zeros for the
+  padding rows beyond them (docs/NOTES-22.md; a later part of a column split has nc < r and reads as
+  the mma.sync K4 does), so W's padding columns may differ from the mma.sync K4's, and nothing else does. Padding rows to ⌈r⌉₁₆
   instead would cost up to 16× for batch-heavy operands with few rows (r = 1); the tail
   costs at most 15·k̂ bytes once.
 - **Residue groups and parts**: group G = planes [g₀, g₀ + |G|) is the contiguous slice at
@@ -3369,8 +3380,8 @@ predicted 24 % low; refit on the v1.8 data: K5 phase median on ≥ 1 ms calls 8.
     |---|---|---|
     | `dram.stream_bytes_per_s` | 9.0e11 | the copy pattern of the memory-bandwidth sweep (`bench/membw`, read + write, 68 launch shapes): 899 GB/s median, 907 best; K5's large records 0.90 to 0.92 TB/s |
     | `dram.gather_ratio` | 1.34 | ncu on §6c.13's Byte case: KL at 88.6 % of peak on the unit-stride reader, 66 % on the gathered one, same bytes |
-    The H100 / H200 class (§6c.11) prices its KL with its own model and has no floor; the
-    other tables have no keys.
+    The H100 / H200 class (§6c.11) prices its KL with its own model, without this floor. The H200 table has the stream
+    rate (3.886e12), which acts on K5; the other tables have no keys.
   - *Effect on the 4090* (REPEAT, default plans; untracked calibration records of the shipped
     fit and its hold-out, scored with and without the keys; |error| median / p90 / max):
     | Set | Phase | Without | With |
@@ -3624,7 +3635,8 @@ candidate by appended fields (`struct_size`, `candidate_size`), not by changing 
   `imd_perf_predict` through `host.py` (no feature formula in Python). Per class, θ minimizes
   the relative error `Σ ((θ·x − t)/t)²` over that class's measured phases, subject to θ ≥ 0
   (exact NNLS by enumerating the active sets of ≤ 5 parameters); for K4, a scan over the DRAM
-  rate (bandwidths 0.1–2 TB/s, or none): the round model is fitted on the phases the DRAM term
+  rate (bandwidths 0.1 TB/s to max(2 TB/s, the card's peak DRAM bandwidth), or none; **[v1.28]** the grid ended at
+  2 TB/s on every card, which priced an H100's streaming GEMMs at 2.5 TB/s 1.3x): the round model is fitted on the phases the DRAM term
   does not explain, and the rate with the smallest relative error of the max wins; around it a
   scan of the effective L2 (0–1 × the recorded L2 size) keeps the fraction with the smallest K4
   error. Features are computed under a seed calibration of the measured device (the records'
@@ -4815,7 +4827,8 @@ products, there with the `wgmma` instructions). With the 4090 table a planner ca
 contiguous run is encoded up to three times faster than a split one. This section adds the terms that show it.
 
 **The calibration decides.** Five optional parameters form the class `sm90` (`IMD_PERF_CLASS_SM90` = 15). A calibration
-that has them is predicted with the H100 / H200 kernel rules and the formulas below. A calibration without them predicts
+that has them with `wave_k` > 0 is predicted with the H100 / H200 kernel rules and the formulas below; with `wave` =
+`wave_k` = 0 only its encode is (host API 29, "The predicted B200 table" below). A calibration without them predicts
 exactly what it did before, bit for bit. The class is not counted in `IMD_PERF_CLASS_COUNT`; 12 and 13 are
 the hardware GEMM mode's (§6i.5, issue 75) and 14 is kept for FP32.
 
@@ -4851,22 +4864,48 @@ There is no clock term. Calls run at the 560 W limit at 1200 to 1500 MHz. With t
 only from 4.0 to 2.5 %, and a prediction would first have to solve for the clock.
 
 **File keys** (format 2, all or none): `sm90.wave`, `sm90.wave_k`, `sm90.slot`, `sm90.slot_mod`, `sm90.reread` (ns per
-unit; `wave_k` and `slot` must be > 0), `sm90.kernels` and `band.sm90`. `sm90.kernels` names the kernel set the table was
+unit; `slot` must be > 0, and `wave_k` too unless `wave` = `wave_k` = 0: the encode form alone, host API 29), `sm90.kernels` and `band.sm90`. `sm90.kernels` names the kernel set the table was
 measured with. The library's own is `IMD_PERF_SM90_KERNELS`; **raise it with every change to the H100 / H200 encode or
-GEMM kernels that changes their speed.** `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
+GEMM kernels that changes their speed.** It is 3 since the GEMMs store v·2⁻³² mod p (§3.5, v1.30);
+2 reduced mod p with a 64-bit Barrett. The shipped tables are of set 1 and marked `OTHER_KERNELS` until they are measured
+again. The predicted B200 table has the encode form alone, which sets 2 and 3 do not change: it says 3. `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
 hold it.
 
 **API (host API 17).**
 - `imd_perf_calib_for_device(device, out, marks)` returns the shipped table for a card: with compute capability
   9.0 the table whose `gpu` is the card's name (the H100 table for "NVIDIA H100 80GB HBM3"), the H200 table for every
-  other 9.0 card; with 12.0 the RTX PRO 6000 Blackwell table (below); else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
+  other 9.0 card; with 12.0 the RTX PRO 6000 Blackwell table (below); with 10.0 the predicted B200 table (host API 29); else the default one. Pass it to `imd_perf_predict`, `imd_perf_predict_pack` and `imd_perf_rank`. A NULL
   calibration still means the RTX 4090. Python: `host.Calibration.for_device(cc, sm_count, name)`.
 - `imd_perf_marks(calib, prediction, marks)` says what to know about a prediction. Python: `host.perf_marks`. The bits:
   `APPROXIMATE` (a first table), `OTHER_CARD` (from `imd_perf_calib_for_device` only), `OTHER_KERNELS` (`sm90.kernels`
-  differs) and `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
-  K0's few microseconds do not set it; with any table also a phase in `uncalibrated_phases`, which has no rates, §6i.5). Nothing is refused: a marked prediction is more useful to a planner than none.
+  differs), `NOT_MEASURED` (a phase of class `pack`, `k4_*`, `direct` or `beta`: their rates come from another card;
+  K0's few microseconds do not set it; with any table also a phase in `uncalibrated_phases`, which has no rates, §6i.5) and, host API 29, `PREDICTED` (the table was derived without measuring its card). Nothing is refused: a marked prediction is more useful to a planner than none.
 - **Encode time for a given layout:** `imd_perf_predict_pack` of the operand with the strides in question, phase "pack
   KL"; inside a contraction, the phases "KL A" and "KL B" of `imd_perf_predict`.
+
+**The predicted B200 table** **[v1.27, host API 29, issue 109]** (`src/host/calib/b200_sm100_predicted.calib`). No
+B200 has been measured. A planner on a B200 (compute capability 10.0, 148 SMs) still needs times shaped like that card's,
+not the 4090's at 128 SMs, so the library ships a table derived from the H200 table and the plan-v2 model of issue 109
+(`immerdink-eval/analysis/20261210-b200/v2/predicted/make_calib.py`). It describes what B200 runs on dev:
+- **The encode form alone.** B200 has no table set of its own, so it takes the reference rules and the `mma.sync` K4; but it
+  runs the sm_90 instruction-sequence set, whose KL kernels (the direct loads and the long-row kernel) are chosen by sequence
+  bits, not by the table set. So the table keeps the `sm90` encode terms (`sm90.slot`, `slot_mod`, `reread`) and sets
+  `sm90.wave = sm90.wave_k = 0`: the library then prices KL with the encode form and K4 with the `k4_*` round model, under
+  the reference rules. `sm90.wave_k = 0` is allowed only with `sm90.wave = 0` (else `INCONSISTENT`). An H100 or H200 table
+  has both rates above 0 and predicts exactly as before.
+- **How the numbers were made.** Memory rates (`byte`, `dram`) are the H200's divided by the bandwidth ratio (plan-v2
+  central: 7.7 TB/s datasheet at H200's achieved fraction, 1.60x). The other rates of the encode, KF, K4 and K5 classes are
+  scaled by one factor per class, fitted so that the library's phase times on ten reference shapes match plan-v2's B200
+  prediction for this configuration; pack, DIRECT and beta take the SM-count-and-clock ratio; launch costs are kept;
+  power and cache models are off. Four inputs come from public B200 measurements (gathered and cross-checked on
+  2026-12-10): the legacy `mma.sync` INT8 rate per SM and clock is about 0.8 of Hopper's (0.77-0.84); long tensor-heavy
+  runs hold 1.35-1.55 GHz (the clock range's low end; 1.86 GHz stays central for this quarter-rate path); streaming HBM
+  reaches 6.6-6.9 TB/s (the range is 5.6, central, to 6.9 TB/s; an older 4.14 TB/s STREAM figure looked like a setup
+  artifact and was dropped); `l2_bytes` is the 132,644,864 bytes a B200 reports. The bands are the model's spread over
+  these ranges (model v3, 2026-12-11), widened by the fit's residuals: calls 0.74-1.59.
+- **Marks.** The version text starts with `predicted`, which sets `IMD_PERF_MARK_PREDICTED` (32) on the table and every
+  prediction made with it, beside `APPROXIMATE`. Another 10.0 card (a GB200, say) gets the same table marked `OTHER_CARD`;
+  B300 (10.3) gets the default table. The first B200 measurement replaces the whole table.
 
 **The H200 table** (`src/host/calib/h200_sm90.calib`). Encode, GEMM, CRT (`k5.byte`, `k5.op`) and short rows (`kf.byte`)
 are fitted to one H200 job. The `mma.sync` rates are those of the sm_90 tile table, measured on an H100 (NOTES-20). The
@@ -4931,11 +4970,168 @@ layouts, batches, residue groups, K chunks, a packed operand), the grammar, the 
 `host_perf_sm90` walks through every launch of random plans as `gemm_k4.cu` does and compares all features, bytes and
 counts.
 
-### 6c.13 The phases of `imd_contract_to_pack`: K6P, K6 and K6X **[host API 27; RTX 4090 table only]**
+### 6c.12 Time tables made by users **[host API 30, issue 23]**
+
+**What and why.** A *time table* (a calibration, §6c.2) is the file of rates the time model uses to predict how long a
+contraction takes on one card. immerdink ships four measured ones (RTX 4090, H200, H100, RTX PRO 6000) and a predicted one (B200; §6c.11). A user with another
+card, or one who wants a table measured on their own machine, can make one with `tools/immerdink-calibrate`, keep it in
+a directory of their choice, and have `imd_perf_calib_for_device_ex` prefer it to the shipped tables. The promise: **a
+table is only chosen for the kernels it was measured with, on the card it was measured on.** Tables made this way are
+not shipped and not checked by immerdink's tests; the hold-out check (`--validate`) is the user's evidence.
+
+**Which kernels a table describes.** A kernel change that changes speed makes every table measured before it wrong.
+The kernels a card runs follow its *table set*, the `IMD_TABLE_*` that `imd_device_select` gives it (§6h), and each
+table set has a number, raised with every such change:
+- `IMD_PERF_KERNELS`: the kernels of `IMD_TABLE_SM89`, which every supported card but compute capability 9.0 gets
+  today (sm_80 to sm_89, sm_100, sm_120; the `mma.sync` kernels), with the hardware GEMM kernels (§6i) on those cards. Starts
+  at 1.
+- `IMD_PERF_SM90_KERNELS` (host API 17): the kernels of `IMD_TABLE_SM90` (compute capability 9.0). Unchanged.
+- A B200 (10.0) is in the first set, but its pack and CRT kernels are the sm_90 instruction sequences
+  (`src/host/seq_config.hpp`). A change to the speed of those raises both numbers.
+
+`imd_perf_kernels_id(cc_major, cc_minor)` returns the number for a card (0 if it is not supported). **Raise the number
+of a set with every change that changes the speed of its kernels, including a kernel it shares with another set** (K0,
+K1 + K2, KF, K5, beta and DIRECT run on every card): then users' tables for that set stop being chosen, and the users make
+new ones. **A new table set gets its own number**; the library does not compile until it has one (a `static_assert` on
+`IMD_TABLE_COUNT`).
+
+**New optional keys (format 2).**
+
+| key | value | field |
+|---|---|---|
+| `cc` | the card's compute capability, e.g. `12.0` | `cc_major`, `cc_minor` |
+| `kernels` | the number of the card's table set (above) | `kernels` |
+| `library` | the commit that measured the table, at most 47 bytes; information only, never compared | `library` |
+| `scope` | a word: `full` when every class the sweeps cover was fitted (the keys no sweep covers: below). Other words (quick tables, which fit only some classes) are not made yet; the lookup skips them | `scope` |
+
+Rules, checked by the parser (`INCONSISTENT` or `MISSING_KEY`) and by every function that takes a calibration:
+- `cc` and `kernels` come together or not at all: a number means nothing without its set.
+- A table with `kernels` has the `sm90` class (§6c.11) exactly when its `cc`'s table set is `IMD_TABLE_SM90`, and then
+  `sm90.kernels` equals `kernels`. Without this rule a 9.0 table fitted by `bench/perf_fit.py` (no `sm90` class) would
+  be predicted with the wrong kernels' model.
+- The class's encode form alone (host API 29) is allowed only for a card outside `IMD_TABLE_SM90` that runs its
+  instruction-sequence kernels: 10.0. The lookup skips such a table (`OTHER_KERNELS`) unless `sm90.kernels` is
+  `IMD_PERF_SM90_KERNELS`.
+
+**Keys no sweep covers.** `to_pack.*` (§6c.13), `dram.*` (§6c.1), `peak_fp64_tc_flops_per_s` and `hw_family` (§6i.5) come from
+separate measurements. `bench/perf_fit.py --user-table` copies them from the shipped table when that table was
+measured on this very card, and prints which. For any other card they are absent (only `hw_family` = 90 is set on
+9.0): K6 phases are then uncalibrated, K5 and KL have no stream-rate floor, and native FP64 is priced at the scalar
+peak. `library` names the commit of the sweeps, not of these copies.
+The K6 rates were fitted with the shipped table's `l2_bytes`, and the user's fit chooses its own: if the two differ, K6 is
+priced off (RTX 4090, one computed case: -15 % if the fit picks 0.40 of the L2 instead of 0.30), and `perf_fit.py`
+prints a warning.
+
+**A user's table on a B200** is fitted with the plain `kl.*` encode form, not with the encode form of the shipped
+predicted table (§6c.11). Nobody has run this on a B200.
+
+The shipped tables have none of these keys and mark exactly as before (since §6c.14 they carry `l2_physical_bytes`,
+which adds a line to their text and raises the few predictions its floor binds). A table that has `kernels`,
+with a number other than `imd_perf_kernels_id` of its `cc`, is marked `OTHER_KERNELS` by `imd_perf_marks`, as the
+`sm90` class is.
+
+**Struct.** `imd_perf_calib_t` grows by a version-30 tail after `dram_gather_ratio`: `int32_t kernels, cc_major, cc_minor,
+source; char library[48], scope[48];` and §6c.14's `double l2_physical_bytes` (3904 to 4024 bytes). A smaller `struct_size` gets the calibration without the
+tail, as with every earlier tail. `source` is not a key: the lookup below sets it, and every other function leaves it 0.
+
+**The lookup.** `imd_perf_calib_for_device_ex(device, user_dir, out, marks, source, on_skip, ctx)`:
+1. **A user table**, if there is a user directory: `user_dir` if not NULL (`""`: none), else the environment variable
+   `IMMERDINK_CALIB_DIR` if set and not empty (read with `getenv` on every call: do not change it while another
+   thread calls the lookup), else none. **There is no default directory**: the library never reads a place its caller
+   did not name. The files read are those directly in the directory (not in its subdirectories) whose names end in
+   `.calib` and that are regular files (through symbolic links). A file is a candidate when it parses as format 2, its
+   `cc`, `gpu` and `sm_count` are the device's, its `kernels` is `imd_perf_kernels_id` of the device, and its `scope`
+   is `full` or absent. Of the candidates, the one with the greatest `date` (byte order; `immerdink-calibrate` writes ISO UTC
+   date-times such as `2026-12-10T21:16:33Z`) wins, ties to the greatest file name.
+2. Else **the shipped table for the device**, as `imd_perf_calib_for_device` (§6c.11).
+
+`*source` and `out->source` say which: `IMD_PERF_SOURCE_USER` (1), `IMD_PERF_SOURCE_SHIPPED_CARD` (2: the shipped
+table for this card, measured on it or, for a B200, predicted; without `OTHER_CARD`) or `IMD_PERF_SOURCE_DEFAULT` (3: no table for this card; a shipped
+table of another card stands in, marked `OTHER_CARD`). `*marks` is the result's marks; for a user table they include
+the new bit `IMD_PERF_MARK_USER_TABLE` (16) and never `OTHER_CARD` or `OTHER_KERNELS`. `imd_perf_marks` of the table,
+and of every prediction made with it, includes the bit too.
+`NOT_MEASURED` is not set for a class that such a full table has rates for, except `beta`, whose rates are K5's.
+
+Every `.calib` file of the directory that was not chosen is reported to `on_skip(ctx, path, reason)` (may be NULL;
+`path` is valid only during the call), with the reason `IMD_PERF_SKIP_UNREADABLE` (the directory or the file cannot be
+read, or is not a regular file: a FIFO is never opened), `_INVALID` (does not parse; `imd_perf_calib_load_ex` names the
+line), `_NO_KEYS` (format 1, or no `cc` and `kernels`: an older file), `_OTHER_CARD`, `_OTHER_KERNELS`, `_SCOPE` or
+`_SUPERSEDED` (a candidate, but another one won). A user directory that cannot be read is reported the same way and
+is not an error: the lookup goes on to step 2. Statuses as `imd_perf_calib_for_device`, plus `INVALID_VALUE` for an
+`out` whose `struct_size` is below version 30's.
+
+The lookup reads the directory and parses every `.calib` file in it on every call (each at most 1 MiB): a planner calls
+it once per device and keeps the table. `imd_perf_calib_for_device` is unchanged (step 2 alone). Python:
+`host.Calibration.for_device_ex(cc, sm_count, name, user_dir=None)` returns `(calibration, marks, source, skipped)`,
+`skipped` a list of `(path, reason)`; `host.perf_kernels_id(cc)`; `Calibration.source`.
+
+**Making a table: `tools/immerdink-calibrate`.** A command, not a library function: the measurements need the per-phase
+timing hooks, which only a profiling build of the library has (`IMMERDINK_PROFILE=ON`, §6c.2), and the fit is in Python.
+The project has no install step, so the command runs from an immerdink source tree, and that tree must be the commit of
+the library that will use the table: it builds the profiling bench from the tree and runs `tools/calibrate.sh`, whose
+fit (`bench/perf_fit.py --user-table`) writes the new keys from the records (`device_cc`, `commit`) and the tree's
+kernel number.
+- `tools/immerdink-calibrate [--store DIR | -o FILE] [--validate] [--sustained] [--lib LIB] [--peak-dram B --peak-int8 OPS
+  --peak-fp64 FLOPS]`. `--store` defaults to `$IMMERDINK_CALIB_DIR` (one of the two is needed); the file is named
+  `<gpu>-sm<sm_count>-k<kernels>-<UTC time>.calib`.
+- **Nothing half made is ever chosen**: the table is written under a temporary name that does not end in `.calib` and is
+  linked to its final name only when every step, `--validate` included, has succeeded; an existing file is never
+  replaced. A hold-out that misses a §6c.5 accuracy target is a result, not a failed step: `bench/perf_validate.py`
+  exits 3 for it (1 for a crash), `tools/calibrate.sh` prints the miss and keeps the table with its bands.
+- **What is refused before any GPU time:** compute capability below 8.0; no `--peak-*` for a card whose name is not
+  that of a shipped table; an existing `-o FILE`; and a `--lib` (the host library that will load the table) whose
+  kernel number for this card is not the tree's. (A card named like a shipped table but with another SM count and no
+  `--peak-*` is still refused only by the fit.) After the fit, a table whose `gpu`, `cc`,
+  `kernels` or `scope` is not this card's, or that lacks the `sm90` class on 9.0 (has it elsewhere), is not stored.
+- **H100 / H200 (compute capability 9.0).** With `--sustained`, the power fit counts the `sm90` class's `wgmma` GEMM
+  as tensor-core work and its encodes' residues as ALU work, as the library's power model does (`perf_fit.power_ops`,
+  checked against the C model in `bench_perf_fit_sm90`). `tools/calibrate.sh --sm90` (the command passes it on 9.0) also runs
+  `bench/sweep_calib_sm90.txt` after the standard sweep, and with `--validate` `bench/sweep_perf_validate_sm90.txt`
+  after the standard hold-out. `bench/perf_fit.py`, given records of compute capability 9.0 only, seeds the fit with
+  the shipped H100 / H200 table's `sm90` rates (they decide nothing in the features: which launches `wgmma` serves and
+  which encodes are `fused_large` follow the plan and the occupancy, not the rates), fits every other class as on any
+  card, and fits the `sm90` class in two exact NNLS fits of the relative error, on the library's own features (§6c.11):
+  the GEMM launches `wgmma` serves (`wave`, `wave_k`) and the KL encodes (`slot`, `slot_mod`, `reread`, and `kl.l2byte`
+  for the re-reads of an operand loaded directly). A call with both a `wgmma` and an `mma.sync` GEMM has one measured
+  time for two phases of one name: the fit leaves both out, and `bench/perf_validate.py` compares their sum. The fit
+  refuses (no table) if `wave_k` or `slot` comes out 0. `--validate` writes `band.sm90`.
+  - The Hopper sweeps are the cases the shipped H100 table was checked on (H100 job 16834940: the H200 fit shapes and
+    an H100 row-length sweep as the fit, the blind ehrenfest-like calls as the hold-out), each operand dense in its
+    memory order: imd_bench takes no strides. The library's `sm90` features of every converted case equal the
+    original's (checked offline), except five plain GEMMs of the fit, whose K was made 9/8 times longer to keep them out
+    of `bench/sweep_perf_validate.txt`; two fit cases with the GEMM view of a hold-out case were left out.
+  - **Checked offline** (records of H100 job 16834940, the fit on its 72 known calls, hold-out its 37 blind calls of
+    1 ms or more): the refit `sm90` class, other rates the shipped table's, gives a median error of 4.5 % and a 90th
+    percentile of 16.0 %, against 8.6 % and 19.4 % for the shipped H100 table. Making a table on an H100 with the
+    command is checked once on real cards before it is recommended (targets fixed before the run: median 5 %, 90th
+    percentile 15 % on calls of 1 ms or more, and no worse than the shipped H100 table on the same hold-out).
+  - The model's known Hopper limits stay (a refit changes rates, not formulas; §6c.11): gathered operands encode 1.4
+    to 1.9 times their prediction, rings and the large QZ reads take 1.25 to 1.5 times theirs in the GEMM. Every table
+    with the class keeps the `APPROXIMATE` mark. No IMD_HWGEMM rates (`hw_pack.*`, `hw_gemm.*`) are made: no
+    shipped H100 / H200 table has any.
+- Needs the CUDA toolkit and CUTLASS (the bench build), Python with numpy (`IMMERDINK_PYTHON`, default
+  `$IMMERDINK_ENV/bin/python3`) and an idle GPU (the quiet gate and the shared GPU lock of `tools/run_bench.sh`). It
+  never changes clocks. GPU time on an RTX 4090: about 12 minutes for the calibration sweep and about 1 for the cache
+  sweep; `--validate` adds the hold-out sweep (a few minutes) and writes the prediction bands (else they are 1);
+  `--sustained` adds the sustained sweep (4 to 17 minutes) and the power model (else SUSTAINED predicts as BURST, as
+  for the RTX PRO 6000 table).
+- **Peaks.** The DRAM peak sets the call's DRAM floor (§6c.14) and the end of the K4 rate scan, so it must not be below
+  the card's real one; phases without rates are priced at the peaks, and the phase bounds (§6c.1) use them. Without
+  `--peak-*` they are those of the shipped table for this card (for a B200, the predicted one); a card
+  without one must give them (from the data sheet). Measuring them is not offered.
+
+**Tests.** `host_perf` and `host_c_api`: the keys' grammar (both or neither, the `sm90` rule, values, too long), the
+round trip, the marks, `imd_perf_kernels_id`, and the lookup on temporary directories (chosen, each skip reason, dates,
+`""`, NULL with and without the environment variable, a missing directory, a FIFO, a smaller struct). The command's
+storing, refusals and clean-up were checked by hand with a stub `calibrate.sh` (`IMMERDINK_CALIBRATE_SH`), on 9.0
+with a stand-in `nvidia-smi`. `bench_perf_fit_sm90`: phase times made by the library under the shipped H100 table fit
+back to its `sm90` rates (relative 1e-6); a shared phase name is not fitted and is summed by `perf_validate`.
+
+### 6c.13 The phases of `imd_contract_to_pack`: K6P, K6 and K6X **[host API 27; RTX 4090 and H200 tables]**
 
 **What it is for.** A caller chooses between `imd_contract` followed by `imd_pack` and `imd_contract_to_pack` (§6j)
 by predicted time. `imd_perf_predict_to_pack` gives the second; `imd_perf_predict` and `imd_perf_predict_pack` give the
-first. (§6c.12 is the user-table line's number; it is not on this line.)
+first.
 
 **Phases.** `imd_perf_predict_to_pack(A, B, C, options, packing, reader, request, calib, out)` returns the statuses of
 `imd_output_pack_layout` in its order, and INVALID_VALUE for `out` or `reader` NULL, a short `struct_size`, request
@@ -4958,6 +5154,10 @@ the Shift load; a heuristic for the other loads):
 - *The per-element rate a* depends on K6's load, which `imd_output_pack_layout` reports (`load`, host API 27). Byte:
   a = k6_byte. Word and Shift: a = k6_hit + (1 − h)(k6_word or k6_shift − k6_hit). Here h = min(1, l2_bytes / F) is the
   share of K6's second read of W that hits L2, and F = min(rows, R)·k·N is the W bytes of the rows in flight.
+- *Small N* **[host API 31]**. For N ≤ 6, K6S runs in K6's place (§6j "Small N"), and on the Word and Shift loads a and k6_block are
+  multiplied by N·k6_small / (k6_word or k6_shift). So from DRAM a = N·k6_small: one rate, per element and modulus. (With N 8's
+  k6_block, the single-block term alone would price an H200 tile of 672 rows at 6.8 ps per element; at N 4 it takes 4.85.) The key
+  is optional: without it, and on the Byte load, the rates are N 8's, which are too high.
 - *The row floor.* A row of 256 threads spends a fixed latency in its two passes, its reductions and its shift: about
   8 ns per row with 512 rows in flight. The p-norm joins that floor and the element term smoothly. At k = 60 the floor
   dominates (K6 136 ps per element), and above about 1000 elements it is negligible.
@@ -4970,7 +5170,7 @@ the Shift load; a heuristic for the other loads):
 per element on the 4090. Which rows are marked depends on the data (PROOFS L8e). A writer operand with a NaN or Inf
 marks every row it meets. The rate is in the calibration and documented, never added. On random data no row was marked.
 
-**Calibration.** The 13 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
+**Calibration.** The 14 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
 that is absent makes that phase an uncalibrated roofline: its bit in `uncalibrated_phases`, and `IMD_PERF_MARK_NOT_MEASURED`.
 K6 needs k6_row, k6_p and k6_block, plus k6_byte on the Byte load or k6_hit and the load's DRAM rate otherwise. So a
 card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_calib_t` is smaller than the v27 size
@@ -4986,10 +5186,11 @@ card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_ca
 | k6_block | 1.8 ns | the 32-row case |
 | k6x_launch, k6x_row | 3 µs, 1.5 ns | every case (1.2 to 1.7 ns per row measured, 2.1 at k 16380) |
 | k6x_marked | 118 ps | the mark-all case (documented only) |
+| k6_small | 4.40 ps (H200: 1.28 ps) | K6S at N 4, 5, and 6 on the 4090's Shift tile, and the H200's two Word tiles and one Shift tile (docs/NOTES-contract-to-pack.md "Small N") |
 
 `bench/to_pack_tile.cu` measures a case, and `bench/to_pack_fit.py` derives the keys from a sweep file. It prints the
 fitted and the shipped values and the fidelity of each case. The H200 (50 MB L2, 132 SMs) moves the k at which h
-falls below 1. It needs its own sweep and fit: until then it has no to_pack keys, and every K6 phase is uncalibrated there.
+falls below 1. It has its own sweep, fit and to_pack keys. On the other cards every K6 phase is uncalibrated.
 
 **Fidelity** (the shipped table against the 16 timed cases, K6P + K6 + K6X): within 3.4 % on the ladder tile, k 60, k
 1020 to 16380, and 32 rows or 256 rows and more. The misses are k 252 (−5.1 %), 128 rows (+8.6 %), and 64 rows (−13.7 %).
@@ -4998,7 +5199,10 @@ single-block term, 169 µs against 201 measured. A row's second read evidently d
 point, so no term is added, and the test allows it 15 %.
 
 **Gaps.**
-- The rates are measured at N 8 only and are not scaled with N: the per-element rates of another N are an assumption.
+- All rates but k6_small are measured at N 8 and are not scaled with N. So N 7 is priced as N 8.
+- k6_small has no measurement on the 4090's Word load (assumed as Shift), nor where the second read hits L2 (assumed to scale by
+  the same factor). On the H200 one rate misses single tiles by −20 to +20 %. N 2 and 3 use it unmeasured, and probably come out
+  too low: K6S's instructions do not fall as fast as N.
 - The Byte load's bytes are 3N per element (24 at N 8; 25 measured with ncu).
 - Word and Byte share Shift's occupancy (R).
 - K6P's per-row cost grows with k (0.55 ns at k ≤ 252, up to 1.8 ns at k 4k): under 1.5 ps per element for k ≥ 1000.
@@ -5029,6 +5233,78 @@ the floor does not bind), which K5's old deficit used to cancel; at 128 rows KL 
 - each missing key against the phases that need it, and the v26-sized calibration;
 - the grammar;
 - the fidelity on bench/sweep_to_pack_calib.txt (10 %, 64 rows 15 %), and that the library equals bench/to_pack_fit.py's model.
+
+### 6c.14 The DRAM floor of a call, `l2_physical_bytes` **[host API 30, issue 23]**
+
+**What and why.** The time model (§6c.1) prices each phase from fitted rates. A call that is limited by memory
+bandwidth rather than arithmetic can then be predicted faster than the card's memory can move its data. Example
+(ehrenfest finding T103): the outer product `ia,jb->iajb` with i = j = 21, a = b = 978 writes 3.37 GB; the H200 table
+predicted 0.336 ms, but writing 3.37 GB at the H200's peak of 4.8 TB/s takes 0.70 ms. A caller choosing between
+emulation and native FP64 (IMD_AUTO, planned) needs every prediction to respect that limit. So a
+calibration may carry the card's physical L2 size, and with it every prediction is at least the call's **DRAM floor**:
+
+  F = (max(0, I - L2) + max(0, O - L2)) / `peak_dram_bytes_per_s`
+
+- I: the call's distinct input bytes. For each operand A, B (and C when beta != 0), 8 bytes times the product of the
+  extents of its labels, a label repeated in one operand (a diagonal) counted once, a label of stride 0 (a broadcast)
+  not at all, and at most the view's span (overlapping strides). A packed operand counts 0: its bytes are the pack
+  call's (below), and so do A and B in the beta-only call (alpha = 0 or k = 0, §3.7). O: C's distinct
+  bytes, the same way.
+- `imd_perf_predict_pack`: I = the packed operand's distinct bytes, O = the pack buffer (`pack_bytes`).
+- `imd_perf_predict_to_pack` (§6c.13): I as for the contraction with beta = 0, O = the reader's pack (`pack_bytes`).
+- `imd_perf_predict_pack_piece`: I = the piece's distinct bytes (its own extents and strides), O = the rows it fills, each
+  N k-hat residue bytes, two of sigma and a flag. `imd_pack_begin`, which writes only flags and gaps, has none
+  (`floor_s` = 0). Each call has its own L2 allowance, so for pieces with the operand's own strides the floors
+  add up to no more than the floor of `imd_pack`.
+- L2 = `l2_physical_bytes`: what fits in the L2 may never reach DRAM, so only the excess on each side counts. This is
+  the device's physical size, not `l2_bytes`, which is a fitted effective size (21.6 MiB on the 4090 against 72
+  physical).
+- F is a lower bound of the DRAM traffic (each distinct byte crosses at most once beyond the L2) at the peak rate, so
+  it never exceeds a real time if the peak is a true upper bound. It needs no fit and has no clock term.
+
+**Two floors.** This one is not the floor of §6c.1 ("DRAM floor", host API 28), and both apply when both keys are set. That one
+raises single K5 and KL phases to their DRAM bytes at a *measured stream rate* (`dram.stream_bytes_per_s`, RTX 4090
+and H200 tables; on the H200 for K5 only, as KL has the sm90 class's own model). This one is a bound on the whole
+call from its distinct bytes at the *peak* rate. The phases are raised
+first, then the call time is the larger of their sum and F.
+
+**Where it applies.** At call level, not per phase: `time_s = max(sum of the phases, F)` in every regime, cache state
+and clock (the clock model's call time is clamped the same way, so the time stays non-increasing in the clock),
+`time_lo_s = max(band low, F)`, and `time_hi_s = max(band high, time_lo_s)` from the clamped time (never an inverted
+interval, even with an edited band below 1). Phase times and bounds are unchanged. `power_w` is the call's energy
+over the floored time, so a binding floor lowers it; under SUSTAINED the clock solved against the power cap uses the
+floored time too. A format-1 calibration has no floor (the key is format 2). The
+fit (`bench/perf_fit.py`) never sees a floor: its seed has no key; it writes `l2_physical_bytes` (the records'
+device L2) into the output table only. `bench/perf_validate.py` compares the floored predictions, so the bands it
+writes describe what callers get.
+
+**API.** `imd_perf_calib_t.l2_physical_bytes` (double, at the end of the version-30 tail; the struct is 4024 bytes) and
+`imd_perf_t.floor_s` (double, after `hw_slabs`; 2000 to 2008 bytes), both host API 30. Key `l2_physical_bytes` (format 2, optional, >= 0; 0 or absent: no floor and bit-identical predictions
+to before). A struct view smaller than version 30 has neither field and predicts without the floor. Python:
+`Prediction.floor_s`, `Calibration.extra["l2_physical_bytes"]`.
+
+**Shipped tables.** The key is set in all five. Predicted B200: 132644864, the same third-party figure as its `l2_bytes`; its
+peak rate is the HGX data sheet's 7.7 TB/s, and if the card reaches the 8 TB/s of NVIDIA's DGX page the floor is up to 4 %
+too high. Measured tables: RTX 4090 75497472 (`cuDeviceGetAttribute`), H100 52428800, H200
+62914560 and RTX PRO 6000 134217728 (each the `l2_bytes` the card reports in its `imd_bench` records).
+
+**Checked.** No measured call of the hold-out and calibration records is below its floor: RTX PRO 6000 648 calls (floor
+> 0 on 212, closest measured / floor 1.74), H100 job 16834940 128 calls (all > 0, closest 1.37, a direct call), RTX 4090
+393 calls (165 > 0, closest 6.37). The floor binds on none of them (none is bandwidth-bound), so their errors are
+unchanged. It binds on T103: H200 0.336 ms becomes 0.690 ms.
+
+**Limits.**
+- The peaks are the shipped tables' (data sheets). A peak below the card's real one makes the floor too high; the
+  RTX PRO 6000's 1.597e12 B/s has not been checked against its data sheet, but its closest call is still 1.74x the
+  floor.
+- It is a call-level bound only. Phases whose own DRAM term is missing or undercounted (the wgmma K4 on Hopper, DIRECT)
+  can still be priced too fast inside a call the floor does not bind; giving them real DRAM terms is later work.
+- Distinct bytes undercount a strided view that touches whole sectors for few elements; F stays a lower bound.
+
+**Tests.** `host_perf` (DRAM floor): the key's grammar and round trip; no key = bit-identical; the formula on the
+outer product, a packed operand, a pack call, a product written as a pack, a piece, beta != 0, alpha = 0 and a broadcast operand; time and band clamped; small and
+compute-bound calls unchanged. `host_c_api`: the sizes and offsets. The older-view checks zero the key with the
+v1.18 keys.
 
 ## 6e. Hot-path planner queries from Python [v1.11]
 
@@ -6680,7 +6956,7 @@ Host API 27: the query also reports K6's load and index layout (`load`, `records
 predicts the call (§6c.13). Not yet: the Python front end. The agreement with the caller is docs/NOTES-contract-to-pack.md.
 
 **What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
-element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
+element, the N bytes `W_l = X·J_l⁻¹ mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
 into FP64 outputs (§3.6, §3.7). A **reader** is a later emulated contraction that reads C as a packed operand (§6b):
 its **pack** holds per row a shift σ, a flag byte and N planes of int8 residues (§6b.4). Today a caller pays for K5's
 decode, then `imd_pack`'s pass over the FP64 C, and keeps C's FP64 buffer between the two.
@@ -6745,10 +7021,10 @@ imd_status_t imd_contract_to_pack(imd_plan_t, const imd_operand_t* A, const imd_
 **The method** (proofs: PROOFS L8, R7; constants: `params.to_pack_constants`). For one reader row of k elements h,
 each with its residues `W_l(h)` (bytes in [0, p_l)) and the shift `E(h) = σ_i + τ_j` of its writer row and column:
 
-    w_l  = round(2^64 q_l / p_l),  q_l = (P/p_l)^-1 mod p_l                            per N, exact (cert)
-    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 283)
+    w_l  = round(2^64 q'_l / p_l),  q'_l = (P/p_l)^-1 J_l mod p_l, J_l of §3.5          per N, exact (cert)
+    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 438)
     X    = X0 + u + 256 j,  X0 = ⌊z P / 2^64⌋,  u = (W_0 − X0) mod 256,
-           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 211)
+           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 242)
     D    = RN53(X 2^-E)      the FP64 value K5 would write; σ' = §3.2's RN rule over the row's D
     a'   = RN(D 2^σ'),  computed as  fma(binary64(X), 2^t, 1.5·2^52),  t = σ' − E clamped to [−100, 100]   (L8d)
 
@@ -6791,6 +7067,19 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
   are read only as the unused second word of an aligned Shift group (shift 0): their values reach no byte. K6X reads W, σ, τ, fA, fB, tv and tm.
 - K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
+
+**Small N (K6S).** For N ≤ 6, K6S runs in K6's place, with the same grid, loads, and bytes. K6 is bound on Hopper by its
+integer instructions, so K6S needs fewer (sm_90, Shift load, instructions per element: N 4 129 → 82, N 5 145 → 93, N 6 160 → 104):
+- *The scale pass in 32 bits.* It needs the row's sum of squares only to a few digits: a 32-bit fixed point of X / P (one multiply-add
+  per plane instead of two) and binary32 squares, with an interval around them (PROOFS L8g). A row this cannot decide is summed
+  again exactly in the same block (L8f); one undecided there goes to K6X, as in K6.
+- *X in one double* (PROOFS R9): 32-bit words for N ≤ 4, one fma for N = 5 and 6. R7's step mod 255 goes.
+- *a' in 24 bits*: a residue takes two multiply-adds instead of four instructions.
+**[cert: cert_to_pack_small]** The model is `small_row` of `spec/to_pack.py`. The test hook `imd_test_set_to_pack_small(1)` runs K6
+at every N. §6c.13 prices K6S by one rate per element and modulus, `to_pack.k6_small` (host API 31).
+*Not used: one read of W.* Guessing σ' from a sample and writing the residues in the pass that proves it would drop the second read.
+On DF integrals of small molecules a 1/16 sample gave the right shift for only 0.3 to 0.4 of a ladder tile's rows: one element, V(ab, ab),
+often holds most of the row. A guess that is right more often (the same row's shift of an earlier call) could use it.
 
 **Workspace** (§4a): the writer plan's regions (§4a, or §6b.6 with packed operands), W last, then
 
@@ -7868,7 +8157,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   host functions, `data = NULL` for a packed operand, and the flag value 2.
 - Host API 24 (2026-12-11), on the native FP64 integration line (host API 19): `data = NULL` as above, the NaN kernel
   `k5_nan` (extra kernel index 23; 16-22 are the HWGEMM modules) and the macro `IMD_FEATURE_PACKED_NO_DATA`. A
-  version of 24 does not mean that 20-23's features exist. The label v1.23 is the user-table line's (§6c.12).
+  version of 24 does not mean that 20-23's features exist. The label v1.23 was kept for the user-table line (§6c.12), now v1.28.
 
 ## v1.25 (§6b.12 packing an operand in pieces; issue 82; host API 25)
 
@@ -7914,3 +8203,73 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - The shipped RTX 4090 table gains both keys (9.0e11 bytes per second, 1.34). Its K5 and KL predictions of large
   calls change (§6c.1 "DRAM floor": fit and hold-out errors); no other table, plan, kernel or byte changes.
 - Python: `Calibration.dram`; `_PerfCalib` mirrors the new fields.
+
+## v1.27 (§6c.11 the predicted B200 table; host API 29, issue 109; calibration format 2 unchanged; no semantic, layout, launch, pack-format or TLA+ change)
+
+- Planned as host API 23 and v1.24, numbers that other work took; assigned at the merge into dev. Mark bit 16 is
+  that of the time tables made by users (issue 23, §6c.12). With that lookup, a user table for the card comes first; this table is
+  the shipped one for compute capability 10.0.
+- `IMD_PERF_MARK_PREDICTED` (32): a table whose version text starts with `predicted`. No struct grows.
+- The `sm90` class may have the encode form alone: `sm90.wave = sm90.wave_k = 0` with `sm90.slot > 0`. KL is then priced
+  with the encode terms and K4 with the `k4_*` classes under the reference rules. Python: `Calibration.has_sm90_encode`.
+  `NOT_MEASURED` is set with the encode form too. A file with `sm90.wave_k = 0` and `sm90.wave > 0` is still refused, now
+  as `INCONSISTENT` at line 0 (before: `VALUE` at the `sm90.wave_k` line).
+- The shipped predicted table `src/host/calib/b200_sm100_predicted.calib`; `imd_perf_calib_for_device` returns it for
+  compute capability 10.0. Every other card's table and every prediction made with it are bit for bit as before
+  (`tools/decision_ident.sh`: only the synthetic B200's lines change).
+
+## v1.28 (§6c.12 time tables made by users; host API 30, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
+
+- Host API 20 and 21 are issue 75's (free index as a batch index, staged C) and are not in this library; a version of 30
+  does not mean that they exist.
+- The optional calibration keys `cc`, `kernels`, `library`, `scope`; `imd_perf_calib_t` grows by a version-30 tail
+  (`kernels`, `cc_major`, `cc_minor`, `source`, `library`, `scope`, and §6c.14's `l2_physical_bytes`; 3904 to 4024
+  bytes). `IMD_PERF_KERNELS`,
+  `imd_perf_kernels_id`, `imd_perf_calib_for_device_ex`, `IMD_PERF_SOURCE_*`, `IMD_PERF_SKIP_*`,
+  `IMD_PERF_MARK_USER_TABLE`. Python: `Calibration.for_device_ex`, `Calibration.source`, `perf_kernels_id`,
+  `PERF_SOURCES`, `PERF_SKIPS`.
+- `tools/immerdink-calibrate`; `tools/calibrate.sh --no-sustained` and `IMMERDINK_PYTHON`; `bench/perf_fit.py
+  --user-table` and `--date`.
+- The shipped tables, `imd_perf_calib_for_device` and the marks of every calibration without the new keys are unchanged
+  by these keys (the shipped tables gain §6c.14's `l2_physical_bytes`, below).
+- Added later, without a new host API number: H100 / H200 tables made by users. `bench/perf_fit.py` fits the `sm90`
+  class from records of compute capability 9.0; `bench/perf_validate.py` compares a Hopper call (two phases of one name
+  added up) and writes `band.sm90`; `tools/calibrate.sh --sm90`; `bench/sweep_calib_sm90.txt`,
+  `bench/sweep_perf_validate_sm90.txt`; `tools/immerdink-calibrate` no longer refuses 9.0. No library change.
+- Also in host API 30: §6c.14 the DRAM floor, key `l2_physical_bytes`,
+  `imd_perf_calib_t.l2_physical_bytes`, `imd_perf_t.floor_s` (2000 to 2008 bytes),
+  `Prediction.floor_s`; set in the five shipped tables. Without the key predictions are bit-identical.
+- Also later, no library change: `bench/perf_fit.py` scans the K4 DRAM rate up to max(2 TB/s, the seed's
+  `peak_dram_bytes_per_s`) (`k4_rate_grid`; cards at or below 2 TB/s keep the old grid), and
+  `bench/sweep_calib_sm90.txt` gains seven DRAM-bound skinny GEMMs (h_f62 to h_f68). Reason: on the H100 user-table
+  check the K4 mma.sync phases of the hold-out's skinny packed GEMMs (n = 64, about
+  1e10 bytes) were priced 1.30x (the shipped table: 0.585x); no fit case moved more than 1.5e9 bytes, and the rate
+  fitted to the grid's 2 TB/s cap once such cases were added. With both, a two-fold split of those cases gave
+  held-out median / p90 |error| 5.6-7.0 / 13.7-14.6 % (from 13.1 / 41.4 %), rate 2.5 TB/s; other calls unchanged
+  (eval analysis/20261211-optimizer-study/scripts/k4_coverage.py).
+
+## Host API 31 (§6c.13, the rate of K6S; calibration format 2 with one optional key; no semantic, layout, launch, or pack-format change)
+
+- The optional calibration key `to_pack.k6_small` (`IMD_PERF_TO_PACK_K6_SMALL`, slot 13 of `imd_perf_calib_t.to_pack`; the struct does
+  not grow). Set in the RTX 4090 and H200 tables. Without it, and for N ≥ 7, every prediction is bit for bit as before.
+
+## v1.30 (§3.5 the stored byte: pair Montgomery; kernel set 3; no API, layout, launch or pack-format change)
+
+- A byte of W is `v·2⁻³² mod p` (p = 256: `v mod 256`) instead of `v mod p`. W is workspace that only the call's own
+  kernels read, so no interface changes; the results are bit for bit the same.
+- Changed together: every K4 epilogue (`device/modp.hpp` `epi_word`, `epi_byte`, `epi_add_old`), the CRT multipliers
+  (`q'_l`, table `qs`), the binary64 limb constants (`kF64Crt.k`) and `imd_contract_to_pack`'s weights (`kToPack.w`; for N ≤ 6 K6S's `small_w` and `w32`).
+  §6j's decode reads the bytes of the moduli 256 and 255 as plain residues: still true, because 2³² ≡ 1 (mod 255).
+- Why: the reduction is a large part of the INT8 GEMM's time on H100 and H200, and this one needs half the multiplies.
+- `IMD_PERF_SM90_KERNELS` is 3 and `IMD_PERF_KERNELS` is 2: the reduction changed on every card. The shipped RTX 4090 and RTX PRO
+  6000 tables have no `kernels` key, so nothing marks that their K4 rates are from before this change.
+- v1.29 is the native FP64 line of issue 75, which is not in this library.
+
+## No 2³¹ limit on n in EMULATE mode (§4, §5 row 5; no host API number, no change to any call accepted before with m ≤ 2³¹ − 128)
+
+- Row 5 limits m only, to 2³¹ − 128. K4 already runs n̂ in launches of at most 65535 · 256 columns, so its limit on n̂ guarded
+  nothing. A C whose fastest index is the large group is swapped (§5 step 8), so that group is n.
+- m = 2³¹ − 127 .. 2³¹ − 1 was accepted, but K4's count of row tiles overflowed there; it is INVALID_VALUE now.
+- K5's 32-bit kernels run only where n and b, rounded up to a tile, stay below 2³² (`k5_index32_ok`); the 64-bit kernels run past it.
+- SUCCESS says that a call is legal and how large its workspace is, not that a GPU holds it: with m = 1 and k ≤ 16 the workspace is
+  n (16 g + N + 19) bytes.

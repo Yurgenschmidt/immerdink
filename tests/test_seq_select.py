@@ -3,8 +3,8 @@
 
     python3 tests/test_seq_select.py [--lib build/libimmerdink.so]
 
-Pins the per-class defaults against this GPU's compute capability (sm_89: E1 = 1; sm_90: E1 + Q1 + F1 + limb CRT + klwarp + klload + k5fin + klf64 + kllong + O1 + fq + klcs + k5ro + kff64 + kfaff = 65471 (R2: 13, R4: 173, R5: 189, 2026-11-08: 447, 2026-11-12: 8127, 2026-11-13: 16319, then 65471); anything
-else, sm_120 included: 0), checks that a forced set (imd_test_set_seq) is what a plan reports, that -1 restores the class default, and that the
+Pins the per-class defaults against this GPU's compute capability (sm_89: E1 = 1; sm_90: E1 + Q1 + F1 + limb CRT + klwarp + klload + k5fin + klf64 + kllong + O1 + fq + klcs + k5ro + kff64 + kfaff = 65471 (R2: 13, R4: 173, R5: 189, 2026-11-08: 447, 2026-11-12: 8127, 2026-11-13: 16319, then 65471); B200 sm_100: the sm_90 set; anything
+else, sm_120 and B300 included: 0), checks that a forced set (imd_test_set_seq) is what a plan reports, that -1 restores the class default, and that the
 invalid sets (the Q1 bit without the E1 bit, the KL bits 16 / 32 / 64 are valid in every combination (issue 23: all 48 sets are forced and read back), bit 128 (k5fin) without F1, bit 8 (the limb CRT is a class default only) and out of range) are rejected. The K5 CRT hook is tri-state (-1 follow
 the plan's set, 0 integer, 1 limbs): what the plan's K5 runs (imd_test_plan_crt) is pinned for the default, each forced value, and a forced set 0..7 (integer unless the hook forces limbs). A seq run that silently ran the default would
 pass every bit-identity test without testing anything; this and the harness's IMD_TEST_SEQ read-back are the guard.
@@ -21,7 +21,8 @@ import harness as hz  # noqa: E402
 import oracle as o  # noqa: E402
 
 LIMB_CRT = 8
-DEFAULTS = {(8, 9): 1, (9, 0): 1 | 2 | 4 | LIMB_CRT | 16 | 32 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768}   # keep equal to kSeqClasses in src/host/seq_config.hpp (tests/test_seq_table.cpp checks the same rows without a GPU)
+DEFAULTS = {(8, 9): 1, (9, 0): 1 | 2 | 4 | LIMB_CRT | 16 | 32 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768}
+DEFAULTS[(10, 0)] = DEFAULTS[(9, 0)]   # B200: the sm_90 set (issue 109)   # keep equal to kSeqClasses in src/host/seq_config.hpp (tests/test_seq_table.cpp checks the same rows without a GPU)
 
 
 def main():

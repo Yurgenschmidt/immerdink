@@ -64,7 +64,7 @@ They are now **5/9 and 8/9 of the device's L2** (`host/analysis.hpp` `k1_l2_fit_
 |---|---|---|---|
 | RTX 4090 | 72 MiB | 40.0 MiB | 64.0 MiB, exactly the old values (`test_l2_knobs`), so every 4090 launch is unchanged |
 | H100 | 50 MiB | 27.8 | 44.4 |
-| H200 | 50 MiB (the H100's die; not read from a card yet) | 27.8 | 44.4 |
+| H200 | 60 MiB (reported by the card) | 33.3 | 53.3 |
 | RTX PRO 6000 | 128 MiB | 71.1 | 113.8 |
 
 The change affects only the schedule of K1, never its result (S and γ are exact and order-independent), so output hashes are unchanged by construction. The 8/9 and 5/9
@@ -83,7 +83,7 @@ here as a formula because R_K4 comes from issue 16's verdict; R2 fixes the numbe
 Design direction 1 above, built and checked offline.
 
 * **Algorithm** (`spec/crt_f64.py`, the exact model; `spec/params.py` certificate `cert_crt_f64` and the generated table `kF64Crt`; device code `crt_f64_elem` in `src/contract.cu`). The reference adds `M_l y_l` to a running word with a conditional subtraction of P at every one of the N
-  steps. Here `K_l = q_l M_l < P` is cut into J limbs of 40 bits (J = 3 up to N = 15, 4 up to N = 20), `S = sum_l K_l W_l` is the sum of the residues times these constants, congruent to the reference's value modulo P (`K_l W_l - M_l ((q_l W_l) mod p_l)` is a multiple of P),
+  steps. Here `K_l = q'_l M_l < P` (`q'_l = q_l 2^32 mod p_l` since DESIGN v1.30, because `W_l` is stored with the factor `2^-32`; before, `q_l`) is cut into J limbs of 40 bits (J = 3 up to N = 15, 4 up to N = 20), `S = sum_l K_l W_l` is the sum of the residues times these constants, congruent to the reference's value modulo P (`K_l W_l - M_l ((q'_l W_l) mod p_l)` is a multiple of P),
   and the J limb sums `s_j = sum_l W_l k_lj` are formed by one fused multiply-add per limb per term: they are integers below 2^53 whatever the order (every term is nonnegative), so they are exact. The quotient `t = floor(fl(S) / P - 2^-30)` comes from the Horner sum of the limbs and one fused
   multiply-add with 1/P; it is never above the true quotient and at most one below (the error is below 2^-37, the bias 2^-30 absorbs it; without the bias the estimate overshoots, 13,248 cases found). `r_j = s_j - t P_j` is exact, the limbs are carried into 32-bit words and one conditional subtraction of P leaves the same `x` in [0, P) as the
   reference; `crt_finish` and `round_scaled` follow unchanged, so the result is bit-identical by construction.

@@ -10,8 +10,16 @@
 // Several shapes go over 2^32 elements on purpose: an unsigned 32-bit index passes every test
 // between 2^31 and 2^32. A gap in a strided tensor holds NaN, and so does C before a beta = 0 call.
 //
+// The emu_ cases run IMD_EMULATE with a free group n over 2^31 (DESIGN §5 row 5), where K4 splits n and
+// K5 indexes it. The call needs 97 GB; a dense B would add 34 GB, so q is a broadcast index of B (stride
+// 0) and C is constant along q, the fastest. An element never written stays NaN, and one read from 2^31
+// elements away has p off by 524288, for which `digit` differs; an error within one q block does not show.
+//
 // Each case runs alone and is skipped (and counted as skipped) when the card has too little free
-// memory. Exit code: 1 = a failure, 77 = no large case fitted, 0 = everything that ran is right.
+// memory. The k_ cases are a single tile with k = 2^31, so one SM does all 8.8e12 multiply-adds:
+// about 35 s at an H100's FP64 peak, but about half an hour where FP64 runs at 1/64 of the FP32
+// rate (RTX 4090, L40S, RTX PRO). There they run only if the argument asks for them (k_).
+// Exit code: 1 = a failure, 77 = no large case ran, 0 = everything that ran is right.
 //   test_hwgemm_sizes [case name prefix]
 #include <cuda_runtime.h>
 
@@ -28,6 +36,7 @@
 
 extern "C" void imd_test_set_hw_own(int32_t on);
 extern "C" int imd_test_plan_hw_tile(imd_plan_t plan, int32_t* tile);
+extern "C" int imd_test_set_k5_crt(int variant);
 
 #define CK(x)                                                                                 \
   do {                                                                                        \
@@ -116,8 +125,10 @@ struct Case {
   std::vector<int64_t> sa;  // A's strides (empty: dense, the last index fastest)
   int64_t k_slab;
   double alpha, beta;
-  bool own;                 // also send a fully affine call through the own kernel
+  bool own;                 // also send a fully affine call through the own kernel; emulated: also K5's integer CRT (64-bit indices)
   bool large;
+  int moduli = 0;           // N of an IMD_EMULATE call (0: IMD_HWGEMM)
+  std::vector<int64_t> sb = {};  // B's strides (empty: dense); a stride of 0 is a broadcast index, which leaves C's value alone
 };
 
 Tensor tensor(const char* lab, const Case& c, int which) {
@@ -126,7 +137,9 @@ Tensor tensor(const char* lab, const Case& c, int which) {
   t.n = 1, t.span = 1;
   for (int d = t.rank - 1; d >= 0; --d) {
     t.ext[d] = c.ext.at(lab[d]);
-    t.stride[d] = which == 0 && !c.sa.empty() ? c.sa[static_cast<size_t>(d)] : t.n;
+    t.stride[d] = which == 0 && !c.sa.empty()   ? c.sa[static_cast<size_t>(d)]
+                  : which == 1 && !c.sb.empty() ? c.sb[static_cast<size_t>(d)]
+                                                : t.n;
     t.n *= t.ext[d];
     t.span += (t.ext[d] - 1) * t.stride[d];
     // a contracted label has different salts in A and B; a batch label enters through A only
@@ -134,6 +147,8 @@ Tensor tensor(const char* lab, const Case& c, int which) {
     t.salt[d] = which == 1 && !in_c                         ? lab[d] + 256
                 : which == 1 && std::strchr(c.a, lab[d])    ? -1
                                                             : lab[d];
+    const char* in_b = std::strchr(c.b, lab[d]);
+    if (!c.sb.empty() && in_b && c.sb[static_cast<size_t>(in_b - c.b)] == 0) t.salt[d] = -1;
   }
   return t;
 }
@@ -150,13 +165,14 @@ enum Result { kOk, kFail, kSkip };
 // One contraction and its check; corrupt: change one element of the result first (the check
 // itself must notice: exactly one wrong element).
 Result run_one(imd_handle_t h, const Case& c, bool own, bool corrupt) {
-  const std::string name = std::string(c.name) + (own ? " (own kernel)" : "") + (corrupt ? " (corrupted)" : "");
+  const std::string name = std::string(c.name) + (!own ? "" : c.moduli ? " (integer CRT)" : " (own kernel)") + (corrupt ? " (corrupted)" : "");
   const Tensor T[3] = {tensor(c.a, c, 0), tensor(c.b, c, 1), tensor(c.c, c, 2)};
   int32_t lab[3][kMaxRank];
   const imd_tensor_t A = descriptor(T[0], c.a, lab[0]), B = descriptor(T[1], c.b, lab[1]),
                      C = descriptor(T[2], c.c, lab[2]);
   imd_options_t o{};
   o.struct_size = sizeof o, o.num_moduli = 8, o.rounding = IMD_RN, o.mode = IMD_HWGEMM;
+  if (c.moduli) o.num_moduli = c.moduli, o.residue_group = 1, o.mode = IMD_EMULATE;
   o.k_slab = c.k_slab;
   size_t ws = 0;
   imd_status_t st = imd_workspace_size(&A, &B, &C, &o, &ws);
@@ -204,9 +220,11 @@ Result run_one(imd_handle_t h, const Case& c, bool own, bool corrupt) {
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
     CK(cudaEventRecord(e0));
-    imd_test_set_hw_own(own);
+    imd_test_set_hw_own(own && !c.moduli);
+    if (own && c.moduli) (void)imd_test_set_k5_crt(0);
     st = imd_contract(plan, c.alpha, p[0], p[1], c.beta, p[2], w, ws, nullptr);
     imd_test_set_hw_own(0);
+    (void)imd_test_set_k5_crt(-1);
     CK(cudaEventRecord(e1));
     CK(cudaEventSynchronize(e1));
     CK(cudaEventElapsedTime(&ms, e0, e1));
@@ -270,6 +288,9 @@ int main(int argc, char** argv) {
       // the largest K of one GEMM, and slabs beyond it
       {"k_max", "k", "k", "", {{'k', G - 16}}, {}, 0, 1, 0, false, true},
       {"k_slabs", "k", "k", "", {{'k', G + 40}}, {}, int64_t{1} << 30, 1, 0, false, true},
+      // emulated: n = 2^31 + 4096, about 97 GB
+      {"emu_small", "k", "kpq", "pq", {{'k', 2}, {'p', 4099}, {'q', 40}}, {}, 0, 3, -2, true, false, 2, {4099, 1, 0}},
+      {"emu_n", "k", "kpq", "pq", {{'k', 2}, {'p', 524289}, {'q', 4096}}, {}, 0, 1, 0, true, true, 2, {524289, 1, 0}},
   };
   cudaDeviceProp prop;
   CK(cudaGetDeviceProperties(&prop, 0));
@@ -277,8 +298,15 @@ int main(int argc, char** argv) {
   imd_handle_t h = nullptr;
   if (imd_create(&h) != IMD_STATUS_SUCCESS) return 1;
   int n[3] = {0, 0, 0}, large_run = 0;
+  int fp64_ratio = 0;  // FP32 over FP64 throughput
+  CK(cudaDeviceGetAttribute(&fp64_ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, 0));
   for (const Case& c : cases) {
     if (std::strncmp(c.name, only, std::strlen(only)) != 0) continue;
+    if (std::strncmp(c.name, "k_", 2) == 0 && fp64_ratio > 8 && std::strncmp(only, "k_", 2) != 0) {
+      std::printf("skip  %s: one tile on one SM, FP64 at 1/%d of FP32: too slow here\n", c.name, fp64_ratio);
+      ++n[kSkip];
+      continue;
+    }
     for (int own = 0; own <= (c.own ? 1 : 0); ++own) {
       const Result r = run_one(h, c, own != 0, false);
       ++n[r];

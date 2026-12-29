@@ -19,6 +19,13 @@ static double dabs(double x) { return x < 0 ? -x : x; }
 #endif
 
 static int failures = 0;
+/* host API 30 (DESIGN §6c.12): an on_skip that counts the reports and keeps the last reason */
+static int skip_n = 0;
+static int32_t skip_last = 0;
+static void count_skip(void* ctx, const char* path, int32_t reason) {
+  (void)ctx, (void)path;
+  ++skip_n, skip_last = reason;
+}
 
 #define CHECK(cond)                                         \
   do {                                                      \
@@ -513,10 +520,15 @@ int main(void) {
      * at 3888, dram_gather_ratio at 3896 */
     CHECK(offsetof(imd_perf_calib_t, peak_fp64_tc_flops_per_s) == 3744 &&
           offsetof(imd_perf_calib_t, hw_family) == 3752);
-    CHECK(sizeof(imd_perf_calib_t) == 3904 && offsetof(imd_perf_calib_t, dram_stream_bytes_per_s) == 3888 &&
+    CHECK(offsetof(imd_perf_calib_t, kernels) == 3904 && offsetof(imd_perf_calib_t, dram_stream_bytes_per_s) == 3888 &&
           offsetof(imd_perf_calib_t, dram_gather_ratio) == 3896 && IMD_HOST_API_VERSION >= 28);
     CHECK(offsetof(imd_perf_calib_t, to_pack) == 3760 &&
-          IMD_PERF_TO_PACK_CAPACITY == 16 && IMD_PERF_TO_PACK_COUNT == 13);
+          IMD_PERF_TO_PACK_CAPACITY == 16 && IMD_PERF_TO_PACK_COUNT == 14);
+    /* v30 (DESIGN §6c.12, §6c.14): 4024, kernels, cc_major, cc_minor, source at 3904..3916, library at
+     * 3920, scope at 3968, l2_physical_bytes at 4016 */
+    CHECK(sizeof(imd_perf_calib_t) == 4024 && offsetof(imd_perf_calib_t, source) == 3916 && offsetof(imd_perf_calib_t, l2_physical_bytes) == 4016 &&
+          offsetof(imd_perf_calib_t, library) == 3920 && offsetof(imd_perf_calib_t, scope) == 3968 &&
+          IMD_HOST_API_VERSION >= 30);
     CHECK(offsetof(imd_perf_calib_t, energy_byte_f_pj) == 3672 &&
           offsetof(imd_perf_calib_t, pack_l2_hit_bytes) == 3680 && IMD_HOST_API_VERSION >= 13);
     CHECK(offsetof(imd_perf_calib_t, clock_boost_mhz) == 3688 &&
@@ -531,7 +543,7 @@ int main(void) {
           strcmp(imd_perf_param_name(IMD_PERF_CLASS_KL, 4), "chain") == 0 &&
           IMD_PERF_CLASS_KL * IMD_PERF_MAX_PARAMS + 4 == 16);
     CHECK(sizeof(imd_perf_phase_t) == 96 &&
-          sizeof(imd_perf_t) == 2000 && sizeof(imd_perf_candidate_t) == 232 &&
+          sizeof(imd_perf_t) == 2008 && offsetof(imd_perf_t, floor_s) == 2000 && sizeof(imd_perf_candidate_t) == 232 &&
           sizeof(imd_perf_rank_request_t) == 120 && sizeof(imd_perf_request_t) == 48);
     /* v16 (§6i.5): appended HWGEMM fields (v8: 1976, 192, 96) */
     CHECK(offsetof(imd_perf_t, uncalibrated_phases) == 1976 && offsetof(imd_perf_t, hw_slabs) == 1992 &&
@@ -907,6 +919,9 @@ int main(void) {
       size_t hn = 0;
       int32_t mk = -1;
       imd_perf_calib_error_t e;
+      /* the shipped H100 and H200 tables were measured with kernel set 1; the library has set 3 */
+      const int32_t kH90 = IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_KERNELS;
+      CHECK(IMD_PERF_SM90_KERNELS == 3);
       memset(&card, 0, sizeof card);
       card.struct_size = sizeof card, card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
       strcpy(card.name, "NVIDIA H200");
@@ -914,18 +929,18 @@ int main(void) {
       hc.struct_size = sizeof hc;
       CHECK(IMD_HOST_API_VERSION >= 17 && offsetof(imd_perf_calib_t, sm90_kernels) == 12);
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
-            mk == IMD_PERF_MARK_APPROXIMATE && hc.sm90_kernels == IMD_PERF_SM90_KERNELS &&
+            mk == kH90 && hc.sm90_kernels == 1 &&
             hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0 &&
             hc.param[IMD_PERF_PARAM_KL_DROP_SLOT] == 0);
       CHECK(strcmp(hc.gpu, "NVIDIA H200") == 0);
       /* the H100 table: picked by the card's full name, no OTHER_CARD; another sm_90 name keeps the H200 table */
       strcpy(card.name, "NVIDIA H100 80GB HBM3");
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
-            mk == IMD_PERF_MARK_APPROXIMATE && strcmp(hc.gpu, "NVIDIA H100 80GB HBM3") == 0 &&
-            hc.sm90_kernels == IMD_PERF_SM90_KERNELS && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0);
+            mk == kH90 && strcmp(hc.gpu, "NVIDIA H100 80GB HBM3") == 0 &&
+            hc.sm90_kernels == 1 && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] > 0);
       strcpy(card.name, "NVIDIA H100 PCIe");
       CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
-            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_OTHER_CARD) && strcmp(hc.gpu, "NVIDIA H200") == 0);
+            mk == (kH90 | IMD_PERF_MARK_OTHER_CARD) && strcmp(hc.gpu, "NVIDIA H200") == 0);
       /* compute capability 12.0: the RTX PRO 6000 Blackwell table, no sm90 class; OTHER_CARD for another 12.0 card */
       card.cc_major = 12, card.sm_count = 188;
       strcpy(card.name, "NVIDIA RTX PRO 6000 Blackwell Server Edition");
@@ -946,11 +961,11 @@ int main(void) {
         size_t i, touched = 0;
         memset(&h17, 0x5a, sizeof h17);
         h17.struct_size = (uint32_t)v17;
-        CHECK(imd_perf_calib_for_device(&card, &h17, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE &&
+        CHECK(imd_perf_calib_for_device(&card, &h17, &mk) == IMD_STATUS_SUCCESS && mk == kH90 &&
               h17.struct_size == v17 && h17.sm90_kernels == hc.sm90_kernels);
         for (i = v17; i < sizeof h17; ++i) touched += ((const unsigned char*)&h17)[i] != 0x5a;
         CHECK(touched == 0);
-        CHECK(imd_perf_marks(&h17, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
+        CHECK(imd_perf_marks(&h17, NULL, &mk) == IMD_STATUS_SUCCESS && mk == kH90);
         {  /* uncalibrated_phases is read only from a prediction that has it */
           static imd_perf_t pr;
           pr.struct_size = sizeof pr, pr.uncalibrated_phases = 1;
@@ -961,11 +976,85 @@ int main(void) {
         h17.struct_size = (uint32_t)v17 - 8;
         CHECK(imd_perf_calib_for_device(&card, &h17, &mk) == IMD_STATUS_INVALID_VALUE);
       }
-      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_APPROXIMATE);
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == kH90);
       CHECK(imd_perf_marks(NULL, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+      /* host API 29 (issue 109): compute capability 10.0 takes the predicted B200 table: the encode form alone */
+      CHECK(IMD_PERF_MARK_PREDICTED == 32 && IMD_HOST_API_VERSION >= 29);
+      card.cc_major = 10, card.sm_count = 148;
+      strcpy(card.name, "NVIDIA B200");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS &&
+            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_PREDICTED) && strcmp(hc.gpu, "NVIDIA B200") == 0 &&
+            hc.sm_count == 148 && hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 1] == 0 &&
+            hc.param[IMD_PERF_CLASS_SM90 * IMD_PERF_MAX_PARAMS + 2] > 0);
+      CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS &&
+            mk == (IMD_PERF_MARK_APPROXIMATE | IMD_PERF_MARK_PREDICTED));
+      card.cc_minor = 3;  /* B300: no table of its own */
+      strcpy(card.name, "NVIDIA B300");
+      CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_OTHER_CARD &&
+            strcmp(hc.gpu, "NVIDIA GeForce RTX 4090") == 0);
+      card.cc_major = 9, card.cc_minor = 0, card.sm_count = 132;
+      strcpy(card.name, "NVIDIA H200");
+      CHECK(imd_perf_calib_for_device(&card, &hc, NULL) == IMD_STATUS_SUCCESS);
       CHECK(imd_perf_marks(NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
       CHECK(imd_perf_calib_for_device(NULL, &hc, &mk) == IMD_STATUS_INVALID_VALUE &&
             imd_perf_calib_for_device(&card, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
+      {  /* host API 30 (DESIGN §6c.12): kernel numbers, the lookup without a user table */
+        imd_device_class_t c4;
+        int32_t src = -1;
+        skip_n = 0, skip_last = 0;
+        memset(&c4, 0, sizeof c4);
+        c4.struct_size = sizeof c4, c4.cc_major = 8, c4.cc_minor = 9, c4.sm_count = 128;
+        strcpy(c4.name, "NVIDIA GeForce RTX 4090");
+        CHECK(imd_perf_kernels_id(8, 9) == IMD_PERF_KERNELS && imd_perf_kernels_id(12, 0) == IMD_PERF_KERNELS &&
+              imd_perf_kernels_id(9, 0) == IMD_PERF_SM90_KERNELS && imd_perf_kernels_id(7, 5) == 0 &&
+              imd_perf_kernels_id(-1, 0) == 0 && IMD_PERF_MARK_USER_TABLE == 16);
+        /* "": no user directory; the 4090 gets its own shipped table */
+        memset(&hc, 0x5a, sizeof hc);
+        hc.struct_size = sizeof hc;
+        CHECK(imd_perf_calib_for_device_ex(&c4, "", &hc, &mk, &src, count_skip, NULL) == IMD_STATUS_SUCCESS &&
+              src == IMD_PERF_SOURCE_SHIPPED_CARD && hc.source == src && mk == 0 && skip_n == 0 &&
+              hc.kernels == 0 && hc.library[0] == '\0');
+        /* a 5090 gets the RTX PRO 6000 table as a stand-in; a missing directory is reported, no error */
+        c4.cc_major = 12, c4.cc_minor = 0, c4.sm_count = 170;
+        strcpy(c4.name, "NVIDIA GeForce RTX 5090");
+        CHECK(imd_perf_calib_for_device_ex(&c4, "/nonexistent/immerdink-calib", &hc, &mk, &src, count_skip,
+                                           NULL) == IMD_STATUS_SUCCESS &&
+              src == IMD_PERF_SOURCE_DEFAULT && mk == IMD_PERF_MARK_OTHER_CARD && skip_n == 1 &&
+              skip_last == IMD_PERF_SKIP_UNREADABLE);
+        CHECK(imd_perf_marks(&hc, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+        /* argument checks: a host API 17-sized out, an unsupported card */
+        hc.struct_size = (uint32_t)offsetof(imd_perf_calib_t, kernels);
+        CHECK(imd_perf_calib_for_device_ex(&c4, "", &hc, &mk, &src, NULL, NULL) == IMD_STATUS_INVALID_VALUE &&
+              src == 0 && mk == 0);
+        hc.struct_size = sizeof hc;
+        c4.cc_major = 7, c4.cc_minor = 5;
+        CHECK(imd_perf_calib_for_device_ex(&c4, "", &hc, NULL, NULL, NULL, NULL) == IMD_STATUS_NOT_SUPPORTED &&
+              imd_perf_calib_for_device_ex(NULL, "", &hc, NULL, NULL, NULL, NULL) == IMD_STATUS_INVALID_VALUE);
+        /* back to the H200 table for the checks below */
+        CHECK(imd_perf_calib_for_device(&card, &hc, &mk) == IMD_STATUS_SUCCESS && strcmp(hc.gpu, "NVIDIA H200") == 0);
+      }
+      {  /* the keys: parsed, formatted back, marked; a kernel number of another build is OTHER_KERNELS */
+        static char kt[16700];
+        static imd_perf_calib_t k4;
+        size_t kn = 0;
+        memset(&k4, 0, sizeof k4);
+        k4.struct_size = sizeof k4;
+        CHECK(imd_perf_calib_default(&k4) == IMD_STATUS_SUCCESS &&
+              imd_perf_calib_format(&k4, kt, sizeof kt - 64, &kn) == IMD_STATUS_SUCCESS);
+        snprintf(kt + strlen(kt), 64, "cc = 8.9\nkernels = %d\nlibrary = abc1234\nscope = full\n", IMD_PERF_KERNELS);
+        CHECK(imd_perf_calib_parse(kt, strlen(kt), &k4, NULL) == IMD_STATUS_SUCCESS && k4.cc_major == 8 &&
+              k4.cc_minor == 9 && k4.kernels == IMD_PERF_KERNELS && strcmp(k4.library, "abc1234") == 0 &&
+              strcmp(k4.scope, "full") == 0 && k4.source == 0);
+        CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_SUCCESS && mk == 0);
+        k4.kernels = IMD_PERF_KERNELS + 1;
+        CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_OTHER_KERNELS);
+        k4.kernels = 0;  /* cc without kernels is not a calibration */
+        CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
+        k4.kernels = IMD_PERF_KERNELS, k4.source = IMD_PERF_SOURCE_USER;
+        CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_SUCCESS && mk == IMD_PERF_MARK_USER_TABLE);
+        k4.cc_major = 9, k4.cc_minor = 0;  /* a 9.0 table without the sm90 class */
+        CHECK(imd_perf_marks(&k4, NULL, &mk) == IMD_STATUS_INVALID_VALUE);
+      }
       /* a version-6 struct cannot hold the class: refused by the parser, not folded */
       CHECK(imd_perf_calib_format(&hc, ht, sizeof ht, &hn) == IMD_STATUS_SUCCESS);
       memset(&e, 0, sizeof e);
@@ -996,6 +1085,7 @@ int main(void) {
     CHECK(strcmp(imd_perf_class_name(IMD_PERF_CLASS_TO_PACK), "to_pack") == 0 &&
           strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6_SHIFT), "k6_shift") == 0 &&
           strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6X_MARKED), "k6x_marked") == 0 &&
+          strcmp(imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_K6_SMALL), "k6_small") == 0 &&
           imd_perf_param_name(IMD_PERF_CLASS_TO_PACK, IMD_PERF_TO_PACK_COUNT) == NULL);
 
     /* predict: KF, the later groups' packs, K4, K5, the call term */

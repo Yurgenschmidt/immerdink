@@ -49,7 +49,7 @@ void check_k4(const ExecPlan& e, const imd_perf_calib_t& cal, const PerfPhases& 
       const double by = double(L.zc) * double(e.m + L.nc) * double(L.kc) + plane * (L.k0 > 0 ? 2 : 1);
       bytes += by, group += by, ops += 2 * plane * double(k64);
       s->z += L.z0 > 0, s->n += L.j0 > 0, s->k += L.k0 > 0;
-      if (k4_wgmma_pick(wl, false).variant >= 0) {
+      if (k4_wgmma_pick(wl, false, IMD_TABLE_SM90).variant >= 0) {
         ++fast;
         const int64_t waves = up(2 * up(up(e.m, 128), 2) * up(L.nc, 256) * L.zc, sms);
         w += double(waves), wk += double(waves) * double(L.kc);

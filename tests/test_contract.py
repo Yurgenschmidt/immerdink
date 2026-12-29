@@ -937,7 +937,7 @@ def suite_api(lib, cuda, verbose):
               (mat(2, 2, 179 * 179 + 1), 2, hz.RN, hz.EMULATE, "NOT_SUPPORTED"),
               (mat(2, 2, 179 * 179 + 1), 2, hz.TRUNC, hz.EMULATE, "SUCCESS"),
               (mat(2, 2, 179 * 179 + 1), 2, hz.RN, hz.DIRECT, "SUCCESS"),
-              (mat(2**31, 1, 2), 9, hz.RN, hz.EMULATE, "INVALID_VALUE"),   # GemmCoord (row 5)
+              (mat(2**31 - 127, 2, 2), 9, hz.RN, hz.EMULATE, "INVALID_VALUE"),   # GemmCoord (row 5)
               (mat(0, 1, 2), 9, hz.RN, hz.EMULATE, "SUCCESS"),
               # native FP64 needs FP64 tensor cores (DESIGN §6h.7)
               (mat(8, 8, 8), 9, hz.RN, hz.HWGEMM, "SUCCESS" if cc_major >= 8 else "NOT_SUPPORTED")]

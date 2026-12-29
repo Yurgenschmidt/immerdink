@@ -132,7 +132,7 @@ def row(R, name, X, E, N, F=None, lanes=256, below=0, group=1):
     m, c = R.m, R.m.Const(N)
     F = F or [0] * len(X)
     assert all(abs(x) <= c.T**2 for x in X)
-    W = [[x % p for p in c.p] for x in X]
+    W = [o.stored(x, c.p) for x in X]
     want = reference(X, E, F, N)
     Er, Emax, bad = m.k6p_state([min(E) - below, max(E)], [0], F, [0])
     for fast in (True, False):
@@ -179,7 +179,7 @@ def cases(R, N, rng, scale=1):
     row(R, "zero rows", [0] * 50 + [T2 // 3], [0] * 50 + [71], N)
     k = min(1500, (c.T - 1)**2)
     row(R, "long sums", [T2 // rng.choice((3, 5, 7, 11))] * k, [9] * k, N, lanes=1)
-    worst = max(range(1, min(T2, 3000)), key=lambda x: float(R.m.fixed([x % p for p in c.p], c) - Q(x << 64, c.P)) / x**.5)
+    worst = max(range(1, min(T2, 3000)), key=lambda x: float(R.m.fixed(o.stored(x, c.p), c) - Q(x << 64, c.P)) / x**.5)
     row(R, "long sums", [worst] * k, [9] * k, N)
     for t in range(2 * scale):                                            # edges of the range of E
         k = rng.choice((1, 5, 60))
@@ -416,6 +416,10 @@ def long_rows(rng):
 
 
 MUTANTS = {
+    "K6S: one end of the interval": ("if hi != lo or hi > params", "if hi > params"),
+    "K6S: kappa dropped in rho4": ("return float((2 * c.T - ceil_sqrt(k))**2) * 0.25", "return float((2 * c.T)**2) * 0.25"),
+    "K6S: E_r not added": ("return hi + Er, out", "return hi, out"),
+    "K6S: d from the row's first E": ("d = min(e - Er, DCAP)\n        assert d >= 0, \"E_r must be <= every E\"\n        v = x", "d = min(abs(E[0] - Er), DCAP)\n        v = x"),
     "W read as signed bytes": ("w * r for w, r in zip(c.w, W)", "w * (r - 256 * (r > 127)) for w, r in zip(c.w, W)"),
     "X not corrected by the residues": ("return s64(h + u + 256 * (j - 2))", "return s64(h)"),
     "X corrected modulo 256 only": ("256 * (j - 2)", "0"),
