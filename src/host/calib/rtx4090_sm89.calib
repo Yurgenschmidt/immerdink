@@ -221,3 +221,6 @@ to_pack.k6_block = 1.8
 to_pack.k6x_launch = 3000
 to_pack.k6x_row = 1.5
 to_pack.k6x_marked = 0.118
+# K6S (N <= 6), ns per element and modulus: one Shift tile (a 256 b 8 c 64 d 1470) at N 4, 5, and 6 at 450 W;
+# the rate from DRAM, as for k6_shift (h 0.08 to 0.12 taken out), within 2 %
+to_pack.k6_small = 0.0044

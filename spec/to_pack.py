@@ -1,7 +1,7 @@
 """DESIGN §6j (v1.26): imd_contract_to_pack, a bit-exact model of its three kernels.
 
 What it computes. A contraction C = A B (alpha = 1, beta = 0, mode EMULATE, N = 2..8, RN) ends with its residues W: for
-every output element h, the N bytes W_l(h) = X(h) mod p_l of the exact integer X(h) (DESIGN §3.5), and the shift
+every output element h, the N bytes W_l(h) = X(h) J_l^-1 mod p_l of the exact integer X(h) (J_l = 2^32 mod p_l, 1 for p_l = 256; DESIGN §3.5), and the shift
 E(h) = sigma_i + tau_j of its row and column (§3.2). imd_contract_to_pack writes, from W alone, the bytes that
 imd_contract followed by imd_pack of C under a reader's pack descriptor would write (§6b.4): per reader row the shift
 sigma', the flag and N planes of residues of a' = RN(D 2^sigma'), D = RN53(X 2^-E). No FP64 C is formed.
@@ -39,6 +39,7 @@ DCAP = params.TO_PACK_DCAP
 E_LO, E_HI = params.TO_PACK_E_LO, params.TO_PACK_E_HI
 S_MIN = 2.0 ** params.TO_PACK_S_MIN_EXP
 T_CLAMP = params.TO_PACK_T_CLAMP
+SMALL_N_MAX = params.TO_PACK_SMALL_N_MAX     # K6S serves N <= this (the tests' hook changes it)
 K6_LANES, K6_GROUP = 256, 4                  # the library's K6: 256 threads, 4 consecutive elements each per step
 MAGIC = 6755399441055744.0                   # 1.5 2^52: x + MAGIC rounds x to an integer, ties to even
 M64 = (1 << 64) - 1
@@ -46,7 +47,7 @@ POISON = 0xA5                                # the model's output buffer starts 
 
 
 class Const:
-    """Per N: the moduli, P, H, T, the CRT weights M_l, q_l and the fixed-point weights w_l (params.to_pack_constants)."""
+    """Per N: the moduli, P, H, T, the CRT weights M_l, qs_l (of a stored byte, §3.5) and the fixed-point weights w_l (params.to_pack_constants)."""
     _cache = {}
 
     def __new__(cls, N):
@@ -54,7 +55,7 @@ class Const:
             return cls._cache[N]
         c = super().__new__(cls)
         tc = params.to_pack_constants(N)
-        c.N, c.p, c.P, c.T, c.M, c.q, c.w, c.B = N, tc["moduli"], tc["P"], tc["T"], tc["M"], tc["q"], tc["w"], tc["B"]
+        c.N, c.p, c.P, c.T, c.M, c.qs, c.w, c.B = N, tc["moduli"], tc["P"], tc["T"], tc["M"], tc["qs"], tc["w"], tc["B"]
         c.H = (c.P - 1) // 2
         cls._cache[N] = c
         return c
@@ -185,7 +186,9 @@ def elem(z, r0, r1, E, sigma, c):
 
 
 def k6_row(W, E, Er, c, lanes=256, probe=None, stat=None, group=1):
-    """K6 on one reader row: (sigma', [a']) or None (marked for K6X)."""
+    """K6 on one reader row: (sigma', [a']) or None (marked for K6X). K6S for N <= SMALL_N_MAX."""
+    if c.N <= SMALL_N_MAX:
+        return small_row(W, E, Er, c, lanes, stat, group)
     z = [fixed(w, c) for w in W]
     sig = pass1(z, E, Er, len(W), c, lanes, probe, group)
     if sig is None:
@@ -199,10 +202,60 @@ def k6_row(W, E, Er, c, lanes=256, probe=None, stat=None, group=1):
     return sig, [elem(zz, w[0], w[1], e, sig, c) for zz, w, e in zip(z, W, E)]
 
 
+# ---- K6S, for small N -------------------------------------------------------------------------
+@functools.lru_cache(maxsize=None)
+def rho4(c, k):
+    """RN((2T - kappa)^2 / 4): the shift rule in the scale of a' (L8f)."""
+    return float((2 * c.T - ceil_sqrt(k))**2) * 0.25
+
+
+def small_x(W, c):
+    """R9: X of one element as K6S forms it, exact (N <= 6)."""
+    if not hasattr(c, "small"):
+        c.small = params.to_pack_small_constants(c.N)
+    return float(params.to_pack_small_decode(W, c.small))
+
+
+def small_row(W, E, Er, c, lanes, stat=None, group=1):
+    """K6S on one reader row (L8f): v = X 2^-d, d = min(E - E_r, 400), s = sum v^2, and sigma' - E_r =
+    f = floor(log4(rho4 / s)) when both ends s (1 +- 2^-34) agree and f <= 250; else None. The kernel first tries an
+    interval around a 32-bit sum (L8g) and takes this one only if that is undecided; a row the first decides, this one
+    decides too, with the same shift, so neither the bytes nor the marks show which one ran."""
+    k, xs = len(W), [small_x(w, c) for w in W]
+    acc = [0.0] * lanes
+    for h, (x, e) in enumerate(zip(xs, E)):
+        d = min(e - Er, DCAP)
+        assert d >= 0, "E_r must be <= every E"
+        v = x * pow2(-d)
+        t = (h // group) % lanes
+        acc[t] = math.fma(v, v, acc[t])
+    half = lanes >> 1
+    while half:
+        for t in range(half):
+            acc[t] = acc[t] + acc[t + half]
+        half >>= 1
+    s = acc[0]
+    if s == 0.0:
+        _add(stat, "rows zero")
+        return 0, [0] * k
+    eta, r4 = float(params.TO_PACK_SMALL_ETA), rho4(c, k)
+    hi, lo = log4_floor(r4 / (s * (1.0 + eta))), log4_floor(r4 / (s * (1.0 - eta)))
+    if hi != lo or hi > params.TO_PACK_SMALL_F_MAX:
+        _add(stat, "rows undecided")
+        return None
+    _add(stat, "rows K6")
+    _add(stat, "elements K6", k)
+    out = []
+    for x, e in zip(xs, E):
+        b = bits(x * pow2(hi - min(e - Er, DCAP)) + MAGIC)
+        out.append((b & 0xFFFFFFFF) - ((1 - ((b >> 51) & 1)) << 32))
+    return hi + Er, out
+
+
 # ---- K6X: the exact path --------------------------------------------------------------------------------------------
 def crt_exact(W, c):
-    """The integer X in [-P/2, P/2) with X = W_l mod p_l (§3.6)."""
-    x = sum(m * ((q * r) % p) for m, q, r, p in zip(c.M, c.q, W, c.p)) % c.P
+    """The integer X in [-P/2, P/2) whose stored bytes are W_l (§3.5, §3.6)."""
+    x = sum(m * ((q * r) % p) for m, q, r, p in zip(c.M, c.qs, W, c.p)) % c.P
     return x - c.P if x > c.H else x
 
 

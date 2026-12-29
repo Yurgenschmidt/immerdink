@@ -65,7 +65,8 @@ CURRENT = [""]     # the suite running (undecided rows per suite)
 REASONS = ["OK", "NO_W", "MODULI", "ROUNDING", "MODES", "ROW_LENGTH"]
 STATS = {"cases": 0, "bytes": 0, "rows": 0, "flag1_rows": 0, "zero_rows": 0, "roles": set(),
          "formats": set(), "refusals": set(), "statuses": set(), "rows_ts": 0, "rows_undecided": 0,
-         "word_cases": 0, "shift_cases": 0, "long_loads": set(), "k6_index": set(), "query_loads": set()}
+         "word_cases": 0, "shift_cases": 0, "long_loads": set(), "k6_index": set(), "query_loads": set(),
+         "small_paths": set()}
 K6_LOADS, K6_INDEX = ("byte", "word", "shift"), ("tv", "tg")
 SUITE_UNDECIDED = {}
 
@@ -91,10 +92,14 @@ def bind(lib):
         L_.imd_test_set_to_pack_mark_all.restype = C.c_int
         L_.imd_test_to_pack_doubles.argtypes = [C.c_int, C.c_int64, C.POINTER(C.c_double)]
         L_.imd_test_to_pack_doubles.restype = C.c_int
+        L_.imd_test_set_to_pack_small.argtypes = [C.c_int]
+        L_.imd_test_set_to_pack_small.restype = C.c_int
         L_.imd_test_set_to_pack_vectors.argtypes = [C.c_int]
         L_.imd_test_set_to_pack_vectors.restype = C.c_int
         L_.imd_test_k6_launch_counts.argtypes = [C.c_int, C.POINTER(C.c_int64)]
         L_.imd_test_k6_launch_counts.restype = C.c_int
+        L_.imd_test_k6s_launch_count.argtypes = [C.c_int]
+        L_.imd_test_k6s_launch_count.restype = C.c_int64
 
 
 def k6_launches(lib):
@@ -224,6 +229,7 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
         a0, l0 = lib.alloc_count(), lib.launch_count()
         if lib.has_test_hooks:
             k6_launches(lib)
+            lib.lib.imd_test_k6s_launch_count(1)
         st = to_pack(lib, plan, opA, opB, rh, dP.value + GUARD, pb, dW.value + GUARD, wsb)
         if st != "SUCCESS":
             raise Fail(f"{name}: imd_contract_to_pack {st}")
@@ -268,6 +274,10 @@ def run_case(lib, cuda, name, A, B, Cd, TA, TB, N, pd, which="", order="desc_for
             if ld is None or ix != want_ix:
                 raise Fail(f"{name}: K6 launches {k6}, expected one with index {want_ix}")
             STATS["k6_index"].add((ld, ix))
+            small, want_small = lib.lib.imd_test_k6s_launch_count(1), int(N <= tpk.SMALL_N_MAX)  # which row kernel ran
+            if small != want_small:
+                raise Fail(f"{name}: N={N}, {small} launches of K6S, expected {want_small}")
+            STATS["small_paths"].update([(ld, ix, pv.k > 4 * tpk.K6_LANES)] * small)
             # host API 27: the query's load is the kernel's, and its records are the index K6 reads
             # without the test hook; both are spec/to_pack.py to_pack_load's
             sl, sr = tpk.to_pack_load(trace["view"], Cd.label, pv, pd.tensor.label)
@@ -450,6 +460,14 @@ def suite_exact(lib, cuda, verbose):
         TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
         run_case(lib, cuda, f"shift to W's end m={m} K=(c, d)=({c}, {d}) N={N}", A, B, Cd, TA, TB, N,
                  reader(Cd, N, (1, 2)), rng=rng, verbose=verbose)
+    # The same loads through K6S (N <= 6), which has loops of its own; own random numbers, so the cases below stay as they were.
+    rng2 = random.Random(3301)
+    for nm, (m, n, k), Kp, N in (("bytes", (5000, 3, 4), (0,), 6), ("bytes", (5000, 3, 4), (0,), 4), ("words", (3, 8192, 4), (1,), 6),
+                                 ("words", (3, 8192, 4), (1,), 3)):
+        A, B, Cd = tc.matrix(rng2, m, n, k, c_jfast=True)
+        TA, TB = tc.gen(rng2, (m, k), "wide"), tc.gen(rng2, (k, n), "wide")
+        run_case(lib, cuda, f"long {nm} k-bar={(m, n)[Kp[0]]} N={N}", A, B, Cd, TA, TB, N, reader(Cd, N, Kp),
+                 rng=rng2, verbose=verbose)
     if not MARK_ALL and STATS["long_loads"] != {"byte", "word", "shift"}:
         raise Fail(f"long rows: K6's loads {sorted(STATS['long_loads'])}, not byte, word and shift")
     # Both of K6's index layouts on the word and shifted loads: the long rows and a group that reads
@@ -463,6 +481,9 @@ def suite_exact(lib, cuda, verbose):
                 TA, TB = tc.gen(rng, (m, k), "wide"), tc.gen(rng, (k, n), "wide")
                 run_case(lib, cuda, f"long k-bar={n} N={N}, index tv", A, B, Cd, TA, TB, N, reader(Cd, N, (1,)),
                          rng=rng, verbose=verbose)
+            A, B, Cd = tc.matrix(rng2, 3, 8192, 4, c_jfast=True)   # K6S, word load
+            run_case(lib, cuda, "long k-bar=8192 N=4, index tv", A, B, Cd, tc.gen(rng2, (3, 4), "wide"), tc.gen(rng2, (4, 8192), "wide"), 4,
+                     reader(Cd, 4, (1,)), rng=rng2, verbose=verbose)
             A, B = T([5, 7], [I, K]), T([7, 8, 6], [K, J, Y])
             Cd = T([5, 8, 6], [I, J, Y])
             TA, TB = tc.gen(rng, A.extent, "phi"), tc.gen(rng, B.extent, "phi")
@@ -474,6 +495,9 @@ def suite_exact(lib, cuda, verbose):
         both = {(ld, ix) for ld in ("word", "shift") for ix in K6_INDEX}
         if not both <= STATS["k6_index"]:
             raise Fail(f"K6's index layouts: {sorted(STATS['k6_index'])} lack {sorted(both - STATS['k6_index'])}")
+        both = {(ld, ix, True) for ld in ("word", "shift") for ix in K6_INDEX} | {("byte", "tv", True)}
+        if tpk.SMALL_N_MAX and not both <= STATS["small_paths"]:
+            raise Fail(f"K6S's paths on long rows lack {sorted(both - STATS['small_paths'])}")
 
     # Several K chunks and residue groups (writer k = 300, K_c 64, g < N).
     A, B, Cd = tc.matrix(rng, 9, 12, 300)
@@ -792,6 +816,8 @@ def main():
     ap.add_argument("--suite", action="append", choices=sorted(SUITES))
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--mark-all", action="store_true", help="the test hook: K6 marks every row")
+    ap.add_argument("--small", type=int, choices=(0, 1), default=0,
+                    help="the test hook: 0 K6S for N <= 6 (the rule), 1 K6 at every N")
     args = ap.parse_args()
     lib, cuda = hz.Library(args.lib), hz.Cuda()
     bind(lib)
@@ -800,6 +826,11 @@ def main():
             print("FAIL  --mark-all needs a library with the test hooks")
             return 1
         MARK_ALL = True
+    if args.small:
+        if not lib.has_test_hooks or lib.lib.imd_test_set_to_pack_small(args.small) != 0:
+            print("FAIL  --small needs a library with the test hooks")
+            return 1
+        tpk.SMALL_N_MAX = 0
     if args.shim:
         lib.load_alloc_shim(args.shim)
     t0 = time.time()

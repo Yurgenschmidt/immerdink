@@ -35,7 +35,7 @@ FOCUS = (14, 15, 16)          # the N of the Hopper kernels (k5f_crt_n<14,4>) an
 
 
 def residues(x, p):
-    return [x % pl for pl in p]
+    return o.stored(x, p)
 
 
 # ---- 1. the RO emulation -------------------------------------------------------------------------------------------------------------------
@@ -263,7 +263,7 @@ def main():
     per_n = {}
     erng = random.Random(7)
     for N, cref, zlist in T.corpus(random.Random(21)):
-        cases = list(zlist) + [(-1) % cref.P]                        # + the W_l = p_l - 1 vector of test_crt_f64.main
+        cases = list(zlist) + [T.largest(cref)]                        # + the W_l = p_l - 1 vector of test_crt_f64.main
         corpus_total += len(cases)
         try:
             c = models[N] = R.F64CrtRO(N)

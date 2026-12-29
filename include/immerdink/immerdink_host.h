@@ -29,7 +29,7 @@ extern "C" {
  * or a trailing struct field is added; nothing that exists changes meaning or layout, with
  * ONE exception: version 16 changed imd_options_t's layout (it had no struct_size; DESIGN
  * §6i.5), so callers built against 15 or older must be rebuilt. */
-#define IMD_HOST_API_VERSION 31 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
+#define IMD_HOST_API_VERSION 32 /* 2: imd_lowering_t fused, kernel_launches (§6a v1.4);
                                    3: K4 configurations, imd_options_t.k4_tune,
                                       imd_lowering_t sm_count, k4_config, k4_tune_bytes (v1.5);
                                    4: imd_lowering_t fused_large (v1.6);
@@ -86,46 +86,50 @@ extern "C" {
                                   19: 16 and 17 in one library, nothing else new. A version of 19
                                       does not mean that packing in pieces exists;
                                   20-23: no library has these numbers. 20 and 21 were issue 75's batch
-                                      index and staged C, now 31; 22 the user-table line, now 30; 23 the
+                                      index and staged C, now 32; 22 the user-table line, now 30; 23 the
                                       B200 line, now 29;
                                   24: 19 plus contracting a packed operand without its FP64 data
                                       (§6b.12: imd_contract_packed accepts data = NULL for a packed
                                       slot of an IMD_EMULATE plan; flags 1 and 2 give NaN there),
                                       IMD_FEATURE_PACKED_NO_DATA. A version of 24 does not mean
-                                      that 31's features exist;
+                                      that 32's features exist;
                                   25: 24 plus packing in pieces (§6b.12, issue 82; planned as 18):
                                       imd_piece_t, imd_pack_piece_layout, IMD_PIECE_*,
                                       imd_perf_predict_pack_piece, IMD_FEATURE_PACK_PIECES. A version
-                                      of 25 does not mean that 31's features exist;
+                                      of 25 does not mean that 32's features exist;
                                   26: 25 plus a product written as a reader's pack (§6j):
                                       imd_output_pack_t, imd_output_pack_layout,
                                       IMD_OUTPUT_PACK_*, and in immerdink.h imd_contract_to_pack
                                       with IMD_FEATURE_CONTRACT_TO_PACK. A version of 26 does
-                                      not mean that 31's features exist;
+                                      not mean that 32's features exist;
                                   27: 26 plus load and records in imd_output_pack_t
                                       (IMD_OUTPUT_PACK_LOAD_*), and imd_perf_predict_to_pack:
                                       the phases K6P, K6 and K6X (IMD_PERF_CLASS_TO_PACK),
                                       imd_perf_calib_t to_pack with the optional calibration
                                       keys to_pack.* (§6c.13). A version of 27 does not mean
-                                      that 31's features exist;
+                                      that 32's features exist;
                                   28: 27 plus the DRAM floor of the K5 and KL phases
                                       (§6c.1 "DRAM floor"): imd_perf_calib_t
                                       dram_stream_bytes_per_s and dram_gather_ratio with the
                                       optional calibration keys dram.stream_bytes_per_s and
                                       dram.gather_ratio. A version of 28 does not mean that
-                                      31's features exist;
+                                      32's features exist;
                                   29: 28 plus the predicted B200 table (issue 109, §6c.11; planned as 23):
                                       IMD_PERF_MARK_PREDICTED, the sm90 encode form alone
                                       (sm90.wave = sm90.wave_k = 0), compute capability 10.0 in
                                       imd_perf_calib_for_device. A version of 29 does not mean that
-                                      31's features exist;
+                                      32's features exist;
                                   30: 29 plus time tables made by users (§6c.12): calibration keys cc,
                                       kernels, library, scope (imd_perf_calib_t grows by a
                                       version-30 tail), the DRAM floor of a call (§6c.14: key l2_physical_bytes, imd_perf_t floor_s), IMD_PERF_KERNELS, imd_perf_kernels_id,
                                       imd_perf_calib_for_device_ex, IMD_PERF_SOURCE_*,
                                       IMD_PERF_SKIP_*, IMD_PERF_MARK_USER_TABLE. A version of 30
-                                      does not mean that 31's features exist;
-                                  31: 30 plus the native FP64 line (issue 75). IMD_HWGEMM may run a free
+                                      does not mean that 32's features exist;
+                                  31: 30 plus the rate of K6S, imd_contract_to_pack's kernel for
+                                      N <= 6: the optional calibration key to_pack.k6_small
+                                      (IMD_PERF_TO_PACK_K6_SMALL, §6c.13). A version of 31 does not
+                                      mean that 32's features exist;
+                                  32: 31 plus the native FP64 line (issue 75). IMD_HWGEMM may run a free
                                       index as a batch index (§6i.2): m, n, b, the workspace and the
                                       launches reported for such a call are those of the GEMMs that
                                       run. IMD_HWGEMM stages C (§6i.2): imd_options_t.hw_store (was
@@ -206,7 +210,7 @@ typedef struct {
   int32_t k4_tune;       /* IMD_K4_TUNE_OFF (0) | IMD_K4_TUNE_ON (v1.5)     */
   int32_t dtype;         /* IMD_F64 (0)                     (v16) */
   int32_t compute;       /* IMD_COMPUTE_DEFAULT (0)         (v16) */
-  int32_t hw_store;      /* IMD_HWGEMM's store of C (§6i.2, host API 31): 0 = the rule
+  int32_t hw_store;      /* IMD_HWGEMM's store of C (§6i.2, host API 32): 0 = the rule
                             (C staged through PC when that pays), 1 = never staged; other
                             values, or 1 outside IMD_HWGEMM: INVALID_VALUE (was reserved0) */
   int64_t k_slab;        /* 0 = none (v16)                  */
@@ -240,7 +244,7 @@ enum {
   IMD_REGION_W = 7,   /* u8 products, all N planes     */
   IMD_REGION_PA = 8,  /* fp64 packed A (IMD_HWGEMM; host API 15) */
   IMD_REGION_PB = 9,  /* fp64 packed B (IMD_HWGEMM; host API 15) */
-  IMD_REGION_PC = 10, /* fp64 staged C, one group of batches (IMD_HWGEMM; host API 31) */
+  IMD_REGION_PC = 10, /* fp64 staged C, one group of batches (IMD_HWGEMM; host API 32) */
   IMD_REGION_COUNT = 11
 };
 typedef struct {
@@ -667,7 +671,8 @@ enum {
   /* Host API 27 (§6c.13), past IMD_PERF_CLASS_CAPACITY: (to_pack) imd_contract_to_pack's K6P, K6
      and K6X. It has no param[] slots and no band row: its rates are imd_perf_calib_t.to_pack[], and
      its phases' interval is [t, t]. Features x of its phases: K6P {1, rows, elements}; K6 {rows, k,
-     h (the share of K6's second read of W that hits L2), the waves ceil(rows / R), the load
+     h (the share of K6's second read of W that hits L2), the waves ceil(rows / R) (v31: for N <= 6 times K6S's share of
+     k6_block, N k6_small / (k6_word or k6_shift)), the load
      IMD_OUTPUT_PACK_LOAD_*, a (ns per element)}; K6X {1, rows}. */
   IMD_PERF_CLASS_TO_PACK = 16
 };
@@ -760,7 +765,9 @@ enum { IMD_PERF_BAND_SMALL = 0, IMD_PERF_BAND_MID = 1, IMD_PERF_BAND_LARGE = 2 }
  * R = 4 sm_count (K6's resident rows), N the moduli, h = min(1, l2_bytes / (min(rows, R) k N)).
  *   K6P = k6p_launch + k6p_row rows + k6p_elem E
  *   K6  = max(rows (k6_row^p + (a k)^p)^(1/p), ceil(rows / R) k k6_block),  p = k6_p,
- *         a = k6_byte on the BYTE load; else k6_hit + (1 - h) (k6_word or k6_shift - k6_hit)
+ *         a = k6_byte on the BYTE load; else k6_hit + (1 - h) (k6_word or k6_shift - k6_hit);
+ *         v31: for N <= 6 (the kernel K6S) and with k6_small, a and k6_block times N k6_small /
+ *         (k6_word or k6_shift), on the WORD and SHIFT loads
  *   K6X = k6x_launch + k6x_row rows   (no marked rows: which rows K6 marks depends on the data)
  * k6x_marked (per element of a marked row) is documented only, never predicted. */
 enum { IMD_PERF_TO_PACK_K6P_LAUNCH = 0, /* "k6p_launch"  K6P per call                        */
@@ -780,7 +787,10 @@ enum { IMD_PERF_TO_PACK_K6P_LAUNCH = 0, /* "k6p_launch"  K6P per call           
        IMD_PERF_TO_PACK_K6X_ROW = 11,   /* "k6x_row"     K6X per reader row (none marked)    */
        IMD_PERF_TO_PACK_K6X_MARKED = 12,/* "k6x_marked"  K6X per element of a marked row (not
                                            predicted)                                        */
-       IMD_PERF_TO_PACK_COUNT = 13 };
+       IMD_PERF_TO_PACK_K6_SMALL = 13,  /* "k6_small"    v31: K6S (N <= 6) per element and modulus,
+                                           WORD or SHIFT, second read of W from DRAM; absent: the
+                                           rates above at every N                            */
+       IMD_PERF_TO_PACK_COUNT = 14 };
 #define IMD_PERF_TO_PACK_CAPACITY 16    /* imd_perf_calib_t.to_pack slots                   */
 
 /* A calibration (§6c.2): the GPU it describes, the datasheet peaks of the bounds and the
@@ -904,7 +914,9 @@ typedef struct {
 IMD_API imd_status_t imd_perf_calib_default(imd_perf_calib_t* out);
 /* Host API 17 (DESIGN §6c.11). The version of the H100 / H200 encode and GEMM kernels as far as
  * their speed goes: raised by every change that makes a measured table out of date. */
-#define IMD_PERF_SM90_KERNELS 1 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86) */
+#define IMD_PERF_SM90_KERNELS 3 /* 1: direct loads per operand (PR 85), no added GEMM tiles (PR 86);
+                                   2: the INT8 GEMM reduces mod p by Barrett again (mod_p_fold removed);
+                                   3: it stores v 2^-32 mod p instead of v mod p (DESIGN §3.5) */
 /* What to know about a table or a prediction (bits). A marked prediction is still a prediction:
  * nothing is refused. */
 enum { IMD_PERF_MARK_APPROXIMATE = 1,   /* a first table: few measurements, wider errors        */
@@ -935,7 +947,7 @@ IMD_API imd_status_t imd_perf_calib_for_device(const struct imd_device_class_s* 
  * another, that makes a measured table out of date; IMD_PERF_SM90_KERNELS is IMD_TABLE_SM90's.
  * A B200 (10.0) is in the first set but runs the sm_90 pack and CRT kernels: a change to those raises both.
  * A new table set gets its own number. */
-#define IMD_PERF_KERNELS 1
+#define IMD_PERF_KERNELS 2 /* 2: the INT8 GEMM stores v 2^-32 mod p instead of v mod p (DESIGN §3.5) */
 /* The kernel number of the table set imd_device_select gives a compute capability
  * (IMD_PERF_KERNELS or IMD_PERF_SM90_KERNELS); 0 if the card is not supported (below 8.0). */
 IMD_API int32_t imd_perf_kernels_id(int32_t cc_major, int32_t cc_minor);

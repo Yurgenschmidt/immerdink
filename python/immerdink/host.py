@@ -41,7 +41,7 @@ __all__ = ["ImmerdinkError", "HostLibrary", "load", "Desc", "contraction", "work
            "ERR_STATUS", "INFEASIBLE", "PACK_FORMAT", "PACK_FORMAT_A16", "PACK_FORMAT_A64",
            "test_set_k_align", "device_select", "DeviceSelection", "perf_marks", "PERF_MARKS", "PERF_SOURCES", "PERF_SKIPS", "perf_kernels_id", "predict_to_pack", "CalibrationError", "CALIB_ERRORS", "CALIB_STRING_FIELDS"]
 
-API_VERSION = 31  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
+API_VERSION = 32  # the IMD_HOST_API_VERSION this wrapper was written for (minimum required;
                   # 16 changed imd_options_t's layout, DESIGN §6i.5)
 # Pack formats (DESIGN v1.13 §4b, host API 9): the format of a pack is that of its k (2 iff
 # k > 96); PACK_FORMAT is the newest format the library writes.
@@ -53,7 +53,7 @@ STATUS = ["SUCCESS", "INVALID_VALUE", "NOT_SUPPORTED", "ALIASING", "INSUFFICIENT
 # imd_lowering_t.pack_mismatch reasons (IMD_PACK_MISMATCH_*, DESIGN v1.7 §6b.5)
 PACK_MISMATCH = ["NONE", "FORMAT", "MODULI", "ROUNDING", "CLASSES", "EXTENTS", "STRIDES", "ORDER"]
 _ORDER = {"AUTO": 0, "GIVEN": 1}
-REGIONS = ["sA", "sB", "fA", "fB", "vec", "RA", "RB", "W", "PA", "PB", "PC"]  # PC: host API 31
+REGIONS = ["sA", "sB", "fA", "fB", "vec", "RA", "RB", "W", "PA", "PB", "PC"]  # PC: host API 32
 DISPATCH = ["NOOP", "EMULATE", "DIRECT", "SCALE", "HWGEMM"]  # HWGEMM: host API 15
 _ROUNDING = {"RN": 0, "TRUNC": 1}
 _MODE = {"EMULATE": 0, "DIRECT": 1, "HWGEMM": 2}  # HWGEMM: host API 15 (DESIGN §6i)
@@ -69,7 +69,8 @@ PERF_CLASS_SM90, _SM90 = 15, "sm90"
 # its rates are imd_perf_calib_t.to_pack, keys to_pack.<name>, by IMD_PERF_TO_PACK_* index)
 PERF_CLASS_TO_PACK, _TO_PACK = 16, "to_pack"
 PERF_TO_PACK_KEYS = ("k6p_launch", "k6p_row", "k6p_elem", "k6_row", "k6_p", "k6_byte", "k6_word",
-                     "k6_shift", "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked")
+                     "k6_shift", "k6_hit", "k6_block", "k6x_launch", "k6x_row", "k6x_marked",
+                     "k6_small")  # k6_small: host API 31
 _PERF_TO_PACK_CAPACITY = 16
 _PERF_CLASS_NAMES = {**dict(enumerate(PERF_CLASSES)), PERF_CLASS_SM90: _SM90,
                      PERF_CLASS_TO_PACK: _TO_PACK}

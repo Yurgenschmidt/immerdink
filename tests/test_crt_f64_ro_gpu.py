@@ -42,7 +42,7 @@ def vectors(c, rng, many):
     P = c.P
     nb = P.bit_length()
     out = list(G.adversarial(c, rng, many))
-    for zz in (0, 1, 2, 3, 255, 256, 65535, P // 2 - 1, P // 2, P // 2 + 1, P - 1, P - 2, P // 3, P // 255):
+    for zz in (0, 1, 2, 3, 255, 256, 65535, P // 2 - 1, P // 2, P // 2 + 1, P - 1, P - 2, P // 3, P // 255, G.T.largest(c)):   # the last: W_l = p_l - 1
         for e in (0, -60, 17):
             out.append((zz % P, e))
     for _ in range(4 * many):
@@ -83,11 +83,11 @@ def main():
         c = R.F64CrtRO(N)
         p = c.plan.p
         vec = vectors(c, rng, many)
-        W = np.array([[x % pl for x, _ in vec] for pl in p], dtype=np.uint8)
+        W = np.array([o.stored(x, p) for x, _ in vec], dtype=np.uint8).T.copy()
         ex = np.array([e for _, e in vec], dtype=np.int64)
         want_d, want_fast, want_fd = [], [], []
         for x, e in vec:
-            Wv = [x % pl for pl in p]
+            Wv = o.stored(x, p)
             ref = o.round_dyadic(o.crt(Wv, c.plan), e)           # the oracle: centred z, then one rounding of z 2^e
             d, why = c.finish(Wv, e)                              # the CPU model of the device sequence (gate 1)
             if R.f2b(d) != R.f2b(ref):

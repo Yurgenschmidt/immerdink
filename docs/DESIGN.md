@@ -1,4 +1,4 @@
-# immerdink — design (v1.29)
+# immerdink — design (v1.30)
 
 This is the single source of truth for *what* v1 computes and *how*.
 - TLA+ specs in `spec/` check the claims marked **[spec: X]** (see `spec/README.md`).
@@ -112,9 +112,9 @@ v1.24 (§6b.12, issue 82, docs/NOTES-82.md): contracting a packed operand withou
 
 v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a contraction writes its output directly as a later reader's pack, from its residues, with exactly the bytes of `imd_contract` followed by `imd_pack` (EMULATE, N = 2 to 8, RN). The specification, proofs (PROOFS L8, R7), certificates and model are done; the host query (host API 26) and the call are implemented: K6P, then K6 for the rows it can decide, then K6X for the rest. The Python front end is not yet. Marked **[v1.26]**.
 
-v1.27 (§6c.11, issue 109, host API 29) adds a predicted time table for the B200. v1.28 (§6c.12 and §6c.14, issue 23, host API 30) adds time tables made by users, and a lower bound on every predicted call time: the call's bytes at the card's peak memory rate. Marked **[v1.27]** and **[host API 30]**.
+v1.27 (§6c.11, issue 109, host API 29) adds a predicted time table for the B200. v1.28 (§6c.12 and §6c.14, issue 23, host API 30) adds time tables made by users, and a lower bound on every predicted call time: the call's bytes at the card's peak memory rate. Marked **[v1.27]** and **[host API 30]**. Host API 31 adds the rate of K6S, `imd_contract_to_pack`'s kernel for N ≤ 6 (§6c.13, §6j "Small N").
 
-v1.29 (§6i.2, §6i.7, issue 75, host API 31) speeds up `IMD_HWGEMM`: free indices run as batch indices, a scattered C can be staged, narrow last columns get their own launch, and long contracted indices use an own main loop on compute capability 9.0.
+v1.29 (§6i.2, §6i.7, issue 75, host API 32) speeds up `IMD_HWGEMM`: free indices run as batch indices, a scattered C can be staged, narrow last columns get their own launch, and long contracted indices use an own main loop on compute capability 9.0.
 
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
@@ -421,28 +421,32 @@ N = 13; the product A/B is in the v1.14 changelog entry.
     128²·K_c ≤ 2³¹−1`, which bounds every partial sum.
   - K_c must **not** be sized from data: a final sum that fits is not enough under
     `.satfinite` **[spec: OzakiCRT neg_order]**.
+- **What a byte of W is [v1.30].** Not the residue of the sum v, but `W = v·J_l⁻¹ mod p_l` in [0, p_l), with
+  `J_l = 2³² mod p_l`, and `J = 1` for p = 256. The factor makes the reduction cheaper (below) and costs nothing
+  later: every reader of W multiplies the byte by a constant anyway, and the constants contain `J_l` (§3.6, §6j).
 - The epilogue stores u8:
-  - `c = 0`: `W ← acc mod p_l`;
-  - `c > 0`: `W ← (W + acc) mod p_l`.
-- Here `mod` is the **non-negative residue in [0, p_l)**. It must be exact over the
-  reachable input `v ∈ [−K_c'·128², (p_l−1) + K_c'·128²]`.
+  - `c = 0`: v = acc;
+  - `c > 0`: v = acc + J_l·W, because the old byte already has the factor `J_l⁻¹`.
+- It must be exact over the reachable input `v ∈ [−K_c'·128², (p_l−1)·J_l + K_c'·128²]`.
   - Per-modulus exact ranges are in `params_out.json`.
-  - **[v1.13]** For p = 256 the range is `[−2129666048, 2146435327]` (−128·127·K_c' and
+  - **[v1.13]** For p = 256, the widest one, the range is `[−2129666048, 2146435327]` (−128·127·K_c' and
     128²·K_c' + 255); it fits int32 **[cert: cert_kc]** **[spec: apalache Epilogue]**. With
     the old 131056 the maximum was 2147221759.
-- **Realization [cert: cert_barrett; proof: PROOFS R5 `barrett_epilogue`, `barrett_epilogue_v113`]:**
+- **Realization, "pair Montgomery" [cert: cert_pair_epilogue; proof: PROOFS R8; every reachable v:
+  tests/test_mod_exhaustive.cpp]:** all arithmetic mod 2³²,
   - p = 256: `v & 255`;
-  - otherwise: `n = v + bias` (u32, `bias = p·⌈2³¹/p⌉`), `q = umulhi64(⌈2⁶⁴/p⌉, n)`,
-    `v mod p = n − p·q`.
-  - A 32×32 Granlund–Montgomery multiply is **insufficient** for 7 of the moduli.
+  - otherwise: `f = v·g + β` with `g = −p⁻¹ mod 2³²` and `β = B/p`, B a multiple of p;
+    `t = (f ≫ 16) − (256 − p)(f ≫ 24)`; `W = t ≫ 8`.
+  - `t` fits 16 bits, so two values share its multiply: four sums take 6 low multiplies and 5 byte permutes. The
+    Barrett reduction it replaced took 3 multiplies per value, two of them high or wide.
   - The CUTLASS `rem.s32` plus saturating u8 store would silently clamp negative
     remainders to 0. That is wrong.
-- Result: `W_l ≡ (A'B')_īj̄ (mod p_l)`. **[spec: OzakiCRT WCongruent, CRTExact, neg_carry]**
+- Result: `J_l·W_l ≡ (A'B')_īj̄ (mod p_l)`. **[spec: OzakiCRT WCongruent, CRTExact, neg_carry]**
 
 ### 3.6 CRT reconstruction (exact, multi-word) — **[deviation from D10 as first stated]**
 ```
 x ← 0                                        (unsigned L_w-bit word: L32 little-endian u32 limbs)
-for l = 1..N:  y ← (q_l·W_l) mod p_l         (q_l·W_l < 2¹⁶; the 32-bit magic umulhi(·, ⌈2³²/p⌉), mod_p_small32)
+for l = 1..N:  y ← (q'_l·W_l) mod p_l        (q'_l = q_l·J_l mod p_l, §3.5; q'_l·W_l < 2¹⁶; the 32-bit magic umulhi(·, ⌈2³²/p⌉), mod_p_small32)
                x ← x + M_l·y                 (one fused carry chain: t = x_k + M_l,k·y + carry in u64)
                if x ≥ P: x ← x − P           (invariant x < P; peak < 2P ≤ 2^{L_w})
 z ← (x ≤ H) ? x : x − P                      (z ∈ [H+1−P, H] = [−P/2, P/2−1])
@@ -843,7 +847,7 @@ v1.2 keeps the one-launch K1.
 **Per-batch modulus in K4.**
 - One batched launch covers several moduli. A plain `VisitorScalarBroadcast` cannot
   express `slot = z div b`, because that is not linear in z.
-- The epilogue therefore reads `p` and the Barrett constants from a `__constant__` table
+- The epilogue therefore reads `p` and the reduction's constants from a `__constant__` table
   indexed by `g0 + (z0 + z) / b` (z: the tile's batch in the launch, z0: the launch's first
   batch), once per tile.
 - That table is at most 20 entries and needs no workspace.
@@ -906,7 +910,7 @@ Properties checked by **[spec: Pipeline]**:
 - Persistent CTAs (grid = SMs × occupancy) over the launch's tiles in swizzle-8 order;
   each CTA issues the next tile's cp.async prologue before the current tile's epilogue.
 - Epilogue in registers: each thread reduces its accumulators with §3.5's exact reduction
-  (chunk 0: `acc mod p`; later chunks: `(W + acc) mod p` with the old W bytes loaded and
+  (chunk 0: v = acc; later chunks: v = acc + J·W with the old W bytes loaded and
   shuffled to the accumulator layout), packs u8, and a 4×4 word transpose within each lane
   quad gives each thread 16 consecutive bytes of a row (one 128-bit store). No shared
   memory, no barriers. (Until A2: CUTLASS `GemmUniversal` with an `Sm80EVT` epilogue —
@@ -2210,7 +2214,10 @@ pack_bytes = Σ align₂₅₆(region) in this order;  0 if b·r·k = 0
   block, or the tail after the last block. Those rows only feed W columns ≥ n, which K5
   never reads (§4 Padding; Pipeline "B padding rows: nothing"), are finite int8 (no
   saturation: K_c' counts every position) and initialized, and the tail keeps the last
-  block in bounds **[spec: NoOOBRead; neg_notail, neg_brole]**. Padding rows to ⌈r⌉₁₆
+  block in bounds **[spec: NoOOBRead; neg_notail, neg_brole]**. The Hopper K4 reads fewer: its
+  TMA descriptor has min(nc, r) rows for a launch of nc columns, and the unit supplies zeros for the
+  padding rows beyond them (docs/NOTES-22.md; a later part of a column split has nc < r and reads as
+  the mma.sync K4 does), so W's padding columns may differ from the mma.sync K4's, and nothing else does. Padding rows to ⌈r⌉₁₆
   instead would cost up to 16× for batch-heavy operands with few rows (r = 1); the tail
   costs at most 15·k̂ bytes once.
 - **Residue groups and parts**: group G = planes [g₀, g₀ + |G|) is the contiguous slice at
@@ -4860,7 +4867,9 @@ only from 4.0 to 2.5 %, and a prediction would first have to solve for the clock
 **File keys** (format 2, all or none): `sm90.wave`, `sm90.wave_k`, `sm90.slot`, `sm90.slot_mod`, `sm90.reread` (ns per
 unit; `slot` must be > 0, and `wave_k` too unless `wave` = `wave_k` = 0: the encode form alone, host API 29), `sm90.kernels` and `band.sm90`. `sm90.kernels` names the kernel set the table was
 measured with. The library's own is `IMD_PERF_SM90_KERNELS`; **raise it with every change to the H100 / H200 encode or
-GEMM kernels that changes their speed.** `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
+GEMM kernels that changes their speed.** It is 3 since the GEMMs store v·2⁻³² mod p (§3.5, v1.30);
+2 reduced mod p with a 64-bit Barrett. The shipped tables are of set 1 and marked `OTHER_KERNELS` until they are measured
+again. The predicted B200 table has the encode form alone, which sets 2 and 3 do not change: it says 3. `imd_perf_calib_parse` refuses such a file for a version-6 struct, which cannot
 hold it.
 
 **API (host API 17).**
@@ -5146,6 +5155,10 @@ the Shift load; a heuristic for the other loads):
 - *The per-element rate a* depends on K6's load, which `imd_output_pack_layout` reports (`load`, host API 27). Byte:
   a = k6_byte. Word and Shift: a = k6_hit + (1 − h)(k6_word or k6_shift − k6_hit). Here h = min(1, l2_bytes / F) is the
   share of K6's second read of W that hits L2, and F = min(rows, R)·k·N is the W bytes of the rows in flight.
+- *Small N* **[host API 31]**. For N ≤ 6, K6S runs in K6's place (§6j "Small N"), and on the Word and Shift loads a and k6_block are
+  multiplied by N·k6_small / (k6_word or k6_shift). So from DRAM a = N·k6_small: one rate, per element and modulus. (With N 8's
+  k6_block, the single-block term alone would price an H200 tile of 672 rows at 6.8 ps per element; at N 4 it takes 4.85.) The key
+  is optional: without it, and on the Byte load, the rates are N 8's, which are too high.
 - *The row floor.* A row of 256 threads spends a fixed latency in its two passes, its reductions and its shift: about
   8 ns per row with 512 rows in flight. The p-norm joins that floor and the element term smoothly. At k = 60 the floor
   dominates (K6 136 ps per element), and above about 1000 elements it is negligible.
@@ -5158,7 +5171,7 @@ the Shift load; a heuristic for the other loads):
 per element on the 4090. Which rows are marked depends on the data (PROOFS L8e). A writer operand with a NaN or Inf
 marks every row it meets. The rate is in the calibration and documented, never added. On random data no row was marked.
 
-**Calibration.** The 13 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
+**Calibration.** The 14 keys are optional, format 2, and each > 0 when present (k6_p in [1, 64]). A key a phase needs
 that is absent makes that phase an uncalibrated roofline: its bit in `uncalibrated_phases`, and `IMD_PERF_MARK_NOT_MEASURED`.
 K6 needs k6_row, k6_p and k6_block, plus k6_byte on the Byte load or k6_hit and the load's DRAM rate otherwise. So a
 card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_calib_t` is smaller than the v27 size
@@ -5174,6 +5187,7 @@ card without `to_pack.k6_byte` prices no Byte write. A caller whose `imd_perf_ca
 | k6_block | 1.8 ns | the 32-row case |
 | k6x_launch, k6x_row | 3 µs, 1.5 ns | every case (1.2 to 1.7 ns per row measured, 2.1 at k 16380) |
 | k6x_marked | 118 ps | the mark-all case (documented only) |
+| k6_small | 4.40 ps (H200: 1.28 ps) | K6S at N 4, 5, and 6 on the 4090's Shift tile, and the H200's two Word tiles and one Shift tile (docs/NOTES-contract-to-pack.md "Small N") |
 
 `bench/to_pack_tile.cu` measures a case, and `bench/to_pack_fit.py` derives the keys from a sweep file. It prints the
 fitted and the shipped values and the fidelity of each case. The H200 (50 MB L2, 132 SMs) moves the k at which h
@@ -5186,7 +5200,10 @@ single-block term, 169 µs against 201 measured. A row's second read evidently d
 point, so no term is added, and the test allows it 15 %.
 
 **Gaps.**
-- The rates are measured at N 8 only and are not scaled with N: the per-element rates of another N are an assumption.
+- All rates but k6_small are measured at N 8 and are not scaled with N. So N 7 is priced as N 8.
+- k6_small has no measurement on the 4090's Word load (assumed as Shift), nor where the second read hits L2 (assumed to scale by
+  the same factor). On the H200 one rate misses single tiles by −20 to +20 %. N 2 and 3 use it unmeasured, and probably come out
+  too low: K6S's instructions do not fall as fast as N.
 - The Byte load's bytes are 3N per element (24 at N 8; 25 measured with ncu).
 - Word and Byte share Shift's occupancy (R).
 - K6P's per-row cost grows with k (0.55 ns at k ≤ 252, up to 1.8 ns at k 4k): under 1.5 ps per element for k ≥ 1000.
@@ -6752,7 +6769,7 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
   host loop over λ). An operand that does not depend on the slowest batch modes is shared by them: with
   b_X = the product of the batch extents up to the last mode X depends on, batch λ of the GEMM reads
   batch λ mod b_X of X. A pack therefore holds, and copies, b_X batches and not b.
-- **Free indices as batches** (`hw_batches`, host API 31). In `ijk,jr->irk` the index i lies outside j and k
+- **Free indices as batches** (`hw_batches`, host API 32). In `ijk,jr->irk` the index i lies outside j and k
   in memory. With (i, k) as the columns of one GEMM, `ijk` is not a plain matrix and would be packed:
   2.77 GB for 700³. But for each i it *is* a plain matrix, so HWGEMM runs i as a batch index: nothing is
   copied, and `jr` is shared by all batches. Batch declared by hand against the pack, r = 128: 35.5 against
@@ -7093,7 +7110,7 @@ Host API 27: the query also reports K6's load and index layout (`load`, `records
 predicts the call (§6c.13). Not yet: the Python front end. The agreement with the caller is docs/NOTES-contract-to-pack.md.
 
 **What and why.** Terms used here: the **writer** is a contraction C = A B; its **residues** W are, for every output
-element, the N bytes `W_l = X mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
+element, the N bytes `W_l = X·J_l⁻¹ mod p_l` of the exact integer X of the product (§3.5, before K5's CRT); **K5** turns them
 into FP64 outputs (§3.6, §3.7). A **reader** is a later emulated contraction that reads C as a packed operand (§6b):
 its **pack** holds per row a shift σ, a flag byte and N planes of int8 residues (§6b.4). Today a caller pays for K5's
 decode, then `imd_pack`'s pass over the FP64 C, and keeps C's FP64 buffer between the two.
@@ -7158,10 +7175,10 @@ imd_status_t imd_contract_to_pack(imd_plan_t, const imd_operand_t* A, const imd_
 **The method** (proofs: PROOFS L8, R7; constants: `params.to_pack_constants`). For one reader row of k elements h,
 each with its residues `W_l(h)` (bytes in [0, p_l)) and the shift `E(h) = σ_i + τ_j` of its writer row and column:
 
-    w_l  = round(2^64 q_l / p_l),  q_l = (P/p_l)^-1 mod p_l                            per N, exact (cert)
-    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 283)
+    w_l  = round(2^64 q'_l / p_l),  q'_l = (P/p_l)^-1 J_l mod p_l, J_l of §3.5          per N, exact (cert)
+    z    = Σ_l w_l W_l  mod 2^64, as a signed word  = 2^64 X / P + e,  |e| ≤ B          (L8a; B ≤ 438)
     X    = X0 + u + 256 j,  X0 = ⌊z P / 2^64⌋,  u = (W_0 − X0) mod 256,
-           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 211)
+           j = ((W_1 − X0 − u + 2) mod 255) − 2                                         (R7; |X − X0| ≤ 242)
     D    = RN53(X 2^-E)      the FP64 value K5 would write; σ' = §3.2's RN rule over the row's D
     a'   = RN(D 2^σ'),  computed as  fma(binary64(X), 2^t, 1.5·2^52),  t = σ' − E clamped to [−100, 100]   (L8d)
 
@@ -7204,6 +7221,19 @@ writer has a flag, or an E outside [−960, 1022], takes the exact path. Which r
   are read only as the unused second word of an aligned Shift group (shift 0): their values reach no byte. K6X reads W, σ, τ, fA, fB, tv and tm.
 - K6 and K6X use correctly rounded binary64 square root and division (`__dsqrt_rn`, `__ddiv_rn`, or the default `sqrt` and `/` without fast-math): L8c assumes every rounding has relative error at most u = 2^-53.
 - A block of K6 owns a whole row: its sum s is reduced inside the block; nothing returns to the host.
+
+**Small N (K6S).** For N ≤ 6, K6S runs in K6's place, with the same grid, loads, and bytes. K6 is bound on Hopper by its
+integer instructions, so K6S needs fewer (sm_90, Shift load, instructions per element: N 4 129 → 82, N 5 145 → 93, N 6 160 → 104):
+- *The scale pass in 32 bits.* It needs the row's sum of squares only to a few digits: a 32-bit fixed point of X / P (one multiply-add
+  per plane instead of two) and binary32 squares, with an interval around them (PROOFS L8g). A row this cannot decide is summed
+  again exactly in the same block (L8f); one undecided there goes to K6X, as in K6.
+- *X in one double* (PROOFS R9): 32-bit words for N ≤ 4, one fma for N = 5 and 6. R7's step mod 255 goes.
+- *a' in 24 bits*: a residue takes two multiply-adds instead of four instructions.
+**[cert: cert_to_pack_small]** The model is `small_row` of `spec/to_pack.py`. The test hook `imd_test_set_to_pack_small(1)` runs K6
+at every N. §6c.13 prices K6S by one rate per element and modulus, `to_pack.k6_small` (host API 31).
+*Not used: one read of W.* Guessing σ' from a sample and writing the residues in the pass that proves it would drop the second read.
+On DF integrals of small molecules a 1/16 sample gave the right shift for only 0.3 to 0.4 of a ladder tile's rows: one element, V(ab, ab),
+often holds most of the row. A guess that is right more often (the same row's shift of an earlier call) could use it.
 
 **Workspace** (§4a): the writer plan's regions (§4a, or §6b.6 with packed operands), W last, then
 
@@ -8345,7 +8375,7 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 ## v1.28 (§6c.12 time tables made by users; host API 30, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
 
 - Host API 20 and 21 were issue 75's numbers (free index as a batch index, staged C). No library has them: these features
-  are host API 31 (v1.29), and a version of 30 does not mean that they exist.
+  are host API 32 (v1.29), and a version of 30 does not mean that they exist.
 - The optional calibration keys `cc`, `kernels`, `library`, `scope`; `imd_perf_calib_t` grows by a version-30 tail
   (`kernels`, `cc_major`, `cc_minor`, `source`, `library`, `scope`, and §6c.14's `l2_physical_bytes`; 3904 to 4024
   bytes). `IMD_PERF_KERNELS`,
@@ -8372,15 +8402,31 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
   held-out median / p90 |error| 5.6-7.0 / 13.7-14.6 % (from 13.1 / 41.4 %), rate 2.5 TB/s; other calls unchanged
   (eval analysis/20261211-optimizer-study/scripts/k4_coverage.py).
 
-## v1.29 (§6i native FP64: batches, staged C, narrow columns, the own k8 loop; issue 75; host API 31; no change to `IMD_EMULATE` or `IMD_DIRECT`)
+## Host API 31 (§6c.13, the rate of K6S; calibration format 2 with one optional key; no semantic, layout, launch, or pack-format change)
 
-- Developed as host API 20 and 21 on a line of its own; `dev` had used the numbers after them, so all of it is host API 31.
+- The optional calibration key `to_pack.k6_small` (`IMD_PERF_TO_PACK_K6_SMALL`, slot 13 of `imd_perf_calib_t.to_pack`; the struct does
+  not grow). Set in the RTX 4090 and H200 tables. Without it, and for N ≥ 7, every prediction is bit for bit as before.
+
+## v1.30 (§3.5 the stored byte: pair Montgomery; kernel set 3; no API, layout, launch or pack-format change)
+
+- A byte of W is `v·2⁻³² mod p` (p = 256: `v mod 256`) instead of `v mod p`. W is workspace that only the call's own
+  kernels read, so no interface changes; the results are bit for bit the same.
+- Changed together: every K4 epilogue (`device/modp.hpp` `epi_word`, `epi_byte`, `epi_add_old`), the CRT multipliers
+  (`q'_l`, table `qs`), the binary64 limb constants (`kF64Crt.k`) and `imd_contract_to_pack`'s weights (`kToPack.w`; for N ≤ 6 K6S's `small_w` and `w32`).
+  §6j's decode reads the bytes of the moduli 256 and 255 as plain residues: still true, because 2³² ≡ 1 (mod 255).
+- Why: the reduction is a large part of the INT8 GEMM's time on H100 and H200, and this one needs half the multiplies.
+- `IMD_PERF_SM90_KERNELS` is 3 and `IMD_PERF_KERNELS` is 2: the reduction changed on every card. The shipped RTX 4090 and RTX PRO
+  6000 tables have no `kernels` key, so nothing marks that their K4 rates are from before this change.
+
+## v1.29 (§6i native FP64: batches, staged C, narrow columns, the own k8 loop; issue 75; host API 32; no change to `IMD_EMULATE` or `IMD_DIRECT`)
+
+- Developed as host API 20 and 21 on a line of its own; `dev` had used the numbers after them, so all of it is host API 32.
 - `IMD_HWGEMM` may run a free index as a batch index (§6i.2). m, n, b, the workspace and the launches reported for such a
   call are those of the GEMMs that run.
 - Staged C (§6i.2): `imd_options_t.hw_store` (was `reserved0`), `IMD_REGION_PC` (10), and the phase
   `IMD_PERF_PHASE_HW_COPY_C`, which is 19 because 16 to 18 are §6j's (`IMD_PERF_PHASE_COUNT` 20).
 - Narrow last columns and the tile rule by predicted time (§6i.7), and routing of fully affine calls with k >= 1024 through
   the own k8 loop on compute capability 9.0 (§6i.7).
-- The device-status list has the staged copy's kernel at index 29 (`kExtraKernels` 30); 16 to 22 are the other HWGEMM modules.
+- The device-status list has the staged copy's kernel at index 30 (`kExtraKernels` 31); 16 to 22 are the other HWGEMM modules.
 - The H100 table gets `hw_family` and `peak_fp64_tc_flops_per_s`, as the H200's has.
-- Python: `API_VERSION` 31, the region `PC`, the phase "HWGEMM copy C".
+- Python: `API_VERSION` 32, the region `PC`, the phase "HWGEMM copy C".

@@ -124,7 +124,7 @@ CASES = [
      True, "RESIDENT"),
 ]
 
-# Free indices as batches (host API 31, DESIGN §6i.2): (name, spec, extents, (b, m, n, k) of the
+# Free indices as batches (host API 32, DESIGN §6i.2): (name, spec, extents, (b, m, n, k) of the
 # GEMMs that run, vectors needed, b_A if the GEMM's A is packed, b_B if its B is). Default strides:
 # the last index is the fastest.
 BATCH_CASES = [
