@@ -106,7 +106,8 @@ needed. There is no s8×s8 VNNI (AVX-VNNI-INT8) on this part.
 K0 vec   : copy plan's scatter vectors into the workspace
 K1 scale : strided pass over A rows / B cols → non-finite flags + exact int16 shifts σ, τ
 K2/K3    : strided gather of A, B → RN quantize → N int8 residue panels (canonical TN layout)
-K4 gemm  : CUTLASS batched int8 GEMM per K-chunk, epilogue (acc [+W]) mod p → u8 planes
+K4 gemm  : CUTLASS batched int8 GEMM per K-chunk, epilogue (acc [+J·W])·2⁻³² mod p → u8 planes
+           (J = 2³² mod p; for p = 256: (acc [+W]) mod 256; DESIGN §3.5)
 K5 crt   : exact multi-word CRT → one rounding → unscale → α/β → strided scatter into C
 ```
 

@@ -17,8 +17,9 @@ are proved by kernel evaluation (`decide` only, never the compiled evaluator):
   of 64 below it (`chunk_constants`), and the epilogue input lies in DESIGN §3.5's range
   `[−128·127·K_c', (p−1) + 128²·K_c']` inside int32 (`epilogue_range_v113`; a sound enclosure for
   every `p ≤ 256`, tight at `p = 256`; odd `p` have the narrower `±⌊p/2⌋²·K_c'`);
-* the CRT multipliers `qd` (`qd_inv`: `M_l·q_l ≡ 1 (mod p_l)` for every `N ≤ 20`), the epilogue's
-  Barrett reduction on every reachable input (`barrett_epilogue_v113`), and the end-to-end
+* the CRT multipliers `qd` (`qd_inv`: `M_l·q_l ≡ 1 (mod p_l)` for every `N ≤ 20`), the
+  Barrett reduction the epilogue used before DESIGN v1.30, on every reachable input
+  (`barrett_epilogue_v113`), and the end-to-end
   capstone at the real moduli, `emulated_product_exact_design`, and with the shipped
   multipliers, `emulated_product_exact_shipped`.
 
@@ -119,7 +120,8 @@ theorem chunk_sum_range {f : ℕ → ℤ} {lo hi K : ℤ} (hlo : lo ≤ 0) (hhi 
 `spec/apalache/Epilogue.tla`). With SMod residues of moduli `≤ 256` and chunks of at most
 131008 products, every epilogue input `W_{c−1} + acc_c` lies in (tight at `p = 256`)
 `[−128·127·131008, (p − 1) + 128²·131008] = [−2129666048, (p − 1) + 2146435072]`, inside int32
-(for `p = 256` the maximum is `2146435327`). -/
+(for `p = 256` the maximum is `2146435327`). Since DESIGN v1.30 the input for odd `p` is
+`J·W_{c−1} + acc_c` with `J = 2³² mod p`; that range is checked by `cert_pair_epilogue`, not here. -/
 theorem epilogue_range_v113 {p : ℕ} (hp : 0 < p) (hp256 : p ≤ 256) {pr : ℕ}
     (hpr : 0 < pr) (hpr256 : pr ≤ 256) {a' b' : ℕ → ℤ} {C : ℕ → Finset ℕ}
     (hC : ∀ c, ((C c).card : ℤ) ≤ 131008) {acc : ℕ → ℤ}
@@ -138,8 +140,9 @@ theorem epilogue_range_v113 {p : ℕ} (hp : 0 < p) (hp256 : p ≤ 256) {pr : ℕ
   rw [hacc (c + 1)]
   refine ⟨by linarith [hsum.1], by linarith [hsum.2], by linarith, by norm_num, by norm_num⟩
 
-/-- **The epilogue's Barrett reduction is exact on every reachable input** (DESIGN §3.5,
-`cert_barrett`): `epilogue_range_v113` gives `barrett_epilogue`'s hypotheses
+/-- **The epilogue's Barrett reduction before DESIGN v1.30 is exact on every reachable input.**
+Its successor (DESIGN §3.5) is PROOFS R8, a hand proof, with `cert_pair_epilogue`.
+Here `epilogue_range_v113` gives `barrett_epilogue`'s hypotheses
 (`v ≥ −2³¹` and `v + bias < 2³²` with `bias = p·⌈2³¹/p⌉ ≤ 2³¹ + p − 1`), so the u32
 `n = v + bias` and `q = umulhi64(⌈2⁶⁴/p⌉, n)` give `n − p·q = (W_{c−1} + acc_c) mod p`. -/
 theorem barrett_epilogue_v113 {p : ℕ} (hp : 0 < p) (hp256 : p ≤ 256) {pr : ℕ}

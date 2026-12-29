@@ -209,9 +209,10 @@ a statement that the formalization proves in a more general form.
   rounding.
 - The limb-by-limb carry and borrow chains of the CRT word are TLA+ only (`CRTRealization`
   `RefinesWord`). Lean proves the word-level algorithm they refine.
-- The σ int16 range (`cert_shift_range`) and the 32-bit Granlund–Montgomery insufficiency for 7
-  moduli (`cert_barrett`) are certificate-only. Both are facts about the IEEE exponent range
-  and about a rejected alternative, not about soundness.
+- The σ int16 range (`cert_shift_range`) is certificate-only. It is a fact about the IEEE
+  exponent range.
+- The epilogue's reduction since DESIGN v1.30 (PROOFS R8) is a hand proof; `cert_pair_epilogue`
+  checks its hypotheses. Lean has only its predecessor (`barrett_epilogue`).
 - DESIGN §6f's *typical* estimate (Hoeffding plus a union bound) is probabilistic and has no
   formal proof. It is labelled an estimate, not a bound.
 - The capstones are at the algorithm level: `Chunk.epi` is the mathematical mod, and the CRT
