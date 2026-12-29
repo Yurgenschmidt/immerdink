@@ -65,6 +65,12 @@
 #ifndef IMD_K8_PDL
 #define IMD_K8_PDL 0
 #endif
+// Experiment (off): shorter code around the 32x64 tile's loop for a whole tile with aligned operands and k a multiple of 32.
+// Bit 1: the last pairs without the guarded copies (nothing is left to copy). Bit 2: the copies before the loop with the
+// loop's own pointers instead of fetch(). The mma and their order are the same.
+#ifndef IMD_K8_LEAN
+#define IMD_K8_LEAN 0
+#endif
 #ifndef IMD_K8_EMU
 #include <cuda_runtime.h>
 
@@ -418,7 +424,7 @@ struct HwK8 {
   }
   // One step of phase U. Full: an interior step of a full tile; Part: of a partial one with even sizes; Odd: of any
   // partial one; Edge: any size and alignment, and it may be the last one.
-  enum Step { Full, Part, Odd, Edge_ };
+  enum Step { Full, Part, Odd, Edge_, Last_ };  // Last_ (IMD_K8_LEAN 1): a pair after which no copy is left
   template <int U, Step M, class F>
   IMD_K8_DV static void stream_step(double (&acc)[NJ][MI][4], double (&ah)[3][2 * SH], double (&bc)[3][SH],
                                     Copies& cp, int sizes, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
@@ -527,8 +533,8 @@ struct HwK8 {
   IMD_K8_DV static void pair_step(double (&acc)[NJ][MI][4], double (&ah)[2][2 * SH], double (&bc)[4][SH], Copies& cp,
                                   int sizes, const F& fetch_step, bool two, bool more, int wa, int wb, int g, int t) {
     constexpr int r0 = (2 * U + 1) * STAGE, r1 = 2 * ((U + 1) % ST) * STAGE, w = 2 * ((U + ST - 1) % ST) * STAGE;
-    constexpr bool Edge = M == Edge_;
-    if (!Edge) k8::count_interior();
+    constexpr bool Edge = M == Edge_, Copy = !Edge && M != Last_;
+    if (Copy) k8::count_interior();
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       if (c < 2 || two) k8::mma16(acc[c & 1][0], ah[c >> 1], bc[c]);
@@ -538,7 +544,7 @@ struct HwK8 {
         load_bc(bc[c ^ 2], c & 1, r + wb, g, t);
         load_ah(ah[c < 2], 0, y, y + 2, r + wa, g, t);
       }
-      if (!Edge && c < 2) {
+      if (Copy && c < 2) {
 #pragma unroll
         for (int x = 0; x < 3; ++x) {
           if (M == Part) cp.copy_clamped(x, w + c * STAGE, sizes);
@@ -563,6 +569,7 @@ struct HwK8 {
     Copies cp(p, sf);  // the loop's first copy is pair ST - 1
     const int sizes = M == Part ? cp.clamp(p) : M == Odd ? Copies::part_sizes(p) : 0;
     const int nint = M != Full || interior(p) ? nfull(p) : 0, np = (p.steps + 1) / 2;  // interior pairs, all pairs
+    const bool last = (IMD_K8_LEAN & 1) && p.k % 32 == 0 && nint >= np - kPre;  // every copy belongs to an interior pair or to those before the loop
     int s = 0;
 #pragma unroll 1
     for (; s + ST <= nint; s += ST)  // whole turns: the ring is back at phase 0
@@ -577,6 +584,8 @@ struct HwK8 {
         if (s < nint) {
           pair_step<decltype(v)::value, M>(acc, ah, bc, cp, sizes, fetch_step, true, true, wa, wb, g, t);
           sf += 2, wr = wr == (NBUF - 2) * STAGE ? 0 : wr + 2 * STAGE;
+        } else if (last) {
+          pair_step<decltype(v)::value, Last_>(acc, ah, bc, cp, 0, fetch_step, true, s + 1 < np, wa, wb, g, t);
         } else {
           pair_step<decltype(v)::value, Edge_>(acc, ah, bc, cp, 0, fetch_step, 2 * s + 1 < p.steps, s + 1 < np, wa, wb, g, t);
         }
@@ -633,8 +642,26 @@ struct HwK8 {
       k8::commit(), ++sf;  // an empty group keeps wait_group's count right
       wr = wr == (NBUF - 1) * STAGE ? 0 : wr + STAGE;
     };
+    bool ahead = false;
+#if IMD_K8_LOOP == 2
+    if constexpr (kPair && !PART && (IMD_K8_LEAN & 2) != 0) {
+      if (interior(p) && p.k % 32 == 0 && p.k >= 32 * kPre) {  // whole pairs of steps, 16-byte copies
+        Copies cp(p, 0);
 #pragma unroll
-    for (int s = 0; s < kPre; ++s) fetch_step();
+        for (int s = 0; s < 2 * kPre; ++s) {
+#pragma unroll
+          for (int x = 0; x < NA + NB; ++x) cp.copy(x, s * STAGE);
+          cp.next();
+          if (s % 2 == 1) k8::commit();
+        }
+        sf = 2 * kPre, wr = 2 * kPre * STAGE, ahead = true;
+      }
+    }
+#endif
+    if (!ahead) {
+#pragma unroll
+      for (int s = 0; s < kPre; ++s) fetch_step();
+    }
     k8::wait_group<kPre - 1>();
     k8::sync();
 
