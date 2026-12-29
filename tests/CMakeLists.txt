@@ -327,6 +327,12 @@ add_executable(test_mod_exhaustive test_mod_exhaustive.cpp)
 target_include_directories(test_mod_exhaustive PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_mod_exhaustive PRIVATE imd_constants imd_warnings Threads::Threads)
 add_test(NAME mod_exhaustive_cpu COMMAND test_mod_exhaustive)
+# The K4 epilogues of the wgmma and tcgen05 kernels themselves, on the CPU (tests/cuda_quad_shim.hpp stands in for CUDA).
+add_executable(test_k4_epilogue_cpu test_k4_epilogue_cpu.cpp)
+target_include_directories(test_k4_epilogue_cpu PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_options(test_k4_epilogue_cpu PRIVATE -Wno-unknown-pragmas)  # the kernel source's #pragma unroll
+target_link_libraries(test_k4_epilogue_cpu PRIVATE imd_constants imd_warnings)
+add_test(NAME k4_epilogue_cpu COMMAND test_k4_epilogue_cpu)
 
 # DESIGN v1.2 §6: concurrent host threads (shared and own plans, both vec modes, own streams
 # and workspaces), bit-identical to a sequential run.

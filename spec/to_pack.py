@@ -1,7 +1,7 @@
 """DESIGN §6j (v1.26): imd_contract_to_pack, a bit-exact model of its three kernels.
 
 What it computes. A contraction C = A B (alpha = 1, beta = 0, mode EMULATE, N = 2..8, RN) ends with its residues W: for
-every output element h, the N bytes W_l(h) = X(h) mod p_l of the exact integer X(h) (DESIGN §3.5), and the shift
+every output element h, the N bytes W_l(h) = X(h) J_l^-1 mod p_l of the exact integer X(h) (J_l = 2^32 mod p_l, 1 for p_l = 256; DESIGN §3.5), and the shift
 E(h) = sigma_i + tau_j of its row and column (§3.2). imd_contract_to_pack writes, from W alone, the bytes that
 imd_contract followed by imd_pack of C under a reader's pack descriptor would write (§6b.4): per reader row the shift
 sigma', the flag and N planes of residues of a' = RN(D 2^sigma'), D = RN53(X 2^-E). No FP64 C is formed.
@@ -47,7 +47,7 @@ POISON = 0xA5                                # the model's output buffer starts 
 
 
 class Const:
-    """Per N: the moduli, P, H, T, the CRT weights M_l, q_l and the fixed-point weights w_l (params.to_pack_constants)."""
+    """Per N: the moduli, P, H, T, the CRT weights M_l, qs_l (of a stored byte, §3.5) and the fixed-point weights w_l (params.to_pack_constants)."""
     _cache = {}
 
     def __new__(cls, N):
@@ -55,7 +55,7 @@ class Const:
             return cls._cache[N]
         c = super().__new__(cls)
         tc = params.to_pack_constants(N)
-        c.N, c.p, c.P, c.T, c.M, c.q, c.w, c.B = N, tc["moduli"], tc["P"], tc["T"], tc["M"], tc["q"], tc["w"], tc["B"]
+        c.N, c.p, c.P, c.T, c.M, c.qs, c.w, c.B = N, tc["moduli"], tc["P"], tc["T"], tc["M"], tc["qs"], tc["w"], tc["B"]
         c.H = (c.P - 1) // 2
         cls._cache[N] = c
         return c
@@ -210,7 +210,7 @@ def rho4(c, k):
 
 
 def small_x(W, c):
-    """R8: X of one element as K6S forms it, exact (N <= 6)."""
+    """R9: X of one element as K6S forms it, exact (N <= 6)."""
     if not hasattr(c, "small"):
         c.small = params.to_pack_small_constants(c.N)
     return float(params.to_pack_small_decode(W, c.small))
@@ -254,8 +254,8 @@ def small_row(W, E, Er, c, lanes, stat=None, group=1):
 
 # ---- K6X: the exact path --------------------------------------------------------------------------------------------
 def crt_exact(W, c):
-    """The integer X in [-P/2, P/2) with X = W_l mod p_l (§3.6)."""
-    x = sum(m * ((q * r) % p) for m, q, r, p in zip(c.M, c.q, W, c.p)) % c.P
+    """The integer X in [-P/2, P/2) whose stored bytes are W_l (§3.5, §3.6)."""
+    x = sum(m * ((q * r) % p) for m, q, r, p in zip(c.M, c.qs, W, c.p)) % c.P
     return x - c.P if x > c.H else x
 
 

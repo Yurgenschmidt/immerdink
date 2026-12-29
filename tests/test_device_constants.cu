@@ -1,6 +1,6 @@
 // CUDA smoke test: the sm_89 toolchain builds and runs, the statically initialized
 // __constant__ tables equal the host tables byte for byte, and the §3.5 epilogue
-// reduction (imd::device::mod_p) is exact over EVERY reachable input of every modulus, and
+// reduction (imd::device::epi_word) is exact over EVERY reachable input of every modulus, and
 // (A5) the 64-bit square_term_n equals the 128-bit square_term on 2^28 sampled inputs.
 #include <cstdint>
 #include <cstdio>
@@ -34,9 +34,9 @@ __global__ void copy_tables(c::Tables* out) {
     dst[i] = src[i];
 }
 
-// For modulus l, every v in [epi_vmin[l], epi_vmax[l]]: mod_p(v, l) must equal the
-// non-negative remainder computed independently with the hardware 32-bit `%`.
-__global__ void mod_p_exhaustive(int l, unsigned long long* mismatches,
+// For modulus l, every v in [epi_vmin[l], epi_vmax[l]]: the stored byte (DESIGN 3.5) must equal
+// (v mod p) 2^-32 mod p with inv = 2^-32 mod p from the host, the remainder computed with the hardware 32-bit `%`.
+__global__ void epi_exhaustive(int l, int inv, unsigned long long* mismatches,
                                  unsigned long long* evaluated, int* first_bad) {
   const int64_t lo = imd::device::c_tables.epi_vmin[l];
   const int64_t hi = imd::device::c_tables.epi_vmax[l];
@@ -47,8 +47,14 @@ __global__ void mod_p_exhaustive(int l, unsigned long long* mismatches,
     const auto v = static_cast<int32_t>(v64);
     int32_t want = v % p;
     if (want < 0) want += p;
-    const uint32_t got = imd::device::mod_p(v, l);
-    if (got != static_cast<uint32_t>(want)) {
+    want = want * inv % p;
+    // two lanes hold v, two the value mirrored in the range, so the halves of a pair differ
+    const auto u = static_cast<int32_t>(lo + hi - v64);
+    const int32_t x[4] = {v, u, u, v};
+    const imd::constants::EpiConst k = imd::device::c_tables.epi[l];
+    const uint32_t word = p == 256 ? imd::device::epi_word<true>(x, k) : imd::device::epi_word<false>(x, k);
+    const auto w = static_cast<uint32_t>(want);
+    if ((word & 255u) != w || (word >> 24) != w || imd::device::stored_byte(v, l) != w) {
       ++bad;
       atomicCAS(first_bad, 0x7fffffff, v);
     }
@@ -98,6 +104,14 @@ __global__ void square_term_check(uint64_t seed, int iters, unsigned long long* 
   atomicAdd(count, n);
 }
 
+// 2^-32 mod p by search (1 for p = 256): the factor a stored byte of W carries (DESIGN 3.5), without the constants under test.
+int inv_two32(int p) {
+  if (p == 256) return 1;
+  for (int x = 1; x < p; ++x)
+    if ((int64_t{1} << 32) % p * x % p == 1) return x;
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -130,7 +144,7 @@ int main() {
     const int first_init = 0x7fffffff;
     CUDA_CHECK(cudaMemset(d_counts, 0, 2 * sizeof(unsigned long long)));
     CUDA_CHECK(cudaMemcpy(d_first, &first_init, sizeof(int), cudaMemcpyHostToDevice));
-    mod_p_exhaustive<<<prop.multiProcessorCount * 8, 256>>>(l, d_counts, d_counts + 1, d_first);
+    epi_exhaustive<<<prop.multiProcessorCount * 8, 256>>>(l, inv_two32(int(c::kTables.moduli[l])), d_counts, d_counts + 1, d_first);
     CUDA_CHECK(cudaGetLastError());
     unsigned long long counts[2];
     int first = 0;
@@ -145,7 +159,7 @@ int main() {
     }
     total += counts[1];
   }
-  std::printf("mod_p exhaustive over the reachable epilogue range: %llu values, 20 moduli\n", total);
+  std::printf("stored bytes exhaustive over the reachable epilogue range: %llu values, 20 moduli\n", total);
 
   {  // A5: square_term_n == square_term
     unsigned long long* d_bits = nullptr;

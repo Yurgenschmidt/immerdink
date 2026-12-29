@@ -500,7 +500,7 @@ static_assert(k5_max_n_ok(), "k5_max_n must cover every N of its limb count");
 
 // ---- K5, one kernel per N (A5, docs/NOTES-A5.md §2) ---------------------------------------
 // The §3.6 running CRT (numerics.cuh crt_step) with N a template parameter: the plane loop,
-// the plane addresses and every constant of a step (p_l, q_l, the 32-bit magic, M_l, P, H)
+// the plane addresses and every constant of a step (p_l, qs_l, the 32-bit magic, M_l, P, H)
 // are compile-time, so a step is its arithmetic only (no runtime-indexed constant loads, no
 // per-step branches on l < N or p = 256, no predicated addresses for unused planes). Until
 // A5 one kernel per limb count L took N as an argument (780 instructions per output at N = 8
@@ -509,7 +509,7 @@ static_assert(k5_max_n_ok(), "k5_max_n must cover every N of its limb count");
 template <int N, int L, int l>
 __device__ __forceinline__ void crt_step_n(uint32_t (&x)[L], uint32_t Wl) {
   constexpr uint32_t p = imd::constants::kTables.moduli[l];
-  constexpr uint32_t q = imd::constants::kTables.q[N][l];
+  constexpr uint32_t q = imd::constants::kTables.qs[N][l];   // of the stored byte W_l = v 2^-32 mod p_l (§3.5)
   constexpr uint32_t m32 = imd::device::kMagic32.m[l];
   const uint32_t y = imd::device::mod_p_small32(q * Wl, p, m32);
   uint32_t M[L], P[L];  // constant-bank operands: every index is compile-time after unrolling
@@ -2510,6 +2510,9 @@ void test_k6_launch_counts(bool reset, int64_t* out) {
   for (int l = 0; l < 3; ++l)
     for (int g = 0; g < 2; ++g) out[2 * l + g] = reset ? g_k6_launches[l][g].exchange(0) : g_k6_launches[l][g].load();
 }
+static std::atomic<int64_t> g_k6s_launches;  // §6j "Small N": those of them that ran K6S
+void test_note_k6s_launch() { g_k6s_launches.fetch_add(1, std::memory_order_relaxed); }
+int64_t test_k6s_launch_count(bool reset) { return reset ? g_k6s_launches.exchange(0) : g_k6s_launches.load(); }
 void test_note_kf_launch(int E, int kf) { g_kf_launches[E == 4 ? 0 : 1][kf & 3].fetch_add(1, std::memory_order_relaxed); }
 void test_kf_launch_counts(bool reset, int64_t* out) {
   for (int e = 0; e < 2; ++e)
@@ -3501,7 +3504,7 @@ bool launch_k6_for(int n, int load, bool group, unsigned grid, const K6Args& a, 
 //            40); s = sum x^2, and sigma' from an interval around it (PROOFS L8g). A row this cannot decide (about
 //            1 in 10^4 on random rows) is summed again exactly: v = X 2^-d, d = min(E - E_r, 400), s = sum v^2 in
 //            binary64, sigma' = E_r + floor(log4(rho4 / s)) (L8f). A row that is undecided there goes to K6X
-//   residues a' = fma(X, 2^(sigma' - E), 1.5 2^52) from the exact X (R8), and two multiply-adds per residue
+//   residues a' = fma(X, 2^(sigma' - E), 1.5 2^52) from the exact X (R9), and two multiply-adds per residue
 // Which rows take the exact sum cannot be seen in the bytes or the marks: the marks are spec/to_pack.py
 // small_row's (lanes 256, group 4), the exact sum's, since a row the first interval decides is decided there too.
 constexpr int kK6FMax = 250;     // f = sigma' - E_r <= 250: a clamped element (E - E_r > 400) has |X 2^(f - 400)| < 2^-86
@@ -3630,7 +3633,7 @@ __device__ __forceinline__ void k6s_body(const K6Args& a) {
   }
 }
 
-// K6S replaces K6 up to this N: X fits one double exactly and a' 24 bits (R8).
+// K6S replaces K6 up to this N: X fits one double exactly and a' 24 bits (R9).
 constexpr int kK6SmallMaxN = imd::detail::kToPackSmallMaxModuli;
 template <int N, int Load, int Index, std::enable_if_t<Load == kK6Shift, int> = 0>
 __global__ void __launch_bounds__(kThreads, kK6MinBlocks) k6s(const K6Args a) { k6s_body<N, Load, Index>(a); }
@@ -3744,6 +3747,9 @@ imd_status_t enqueue_contract_to_pack(const ExecPlan& w, const double* A, const 
   k6a.a32 = std::ldexp(static_cast<double>(to_pack::fixed32_bound(r.N) + 1) * (std::floor(std::sqrt(static_cast<double>(r.k))) + 1), -32);
   k6a.eta32 = std::ldexp(static_cast<double>(4 * ((r.k + kK6Step - 1) / kK6Step) + 16), -24);
   const bool small = to_pack_small() == 0 && r.N <= kK6SmallMaxN;
+#ifdef IMD_BUILD_TEST_HOOKS
+  if (small) test_note_k6s_launch();
+#endif
   if (!(small ? launch_k6s_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)
               : launch_k6_for(r.N, load, group, blocks_for(rows, 1), k6a, stream)))
     return IMD_STATUS_NOT_SUPPORTED;

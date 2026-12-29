@@ -2,7 +2,7 @@
 //
 // The mod-p -> u8 epilogue of src/kernels/k4_gemm.cuh (epilogue_rows), with its accumulator indexing
 // changed from the mma.sync order to the wgmma order and nothing else: the same byte packing, the same 4 x 4
-// quad transpose, the same Barrett reduction, one 128-bit store per thread per row. A warpgroup runs
+// quad transpose, the same reduction (device/modp.hpp epi_word), one 128-bit store per thread per row. A warpgroup runs
 // wgmma m64nNk32, so the register v of thread (warp w, lane l = 4 g + q) of an N-column tile holds
 //     row 16 w + g + 8 ((v / 2) % 2),  column 8 (v / 4) + 2 q + (v % 2)
 // (tests/test_wgmma_layout.py checks this against CUTLASS's CuTe tables for every atom, and that this
@@ -45,23 +45,21 @@ struct HopperEpilogue {
   //   row0     first row of the warpgroup's 64 rows, col0  first column of the tile
   //   plane    the modulus' u8 plane (row stride ldw), m / n  the output extent (rows beyond m and
   //            columns beyond n are not stored; n is a multiple of 16, as in K4)
-  //   mod / neg_p / bias / magic  the §3.5 constants of the modulus (neg_p, bias, magic unused when p = 256)
+  //   mod / ec  the modulus and its §3.5 constants
   template <int kN, bool kAdd>
   __device__ static void run(const int32_t (&acc)[kN / 2], int warp, int lane, int row0, int col0,
-                             uint8_t* plane, int64_t ldw, int m, int n, uint32_t mod, uint32_t bias,
-                             uint64_t magic) {
+                             uint8_t* plane, int64_t ldw, int m, int n, uint32_t mod, imd::constants::EpiConst ec) {
     static_assert(kN % 64 == 0 && kN <= 256, "the epilogue works on 64-column groups");
     if (mod == 256u)
-      body<kN, kAdd, true>(acc, warp, lane, row0, col0, plane, ldw, m, n, 0u, 0u, 0u);
+      body<kN, kAdd, true>(acc, warp, lane, row0, col0, plane, ldw, m, n, {0u, 0u, 0u, 1u});
     else
-      body<kN, kAdd, false>(acc, warp, lane, row0, col0, plane, ldw, m, n, 0u - mod, bias, magic);
+      body<kN, kAdd, false>(acc, warp, lane, row0, col0, plane, ldw, m, n, ec);
   }
 
  private:
   template <int kN, bool kAdd, bool k256>
   __device__ static void body(const int32_t (&acc)[kN / 2], int warp, int lane, int row0, int col0,
-                              uint8_t* plane, int64_t ldw, int m, int n, uint32_t neg_p, uint32_t bias,
-                              uint64_t magic) {
+                              uint8_t* plane, int64_t ldw, int m, int n, imd::constants::EpiConst ec) {
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int c = 0; c < kN / 64; ++c) {
@@ -91,24 +89,15 @@ struct HopperEpilogue {
           quad_transpose(w, t);
 #pragma unroll
           for (int nj = 0; nj < 8; ++nj) {
-            const uint32_t word = w[nj >> 1] >> (16 * (nj & 1));
-            v[nj][0] += static_cast<int32_t>(word & 255u);
-            v[nj][1] += static_cast<int32_t>((word >> 8) & 255u);
+            v[nj][0] = imd::device::epi_add_old(v[nj][0], w[nj >> 1], 2 * (nj & 1), ec.j);
+            v[nj][1] = imd::device::epi_add_old(v[nj][1], w[nj >> 1], 2 * (nj & 1) + 1, ec.j);
           }
         }
         uint32_t w[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-          uint32_t q[4];
-#pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const int32_t x = v[2 * k + (e >> 1)][e & 1];
-            if constexpr (k256)
-              q[e] = static_cast<uint32_t>(x) & 255u;
-            else
-              q[e] = imd::device::mod_p_barrett_neg(x, neg_p, bias, magic);
-          }
-          w[k] = __byte_perm(__byte_perm(q[0], q[1], 0x0040), __byte_perm(q[2], q[3], 0x0040), 0x5410);
+          const int32_t x[4] = {v[2 * k][0], v[2 * k][1], v[2 * k + 1][0], v[2 * k + 1][1]};
+          w[k] = imd::device::epi_word<k256>(x, ec);
         }
         quad_transpose(w, t);
         if (col_ok && row < m) {

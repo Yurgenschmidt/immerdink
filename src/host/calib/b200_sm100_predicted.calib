@@ -72,7 +72,7 @@ sm90.wave_k = 0
 sm90.slot = 0.003994693831782451
 sm90.slot_mod = 0.00024408942003301563
 sm90.reread = 0.008137003917484065
-sm90.kernels = 2
+sm90.kernels = 3
 # Occupancy (§6c.1): kernel.<name> = CTAs per SM, registers per thread, shared memory
 # bytes per CTA, threads per CTA (measured: imd_bench --methods occupancy).
 kernel.k0 = 6 40 0 256

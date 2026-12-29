@@ -115,16 +115,16 @@ __device__ __forceinline__ void emit(const uint32_t* lo, const uint32_t* neg, in
 }
 
 // ---- K6S (DESIGN §6j "Small N"): X exactly in one double (N <= 6) -----------------------------------
-// So R7's step mod 255 goes, and a row's exact sum has no error term. X from the residues (PROOFS R8, cert_to_pack_small):
+// So R7's step mod 255 goes, and a row's exact sum has no error term. X from the stored bytes (§3.5; PROOFS R9, cert_to_pack_small):
 //   N <= 4  z = sum_l w_l W_l mod 2^32 (one 32-bit multiply-add per plane), X0 = floor(z P / 2^32), and
-//           X = X0 + SMod(W_0 - X0, 256), since |X - X0| <= 127 (76 at N = 4)
+//           X = X0 + SMod(W_0 - X0, 256), since |X - X0| <= 127 (99 at N = 4)
 //   N 5, 6  z = 2^(F-1) + sum_l w_l W_l mod 2^F, F = 52 (N 5) or 64 (N 6); its top 52 bits are the
 //           fraction of f in [1, 2), and RN(f P + 1.5 2^52 - 1.5 P) = 1.5 2^52 + X by one fma, since the
-//           error of (f - 1.5) P is below 1/2 (0.054 at N 5, 0.059 at N 6)
+//           error of (f - 1.5) P is below 1/2 (0.033 at N 5, 0.057 at N 6)
 constexpr int small_bits(int N) { return N <= 4 ? 32 : N == 5 ? 52 : 64; }
 template <int N>
-constexpr uint64_t small_w(int l) {  // round(2^F q_l / p_l); no tie: p_l is odd, or 256
-  const uint64_t p = c::kTables.moduli[l], q = c::kTables.q[N][l];
+constexpr uint64_t small_w(int l) {  // round(2^F qs_l / p_l), qs_l of the stored byte (§3.5); no tie: p_l is odd, or 256
+  const uint64_t p = c::kTables.moduli[l], q = c::kTables.qs[N][l];
   constexpr int F = small_bits(N);
   // q 2^F = p (h 2^32 + ..) by long division in two steps, then round half up
   const uint64_t a = q << (F - 32), h = a / p, r = ((a % p) << 33) / p;  // r = floor(2^33 (a mod p) / p)
@@ -161,14 +161,14 @@ __device__ __forceinline__ void small_acc64(uint64_t& z, uint32_t& h, const uint
 }
 
 // K6S's scale pass (PROOFS L8g): z32 = sum_l w32_l W_l mod 2^32, signed, = 2^32 X / P + e with |e| <= fixed32_bound(N).
-constexpr uint32_t w32(int N, int l) {  // round(2^32 q_l / p_l)
+constexpr uint32_t w32(int N, int l) {  // round(2^32 qs_l / p_l)
   const uint64_t p = c::kTables.moduli[l];
-  return static_cast<uint32_t>(((uint64_t{c::kTables.q[N][l]} << 33) / p + 1) >> 1);
+  return static_cast<uint32_t>(((uint64_t{c::kTables.qs[N][l]} << 33) / p + 1) >> 1);
 }
-constexpr int64_t fixed32_bound(int N) {  // max over the sign of sum_l |w32_l p_l - 2^32 q_l| >= sum |e_l| (p_l - 1)
+constexpr int64_t fixed32_bound(int N) {  // max over the sign of sum_l |w32_l p_l - 2^32 qs_l| >= sum |e_l| (p_l - 1)
   int64_t up = 0, dn = 0;
   for (int l = 0; l < N; ++l) {
-    const int64_t e = int64_t{w32(N, l)} * c::kTables.moduli[l] - (int64_t{c::kTables.q[N][l]} << 32);
+    const int64_t e = int64_t{w32(N, l)} * c::kTables.moduli[l] - (int64_t{c::kTables.qs[N][l]} << 32);
     (e > 0 ? up : dn) += e > 0 ? e : -e;
   }
   return up > dn ? up : dn;
@@ -187,7 +187,7 @@ __device__ __forceinline__ int32_t fixed32(const uint32_t* w, int e) {
 }
 __device__ __forceinline__ float pow2f(int e) { return __int_as_float((127 + e) << 23); }  // 2^e, -126 <= e <= 127
 
-// X of element e as a double, exact (N <= 6, R8).
+// X of element e as a double, exact (N <= 6, R9).
 template <int N>
 __device__ __forceinline__ double small_x(const uint32_t* w, int e) {
   constexpr double kMagic = 6755399441055744.0;  // 1.5 2^52
