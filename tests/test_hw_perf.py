@@ -199,7 +199,7 @@ def test_route(lib):
     cal2 = host.Calibration.parse(text.replace(key, "hw_gemm.own = 3e-06"), lib)
     sms = host.Calibration.parse(text, lib).meta["sm_count"]
     seen = set()
-    for m, k in ((m, k) for m in (1536, 2048, 4096) for k in (8, 16, 64, 65, 128, 512, 1008, 1024, 2048)):
+    for m, k in ((m, k) for m in (1024, 2048, 4096) for k in (8, 16, 64, 65, 128, 512, 1008, 1024, 2048)):
         n = m
         t = []
         for c in (cal, cal2):
@@ -270,7 +270,8 @@ def test_tiles(lib):
         ext = dict(i=m, j=n, k=k, **(dict(l=b) if b > 1 else {}))
         return host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib).hw_tile
 
-    for m, n, b, want in ((1536, 1536, 1, 1), (1024, 1024, 1, 1), (256, 256, 1, 4), (4096, 4096, 1, 0),
+    check(tile(1536, 1536, k=1000) == 1, "1536 x 1536 below the limit of the split")
+    for m, n, b, want in ((1536, 1536, 1, 0), (1024, 1024, 1, 1), (256, 256, 1, 4), (4096, 4096, 1, 0),
                           (3000, 3000, 1, 0), (64, 589824, 1, 1), (589824, 64, 1, 3), (8192, 64, 1, 2), (1024, 1024, 16, 0),
                           (89, 85, 463, 0), (512, 512, 1, 4), (1792, 256, 1, 2), (1764, 128, 1, 4), (64, 64, 66, 4)):
         check(tile(m, n, b) == want, f"tile of {m} x {n} ({b}): {tile(m, n, b)}, want {want}")
@@ -283,7 +284,7 @@ def test_tiles(lib):
     rng = random.Random(75)
     for _ in range(300):
         m, n, b, k = (int(2 ** rng.uniform(1, top)) for top in (11, 11, 5, 11))
-        check(tile(m, n, b, k) == rule_tile(m, n, b, 132, k), f"tile of {m} x {n} x {k} ({b}): {tile(m, n, b, k)}")
+        check(tile(m, n, b, k) == rule_launches(m, n, b, k, 132)[0], f"tile of {m} x {n} x {k} ({b}): {tile(m, n, b, k)}")
     seen = set()
     for _ in range(300):
         m, n, b = (int(2 ** rng.uniform(1, top)) for top in (13, 13, 8))  # no extent 1: see below
@@ -296,7 +297,75 @@ def test_tiles(lib):
     print("ok    tile rule")
 
 
-TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22), (128, 64, 10, 20))
+TILE_SHAPES = ((128, 128, 10, 16), (64, 128, 10, 18), (64, 64, 11, 22), (128, 64, 10, 20), (32, 64, 13, 31))
+
+
+def rule_launches(m, n, b, k, sms):
+    """DESIGN §6i.7's launches of one GEMM on the own kernel, from its text: (tile, columns of the second launch, its tile).
+    From k = 1024 on the last round is split off if all but its columns, on any tile, and the rest in one round of 32x64 or
+    64x64 are 1/16 faster than the call with its narrow last columns. A call of one round is split from k = 2048 on only."""
+    t0 = rule_tile(m, n, b, sms, k)
+    r0 = rule_narrow(m, n, b, t0, sms) if t0 != 4 else 0
+    plan = (t0, r0, 2)
+    if k < 1024 or t0 == 4 or b > sms:
+        return plan
+    if k < 2048 and -(-m // TILE_SHAPES[t0][0]) * -(-n // TILE_SHAPES[t0][1]) * b <= sms:
+        return plan
+    U = m * n * b
+
+    def time(t, cols):
+        if cols <= 0:
+            return 0
+        tm, tn, clock, power = TILE_SHAPES[t]
+        tiles = -(-m // tm) * -(-cols // tn) * b
+        x = -(-tiles // sms) * sms * tm * tn * 1024 // U
+        y = tiles * tm * tn * 1024 // U
+        return math.isqrt(x * max(2 * clock * x, power * (y + m * cols * b * 1024 // U)) * 4096)
+
+    best, least = plan, (time(t0, n - r0) + time(2, r0)) * 15 // 16
+    for t in (0, 1, 3, 2):
+        tm, tn = TILE_SHAPES[t][:2]
+        col = -(-m // tm) * b
+        cols = (-(-col * -(-n // tn) // sms) - 1) * sms // col * tn
+        if not 0 < cols < n:
+            continue
+        for u in (4, 2):
+            um, un = TILE_SHAPES[u][:2]
+            if -(-m // um) * -(-(n - cols) // un) * b <= sms and time(t, cols) + time(u, n - cols) < least:
+                best, least = (t, n - cols, u), time(t, cols) + time(u, n - cols)
+    return best
+
+
+def test_last_round(lib):
+    """§6i.7 the split of a mostly empty last round on 132 SMs (family 90): the tile, the launches and the tiles' work of the
+    prediction, and the launches of the lowering for the H100 table, for the measured shape and random ones."""
+    text = calibrated(lib).format()
+    sms = host.Calibration.parse(text, lib).meta["sm_count"]
+    cal = host.Calibration.parse(text.replace(f"sm_count = {sms}\n", "sm_count = 132\n"), lib)
+    kw = dict(N=8, mode="HWGEMM", lib=lib)
+
+    def launches(m, n, b, k):
+        spec, ext = "lik,ljk->lij" if b > 1 else "ik,jk->ij", dict(i=m, j=n, k=k, **(dict(l=b) if b > 1 else {}))
+        pr = host.predict(spec, ext, regime="BURST", calib=cal, **kw)
+        lw = host.lowering(spec, ext, table_id=1, sm_count=132, **kw)
+        want = rule_launches(lw.m, lw.n, lw.b, k, 132)
+        work = sum(-(-lw.m // TILE_SHAPES[t][0]) * -(-cols // TILE_SHAPES[t][1]) * lw.b * 2 * TILE_SHAPES[t][0] * TILE_SHAPES[t][1]
+                   for t, cols in ((want[0], lw.n - want[1]), (want[2], want[1]))) * up16(k)
+        g = pr.phase("HWGEMM gemm")
+        check(pr.hw_tile == want[0] and g.launches == lw.kernel_launches == 1 + (want[1] > 0) and close(g.ops, work),
+              f"{m} x {n} x {k} ({b}): tile {pr.hw_tile}, launches {g.launches} / {lw.kernel_launches}, work {g.ops}; want {want}, {work}")
+        return want
+
+    check(launches(1536, 1536, 1, 1536) == (0, 128, 4), "1536 x 1536: 1408 columns of 128x128, 128 of 32x64")
+    check(launches(1536, 1536, 1, 1008) == (1, 0, 2), "short k is not split")
+    check(launches(1024, 1024, 1, 8192) == (1, 0, 2), "1024 x 1024 is not split")
+    check(launches(70, 2517, 2, 1024)[2] == 2 and launches(1083, 1231, 1, 2048) == (1, 335, 2), "one round: from k = 2048 on")
+    rng, split = random.Random(77), 0
+    for _ in range(400):
+        m, n = (int(rng.uniform(64, 4200)) for _ in range(2))
+        split += launches(m, n, rng.choice((1, 1, 1, 2, 5)), rng.choice((512, 1024, 2048, 3000)))[2] == 4
+    check(split >= 20, f"random shapes split {split} times")
+    print(f"ok    last round ({split} of 400 random shapes with a second launch on 32x64)")
 
 
 def rule_narrow(m, n, b, tile, sms):
@@ -461,6 +530,7 @@ def main():
     for t in (lambda: test_affine_roofline(lib, cal), lambda: test_packed_slabs(lib, cal),
               lambda: test_shared(lib),
               lambda: test_calibrated(lib), lambda: test_route(lib), lambda: test_32x64(lib), lambda: test_tiles(lib), lambda: test_narrow(lib),
+              lambda: test_last_round(lib),
               lambda: test_stage(lib),
               lambda: test_rank(lib)):
         try:

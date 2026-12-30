@@ -560,16 +560,16 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   const bool swap = hw_swaps(hv);
   const double gm = swap ? n : m, gn = swap ? m : n;
   const bool sm90 = cal.hw_family == 90;
-  const int32_t tile = e.hw_tile >= 0 ? e.hw_tile
-                                      : hw_plan_tile(hv, e.m, e.n, e.b, e.hw_len(), sm90, cal.sm_count);
+  const HwLaunches launch = e.hw_tile >= 0 ? HwLaunches{e.hw_tile, e.hw_narrow, e.hw_narrow_tile}
+                                           : hw_plan_launches(hv, e.m, e.n, e.b, e.hw_len(), sm90, cal.sm_count);
+  const int32_t tile = launch.tile;
   P.hw_tile = tile;
   // §6i.7 routing: the plan's (a device plan), else the shared rule (hw_rules.hpp)
   const bool routed = e.hw_tile >= 0 ? e.hw_route
                                      : hw_route_rule(affine, hv.acc[2].row, sm90, tile, e.k, kHwRouteDefault);
-  // §6i.7: the narrow last columns, the plan's (a device plan) or the rule's for that tile
+  // §6i.7: the second launch over the last columns, the plan's (a device plan) or the rule's
   ExecPlan en = e;
-  en.hw_narrow = e.hw_tile >= 0 ? e.hw_narrow
-                                : sm90 ? hw_plan_narrow(hv, e.m, e.n, e.b, tile, cal.sm_count) : 0;
+  en.hw_narrow = launch.narrow;
   const double narrow = dbl(en.hw_narrow);
   const bool pk[2] = {!hv.acc[0].affine, !hv.acc[1].affine};
   // An operand shared by several batches is read from DRAM, and packed, once.
@@ -609,11 +609,11 @@ void hw_phases(const Analysis& an, const ExecPlan& e, bool beta_read, const imd_
   // and read S - 1 + [beta != 0] times, 32-byte sectors per element when its columns are scattered).
   // Smaller tiles draw more power per flop: time per flop against 128x128 at full rounds (H100,
   // 2048^3 to 8192^3). The time feature only, not the phase's work. Sm80 has one tile. Per launch
-  // (the narrow one: 64x64 tiles over the last `narrow` columns) its tiles and its last round.
+  // (the second one: its own tile over the last `narrow` columns) its tiles and its last round.
   constexpr double kTileTime[kHwTileCount] = {1.0, 1.061, 1.172, 1.064, 1.4};  // 128x64: H200, 512 x 4096 x 8192; 32x64: H200, 1792 x 256 x 4096 against 64x64, with five ring buffers
   const double sms = std::max(1, cal.sm_count);
   double flop = 0, idle = 0, flop_time = 0;
-  for (const auto& [t, cols] : {std::pair{tile, gn - narrow}, std::pair{int32_t{kHw64x64}, narrow}}) {
+  for (const auto& [t, cols] : {std::pair{tile, gn - narrow}, std::pair{launch.narrow_tile, narrow}}) {
     if (cols <= 0) continue;
     const double tm = kHwTiles[t].m, tn = kHwTiles[t].n, tile_flops = 2 * tm * tn;
     const double tiles = b * std::ceil(gm / tm) * std::ceil(cols / tn);

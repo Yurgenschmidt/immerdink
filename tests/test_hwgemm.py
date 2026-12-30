@@ -1080,6 +1080,47 @@ def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
     split = [x for x in seen if x[2] > 0]
     if len(split) != len(seen):
         raise Fail(f"{len(seen) - len(split)} plans did not split: {[x for x in seen if x[2] == 0][:3]}")
+    # the last column of tiles on 32x64 (hook 4): on every tile, tables, beta, odd sizes, slabs and k below and above 64x64's limit
+    if cc_major == 9:
+        first = len(NARROW_SEEN)
+        lib.lib.imd_test_set_hw_narrow(4)
+        try:
+            for (i_, j_, k_, b_) in ((130, 300, 77, 1), (97, 257, 333, 2), (160, 256, 1024, 1), (33, 385, 1040, 1)):
+                for la, lb in (("r", "c"), ("c", "r"), ("r", "r"), ("c", "c")):
+                    A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, "r", batch=b_ > 1)
+                    n += run_case(lib, cuda, f"last column {i_}x{j_}x{k_} b{b_} A{la} B{lb}", A, B, Cd, abn[:1], rng, tiles=(0, 1, 2, 3),
+                                  c_fill_nan=True, specials=True, verbose=verbose)
+                    n += run_case(lib, cuda, f"last column {i_}x{j_}x{k_} b{b_} A{la} B{lb} beta", A, B, Cd, abn[1:], rng,
+                                  tiles=(0, 1, 2, 3), verbose=verbose)
+                    n += run_case(lib, cuda, f"last column {i_}x{j_}x{k_} b{b_} A{la} B{lb} own", A, B, Cd, abn[:2], rng, tiles=(0, 1, 2),
+                                  own=True, verbose=verbose)
+            A, B = Desc([I1, K1], [136, 80], [2, 2 * 136 + 1]), Desc([K1, J1], [80, 390], [390, 1])
+            for what, sc in (("C row", [390, 1]), ("C scattered", [2, 2 * 136 + 3])):
+                Cd = Desc([I1, J1], [136, 390], sc)
+                n += run_case(lib, cuda, f"last column, A packed, {what}", A, B, Cd, abn[:1], rng, affine=False, tiles=(0, 1, 2, 3),
+                              c_fill_nan=True, verbose=verbose)
+                n += run_case(lib, cuda, f"last column, A packed, {what}, beta", A, B, Cd, abn[1:], rng, affine=False,
+                              tiles=(0, 1, 2, 3), verbose=verbose)
+            A, B, Cd = Desc([I1, K1], [70, 100], [2, 141]), Desc([K1, J1], [100, 390], [1, 100]), Desc([I1, J1], [70, 390], [390, 1])
+            n += run_slab_case(lib, cuda, "last column, slabs", A, B, Cd, (1, 0), 40, 48, ab, rng, tiles=(0, 1, 2, 3), verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+        if any(x[2] == 0 for x in NARROW_SEEN[first:]):
+            raise Fail(f"last column: a plan did not split: {[x for x in NARROW_SEEN[first:] if x[2] == 0][:3]}")
+        # the rule: 1536 x 1536 is one round of 128x128 and 128 columns of 32x64 on 132 SMs, from k = 1024 on;
+        # another SM count may choose otherwise, with the same bits
+        sms = cuda.device_attr(16)  # cudaDevAttrMultiProcessorCount
+        A, B, Cd = gemm_case(1536, 1536, 1024, 1, "r", "c", "r")
+        n += run_case(lib, cuda, "last round 1536x1536x1024", A, B, Cd, abn[:2], rng, verbose=verbose)
+        if sms == 132 and NARROW_SEEN[-1][1:3] != (0, 128):
+            raise Fail(f"last round: {NARROW_SEEN[-1]}")
+        lib.lib.imd_test_set_hw_narrow(3)
+        try:
+            n += run_case(lib, cuda, "last round 1536x1536x1024, not split", A, B, Cd, abn[:1], rng, verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+        if sms == 132 and NARROW_SEEN[-1][1:3] != (1, 0):
+            raise Fail(f"last round, hook 3: {NARROW_SEEN[-1]}")
     # the rule (hook -1) never splits where the only tile is 64 wide
     A, B, Cd = gemm_case(128, 700, 64, 3, "r", "c", "r", batch=True)
     n += run_case(lib, cuda, "narrow rule 128x700x64 b3", A, B, Cd, abn[:1], rng, verbose=verbose)

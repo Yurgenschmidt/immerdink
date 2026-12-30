@@ -7022,7 +7022,7 @@ columns wide past a multiple of 128, which leaves half of every 128-wide tile em
 shared-memory loads per flop: on an H200 a 589824 × 64 C ran 12 to 19 % faster than on 64×64 for k = 128 to 4096, and with the
 fourth tile the mean loss over 22 cases (k = 16 to 8192) fell from 4.0 to 0.3 %. On 52 measured cases
 (H100 and H200, 9 different m × n × b) the time lost against the best of the three tiles falls from 8.5 / 11.2 %
-with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 and 256 × 256. Not measured:
+with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 (which from k = 1024 on is split, see "The last round") and 256 × 256. Not measured:
 cards without 132 SMs, and partly empty tiles except for one shape; below k = 512 there is hardly any data.
 **A C of few tiles** (`hw_fits_32x64`). *What:* before the rule above, a call whose whole C is at most one 32×64 tile per SM
 (⌈m / 32⌉ · ⌈n / 64⌉ · b ≤ SMs) with k ≥ 256 takes the 32×64 tile. *Why:* an SM then has one tile whatever the tile is, and the
@@ -7058,6 +7058,16 @@ rule takes there), never for the RTX 4090 table, whose only tile is 64 wide. The
 not see the narrow launch. Hooks: `imd_prof_set_hw_narrow` (−1 the rule, 0 never, 1 whenever possible) and
 `imd_prof_plan_hw_narrow`, with `imd_test_*` twins; tests: `tests/test_hwgemm.py` suite `narrow`,
 `tests/test_hw_perf.py` `test_narrow`.
+**The last round** (issue 75; `hw_split_rule`, `src/host/hw_rules.hpp`, through `hw_plan_launches`, which gives the plan its tile, the
+columns of a second launch and that launch's tile). *What:* when the last round of tiles is mostly empty, all but its columns run as the first
+launch, and the rest as a second launch that fits in one round of 32×64 or 64×64 tiles. *Why:* 1536 × 1536 on 64×128 is 288 tiles, two full rounds on 132 SMs
+and a third in which 24 SMs work and 108 wait; on an H200 it ran at 37 TFLOPS where 1024 × 1024, one full round, reaches 48. With the split, 1408 columns are one full
+round of 128×128, and the other 128 are 96 tiles of 32×64. *The rule:* for a call on the own kernel with k ≥ 1024 (k ≥ 2048 if it is one round on its own tile; such a call may gain from a full round of smaller tiles and a rest) it compares, with the time model above per launch
+(T is the square root, and the launches add up), every main tile with the columns that save it one round, and both small tiles for the rest, with the call as planned so far. It splits
+if that gains 1/16; the second launch costs about 3 µs, 3 % of two rounds at k = 1024. The columns are disjoint and the K order is the same, so the bits do not change.
+Not split: a staged C, whose groups are GEMMs of their own, and a call on stage 1. The lowering counts the second launch as it does the narrow one; the move choice and `hw_cost` do not see it. **Not measured yet:** the gain is
+a prediction (1536³ from 37 to about 45 TFLOPS). Hooks: `imd_prof_set_hw_narrow` 3 (the rule without this split) and 4 (tests: the last column of tiles on 32×64), and `imd_test_plan_hw_narrow_tile`;
+tests: `tests/test_hw_perf.py` `test_last_round` and `tests/test_hwgemm.py` suite `narrow`.
 Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
 row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
 running together share rows of A as well as columns of B. The grid is (row tiles · width, ⌈column tiles / width⌉,

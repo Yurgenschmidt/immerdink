@@ -57,7 +57,8 @@ bool hw_sm90_usable();
 int& hw_tile_override();
 // Test / benchmark hook (imd_test_set_hw_narrow, imd_prof_set_hw_narrow) for plans created
 // afterwards: -1 the rule (hw_narrow_rule), 0 never, 1 whenever possible (hw_narrow_cols),
-// 2 (tests) split n mod 128 <= 64 columns off whatever the tile, also on sm_8x (64x64 twice).
+// 2 (tests) split n mod 128 <= 64 columns off whatever the tile, also on sm_8x (64x64 twice), 3 the rule without the split
+// of a mostly empty last round (hw_split_rule), 4 (tests, sm_90) split the last column of tiles off, on 32x64 tiles.
 int& hw_narrow_override();
 
 // Queue the GEMM(s) of one call on `stream` (chunks of <= 65535 batches on grid.z and of
@@ -92,6 +93,7 @@ struct HwOwnCall {
   double alpha = 1.0, beta = 0.0;
   int32_t tile = -1;
   int64_t narrow = -1;  // as HwGemmCall::narrow
+  int32_t narrow_tile = kHw64x64;  // the second launch's tile
   int64_t j_begin = 0;  // the first column this call computes (the narrow launch: n - narrow)
   int64_t z_begin = 0;  // the first batch this call computes (b: the end); §6i.2 staged C's groups
   int64_t c_lam0 = 0;   // an affine C's batch lambda is at (lambda - c_lam0) c_bstride (PC: the group's first)

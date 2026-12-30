@@ -341,7 +341,7 @@ imd_status_t hwgemm_enqueue(const HwGemmCall& call, cudaStream_t stream) {
   if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, c.k, sm90, di.sms, false);
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
   const int64_t r = call.narrow >= 0 ? call.narrow : hw_narrow_rule(c.m, c.n, c.b, c.tile, di.sms);
-  if (!hw_narrow_ok(c.n, r)) return IMD_STATUS_INVALID_VALUE;
+  if (!hw_narrow_ok(c.n, r, c.tile)) return IMD_STATUS_INVALID_VALUE;
   const auto run = [&](const HwNorm& x) { return sm90 ? hw_sm90_run(x, stream) : hw_sm80_run(x, stream); };
   if (r == 0) return run(c);
   // §6i.7: columns [0, n - r) with the plan's tile, then [n - r, n) with 64x64 (disjoint columns,
@@ -437,7 +437,8 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   if (c.tile < 0) c.tile = hw_tile_rule(c.m, c.n, c.b, c.k, sm90, di.sms, hw_k8());
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
   const int64_t r = c.narrow >= 0 ? c.narrow : hw_narrow_rule(c.m, c.n, c.b, c.tile, di.sms);
-  if (c.j_begin != 0 || !hw_narrow_ok(c.n, r)) return IMD_STATUS_INVALID_VALUE;
+  if (c.j_begin != 0 || !hw_narrow_ok(c.n, r, c.tile)) return IMD_STATUS_INVALID_VALUE;
+  if (r > 0 && !sm90 && c.narrow_tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;
   const auto run = [&](const HwOwnCall& x) {
     return sm90 ? hw_own_sm90_run(x, stream) : hw_own_sm80_run(x, stream);
   };
@@ -446,7 +447,7 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   HwOwnCall w = c;
   w.n = c.n - r;
   if (const imd_status_t st = run(w); st != IMD_STATUS_SUCCESS) return st;
-  w.n = c.n, w.j_begin = c.n - r, w.tile = kHw64x64;
+  w.n = c.n, w.j_begin = c.n - r, w.tile = c.narrow_tile;
   return run(w);
 }
 

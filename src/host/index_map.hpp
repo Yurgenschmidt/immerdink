@@ -188,6 +188,14 @@ constexpr int64_t hw_plan_narrow(const HwView& v, int64_t m, int64_t n, int64_t 
                                  int sms) {
   return hw_swaps(v) ? hw_narrow_rule(n, m, b, tile, sms) : hw_narrow_rule(m, n, b, tile, sms);
 }
+// §6i.7 the launches of one GEMM: the tile, its narrow last columns, and the split of a mostly empty last round
+// (hw_split_rule). Not split: a call on stage 1, whatever k routes (a fully affine one runs the own kernel from
+// kHwSplitKmin on with every tile), and a staged C, whose groups are GEMMs of their own.
+constexpr HwLaunches hw_plan_launches(const HwView& v, int64_t m, int64_t n, int64_t b, int64_t k, bool sm90, int sms) {
+  const int32_t tile = hw_plan_tile(v, m, n, b, k, sm90, sms);
+  const HwLaunches plan{tile, sm90 ? hw_plan_narrow(v, m, n, b, tile, sms) : 0};
+  return !sm90 || hw_swaps(v) || v.stage > 0 ? plan : hw_split_rule(m, n, b, k, plan, sms);
+}
 
 // §6i.6 row 5 for HWGEMM (non-empty output, k >= 2): one GEMM's K extent (the slab length,
 // §6i.3, or k when slab is 0) <= kHwMaxK and m, n <= kHwMaxMN. CUTLASS rounds both up to a tile

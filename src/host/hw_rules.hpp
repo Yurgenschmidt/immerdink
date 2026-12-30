@@ -61,7 +61,7 @@ struct HwTileShape {
 };
 // 128x64's weights are fitted to 22 H200 cases with k = 16 to 8192 (issue 75, 2026-12-25); clock 8 to 10 with
 // power 19 to 22 picks the same tiles there.
-// 32x64 is not in the model below (hw_fits_32x64 picks it), and its weights are used nowhere: 13 from its time per step, 31 from
+// 32x64 is not in the model below (hw_fits_32x64 picks it); its weights are used for a second launch only (hw_split_rule): 13 from its time per step, 31 from
 // 1792 x 256, which runs in two rounds (H200).
 constexpr HwTileShape kHwTiles[kHwTileCount] = {{128, 128, 10, 16}, {64, 128, 10, 18}, {64, 64, 11, 22}, {128, 64, 10, 20}, {32, 64, 13, 31}};
 // The 32x64 tile is taken when all of C is at most one such tile per SM and k is long enough. An SM then has one tile whatever
@@ -150,9 +150,9 @@ constexpr int64_t hw_narrow_cols(int64_t n, int32_t tile) {
   const int64_t r = n % 128;
   return r <= 64 ? r : 0;
 }
-// What a launch accepts (the test hook's mode 2 also splits a 64-wide tile, on any card).
-constexpr bool hw_narrow_ok(int64_t n, int64_t r) {
-  return r == 0 || (n >= 128 && r == n % 128 && r <= 64);
+// What a launch accepts: the first launch takes whole columns of the plan's tile.
+constexpr bool hw_narrow_ok(int64_t n, int64_t r, int32_t tile) {
+  return r == 0 || (tile >= 0 && tile < kHwTileCount && r > 0 && r < n && (n - r) % kHwTiles[tile].n == 0);
 }
 constexpr int64_t hw_narrow_rule(int64_t m, int64_t n, int64_t b, int32_t tile, int sms) {
   const int64_t r = hw_narrow_cols(n, tile);
@@ -185,6 +185,74 @@ static_assert(hw_narrow_rule(128, 64, 700, kHw128x128, 132) == 0);   // n < 128
 static_assert(hw_narrow_rule(4100, 4100, 1, kHw128x128, 132) == 4);  // 9 -> 8 rounds + 1 narrow
 static_assert(hw_narrow_rule(2147483520, 2147483452, 1, kHw128x128, 132) == 0);  // gains 0.1 %
 static_assert(hw_narrow_rule(1, 2147483452, 1048576, kHw128x128, 132) == 0);
+
+// The last round (DESIGN §6i.7, issue 75). 1536 x 1536 is 288 tiles of 64x128: two full rounds on 132 SMs, and a third in which
+// 24 SMs work and 108 wait. When all but the last round's columns are a launch of their own and the rest fits in ONE round of
+// small tiles, that round takes a fraction of the time: here 1408 columns are one full round of 128x128, 128 columns 96 tiles of 32x64.
+// The rule compares the tile rule's time (T^2 as in hw_narrow_rule) of every main tile with the columns that save it one round,
+// and of both small tiles, with the call as planned so far. It must gain 1/16: the second launch costs about 3 us, 3 % of
+// two rounds at k = 1024, and shorter calls are left alone. A call of one round on its own tile may also gain, as a full round of
+// smaller tiles and a rest (1152 x 1152: 81 tiles of 128x128 leave 51 SMs idle), but only from k = 2048 on, where 1/16 is more than
+// those 3 us. Disjoint columns, the same K order: the same bits.
+struct HwLaunches {
+  int32_t tile;                   // of the first launch
+  int64_t narrow = 0;             // the columns of the second launch, 0: none
+  int32_t narrow_tile = kHw64x64;
+};
+constexpr int64_t kHwSplitKmin = 1024;
+constexpr i128 hw_isqrt(i128 v) {  // floor(sqrt(v)), v >= 0
+  if (v < 2) return v;
+  i128 x = 1;
+  while (x * x <= v) x *= 2;  // above the root; v < 2^120 here
+  for (i128 y = (x + v / x) / 2; y < x; y = (x + v / x) / 2) x = y;
+  return x;
+}
+// m, n: the GEMM's own; plan: the tile and narrow columns so far. Only for calls on the own kernel (stage 1 has no 32x64 tile).
+constexpr HwLaunches hw_split_rule(int64_t m, int64_t n, int64_t b, int64_t k, HwLaunches plan, int sms) {
+  if (m <= 0 || n <= 0 || b <= 0 || sms <= 0 || k < kHwSplitKmin || plan.tile == kHw32x64) return plan;
+  if (b > sms) return plan;  // the rest has at least one tile per batch
+  const HwTileShape& ps = kHwTiles[plan.tile];
+  if (k < 2 * kHwSplitKmin && i128{(m - 1) / ps.m + 1} * ((n - 1) / ps.n + 1) * b <= sms) return plan;  // one round
+  const i128 U = i128{m} * n * b;
+  const auto time = [&](int32_t t, int64_t cols) {  // in units that only compare
+    if (cols <= 0) return i128{0};
+    const HwTileShape& s = kHwTiles[t];
+    const i128 tiles = i128{(m - 1) / s.m + 1} * ((cols - 1) / s.n + 1) * b, area = s.m * s.n;
+    const i128 x = (tiles + sms - 1) / sms * sms * area * 1024 / U, y = tiles * area * 1024 / U;
+    const i128 clock = 2 * s.clock * x, power = s.power * (y + i128{m} * cols * b * 1024 / U);
+    return hw_isqrt(x * (clock > power ? clock : power) * 4096);
+  };
+  HwLaunches best = plan;
+  i128 least = (time(plan.tile, n - plan.narrow) + time(plan.narrow_tile, plan.narrow)) * 15 / 16;
+  for (const int32_t t : {kHw128x128, kHw64x128, kHw128x64, kHw64x64}) {
+    const HwTileShape& s = kHwTiles[t];
+    const i128 col = i128{(m - 1) / s.m + 1} * b, tiles = col * ((n - 1) / s.n + 1);  // the tiles of one column of tiles, of C
+    const i128 cols = ((tiles + sms - 1) / sms - 1) * sms / col * s.n;
+    if (cols <= 0 || cols >= n) continue;
+    const int64_t r = static_cast<int64_t>(n - cols);
+    for (const int32_t u : {kHw32x64, kHw64x64}) {
+      if (i128{(m - 1) / kHwTiles[u].m + 1} * ((r - 1) / kHwTiles[u].n + 1) * b > sms) continue;
+      const i128 v = time(t, n - r) + time(u, r);
+      if (v < least) best = {t, r, u}, least = v;
+    }
+  }
+  return best;
+}
+constexpr bool hw_splits(int64_t m, int64_t n, int64_t b, int64_t k, int32_t tile, int64_t r, int32_t small) {  // on 132 SMs
+  const int32_t t = hw_tile_rule(m, n, b, k, true, 132);
+  const HwLaunches l = hw_split_rule(m, n, b, k, {t, hw_narrow_rule(m, n, b, t, 132)}, 132);
+  return l.tile == tile && l.narrow == r && l.narrow_tile == small;
+}
+static_assert(hw_isqrt(0) == 0 && hw_isqrt(15) == 3 && hw_isqrt(16) == 4 && hw_isqrt(i128{1} << 100) == i128{1} << 50);
+static_assert(hw_splits(1536, 1536, 1, 1536, kHw128x128, 128, kHw32x64));
+static_assert(hw_splits(1536, 1536, 1, 1023, kHw64x128, 0, kHw64x64));
+static_assert(hw_splits(1024, 1024, 1, 8192, kHw64x128, 0, kHw64x64));  // one round
+static_assert(hw_splits(70, 2517, 2, 1024, kHw64x128, 0, kHw64x64));   // one round, short k
+static_assert(hw_splits(1083, 1231, 1, 2048, kHw64x128, 335, kHw64x64));  // one round of 128x128, 90 tiles
+static_assert(hw_splits(2048, 2048, 1, 8192, kHw128x128, 0, kHw64x64));
+static_assert(hw_splits(4096, 4096, 1, 8192, kHw128x128, 0, kHw64x64));
+static_assert(hw_splits(512, 512, 1, 4096, kHw32x64, 0, kHw64x64));
+static_assert(hw_splits(INT32_MAX - 127, INT32_MAX - 127, 1, 1 << 20, kHw128x128, 0, kHw64x64));  // no overflow
 
 // The FP64 pack's kernel (hwgemm_pack): the tiled smem-transpose pack when the source's fastest
 // index runs along the packed rows (pack_pivot along_rows, radix) and the radix divides b·rows;
