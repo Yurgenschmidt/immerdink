@@ -24,6 +24,7 @@ import argparse
 import math
 import os
 import random
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -187,9 +188,12 @@ def test_route(lib):
     """§6i.7 routing on family 90: a fully affine call runs the own kernel, and so pays the own
     feature (hw_gemm.own x the tile flops), exactly when k >= 16 on the 128x128 tile and
     k >= 1024 on 64x128, and always on 128x64, which k = 16 to 64 takes instead of 128x128. Two calibrations that differ only in hw_gemm.own: the times differ by that much
-    times the flops from that k on and not below."""
-    cal = calibrated(lib)
-    text = cal.format()
+    times the flops from that k on and not below. Without the price of memory: the model takes the larger of the
+    tiles' time and the bytes' time, and at k = 16 the bytes of C would hide the term."""
+    text = calibrated(lib).format()
+    text, found = re.subn(r"(?m)^hw_gemm\.byte = .*$", "hw_gemm.byte = 1e-9", text)
+    check(found == 1, "byte key formatted")
+    cal = host.Calibration.parse(text, lib)
     check("hw_gemm.own = 1e-06" in text or "hw_gemm.own = 1e-6" in text, "own key formatted")
     key = "hw_gemm.own = 1e-06" if "hw_gemm.own = 1e-06" in text else "hw_gemm.own = 1e-6"
     cal2 = host.Calibration.parse(text.replace(key, "hw_gemm.own = 3e-06"), lib)
