@@ -6787,6 +6787,11 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
   2.77 GB for 700³. But for each i it *is* a plain matrix, so HWGEMM runs i as a batch index: nothing is
   copied, and `jr` is shared by all batches. Batch declared by hand against the pack, r = 128: 35.5 against
   19.6 TFLOPS on H100, 37.1 against 21.6 on H200.
+  - *When not* (issue 75; `hw_one_product`). If X's pack is cheap, X is packed and nothing moves. Why: `jbad,kicd->ijkabc`, a call of (T),
+    is one product of 37800 × 17640 × 1470, and ran as 420 products of 1260 × 1260: 2.8 % more tiles, 19 of 100 of them partly empty, and operands read
+    again for every batch. On an H200 that is 4 to 5 % slower than a call of the same size and flops that has no such choice. Each packed element takes part in
+    u = n · b / b_X multiply-adds (m for the GEMM's B), so the pack costs 96 / u of the call and has k / u of C's size. The limits: k ≥ 256, u ≥ 9600 (1 % of the call)
+    and u ≥ 8 k (1/8 of C). Below k = 256 a pack costs more than 96 per element, and a plain C can use the short store. **Not measured yet:** the gain of this rule is a prediction, +4 %.
   - *Candidates.* For an operand X that is not in place in C's order: the labels that stay are a contiguous run
     of X in its own order, the others move to the batch; X must then be in place.
   - *Order.* The old batch labels come first, unchanged, then the moved ones by C's strides. K keeps the order it

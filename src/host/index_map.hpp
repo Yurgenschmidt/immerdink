@@ -124,7 +124,7 @@ IMD_HOST_INTERNAL void hw_orders(Lowered* lw);
 
 // DESIGN §6i.2 "Free indices as batches" (spec/IndexMap.tla HwBatch): run free labels as batch
 // labels where an operand is then read in place and the plan is cheaper (hw_cost, integers, the
-// same for every card and slab length). It changes m, n, b, the label classes and the orders of L
+// same for every card and slab length), unless its pack is at most 1 % of the call and 1/8 of C (hw_one_product). It changes m, n, b, the label classes and the orders of L
 // and of the operand's rows, never K's. If m or n is over kHwMaxMN, any move that brings both
 // within it is taken. To be called when the hardware GEMM runs, before hw_dims_ok and hw_orders.
 // `before`: set to the lowering without the moves if there are any.
