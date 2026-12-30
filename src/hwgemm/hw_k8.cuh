@@ -79,10 +79,11 @@
 #ifndef IMD_K8_LEAN
 #define IMD_K8_LEAN 6
 #endif
-// Experiment (off): a short store for whole tiles of a plain C, see plain_c. store() tests bounds, tables, alignment, alpha
-// and beta for every pair of elements; at k = 128 that is almost half of the instructions of a 128x128 tile.
+// The short store for whole tiles of a plain C, see plain_c (default 1; 0 is the code without it, with the same bits). store()
+// tests bounds, tables, alignment, alpha and beta for every pair of elements; at k = 128 that was almost half of the
+// instructions of a 128x128 tile. On an H200, tiles with 128 rows gained 4 to 14 % at k = 128 and 2 to 6 % at k = 256 and 512.
 #ifndef IMD_K8_SHORT
-#define IMD_K8_SHORT 0
+#define IMD_K8_SHORT 1
 #endif
 #ifndef IMD_K8_EMU
 #include <cuda_runtime.h>

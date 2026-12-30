@@ -7122,6 +7122,12 @@ of 32, partial ones from k = 128. On 128×64: whole tiles from k = 32, partial o
 before and after: 512 × 512 with k = 256, 512 and 1024 went from 7.82, 10.54 and 16.45 to 6.86, 9.48 and 15.72, 256 × 256 with k = 512 from 10.03 to 9.05, and 500 × 500
 with k = 256 from 8.06 to 7.18; 512 × 512 with k = 500, which has no short start, stayed within 1 %. On 128×64, 500 × 500 with k = 512 gained 4 %. Not measured: the H100.
 The shipped time tables have no rates for this mode (§6i.5), so their predictions do not change.
+*The short store* (`IMD_K8_SHORT` 1, the default on every tile of the stream loop). *What:* a whole tile writes its sums to C with one row address that
+advances, instead of the general `store()`. *Why:* `store()` tests bounds, offset tables, alignment, alpha and beta for every pair of elements; at k = 128
+that was almost half of the instructions a warp of a 128×128 tile runs (3149, now 1801). *When:* alpha = 1, beta = 0, and a C without offset tables whose
+columns are contiguous and whose pairs of columns all start on 16-byte boundaries (`plain_c`); every other call and every partial tile keeps `store()`. The sums, and so the bits, are the same.
+On an H200, 16384 products of 128 × 1200 with k = 128 went from 30.0 to 32.8 TFLOPS on 128×128 and from 29.3 to 33.4 on 128×64, 2048² and 4096² with
+k = 128 gained 4 and 7 %, and k = 256 and 512 gained 2 to 6 %. Cases that looked up to 2 % slower in two passes were not slower in six. Not measured: the H100.
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
