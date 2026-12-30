@@ -1755,7 +1755,8 @@ const char*  imd_status_string(imd_status_t);
     with call 2 launched the same way (`IMD_K8_PDL`, an experiment that is off), call 2 waits for Y alone. If Y ended without waiting, call 2
     could read call 1's output too early.
   - Ordinary launches need nothing: they start after everything in front of them on the stream has finished.
-  - The library cannot detect a violation. No test covers it either: a run with right results would not prove the order.
+  - The library cannot detect a violation. No test can prove it either: `test_hw_overlap` runs
+    such a sequence (X1) but only records the result, since right results do not prove the order.
 - **Threads [v1.2] [spec: HostAPI]:**
   - `imd_plan_create` does all host-side GEMM setup: it reads the SM count and the K4
     kernels' occupancy, sets their dynamic shared-memory attribute (CUDA runtime calls,
@@ -7008,7 +7009,7 @@ cards without 132 SMs, and partly empty tiles except for one shape; below k = 51
 **A C of few tiles** (`hw_fits_32x64`). *What:* before the rule above, a call whose whole C is at most one 32×64 tile per SM
 (⌈m / 32⌉ · ⌈n / 64⌉ · b ≤ SMs) with k ≥ 256 takes the 32×64 tile. *Why:* an SM then has one tile whatever the tile is, and the
 others stand idle; 512 × 512 is 64 tiles of 64×64 for 132 SMs, but 128 of 32×64. The smaller tile takes 1.2 times as long per flop,
-and half as many flops per SM win. On an H200, against the library without this tile:
+and half as many flops per SM win. On an H200, against the library without this tile (before the short start, see below):
 512 × 512 gained 22, 48, 43 and 39 % at k = 256, 512, 1024 and 4096, 256 × 256 28, 52, 48 and 62 %; at k = 128 only 3 and 7 %, since a
 short call is mostly start and end. Batches of 32 to 132 tiles gained 15 to 50 %, least where they read their operands from memory; a call that packs
 an operand and scatters C gained 32 % (all at k ≥ 512); at k = 256 calls of these kinds gained 18 to 26 %. More tiles than SMs need a second round: 1024 × 512 (256 tiles) lost 15 % at
@@ -7078,7 +7079,7 @@ and stands still whenever that warp waits. On an H200, 1024³ on 64×128 went fr
 and the stream loop, the FP64 unit from 64 to 82 % busy; with two blocks per SM the gain was 1 to 5 %.
 *Partial tiles* (the last row or column of tiles, when m or n is not a multiple of the tile) run the same loop: which copies exist does not
 change along K, so each copy has a fixed count. The other places in shared memory may hold anything, since a missing row
-of A or column of B only reaches sums that are not stored. The first and last steps of K use guarded copies. A partial tile
+of A or column of B only reaches sums that are not stored. The last steps of K use guarded copies, and so do the first ones where the short start (below) does not apply. A partial tile
 is a function of its own in the machine code (`run_part`): inlined next to the full tiles' loop, it took their registers and full tiles lost 1 %.
 On an H200, shapes with partial tiles gained 8 to 11 %, and full tiles lose at most about 0.5 % on short calls.
 *The 64×64 tile* is for a C of about one tile per SM: 1764 × 256 is 112 tiles for 132 SMs, so every SM has at most one tile and the slowest tile sets the
@@ -7093,16 +7094,16 @@ their operands are in the L2 cache and 4 to 6 % slower than CUTLASS's loop if th
 *The 32×64 tile* has eight warps of 16 × 16 elements (`pair_step`). Such a warp has only two mma per step of K, so the loop goes by pairs
 of steps: a ring buffer holds two steps, and there is one wait and barrier per 32 values of K. If the last pair is only half there, its
 second half is left out rather than filled with zeros: adding +0 could turn a sum of −0 into +0. Four buffers: with five, calls with k = 1024
-were 4 % slower, and longer ones no faster. *Limits* on an H200, 256 × 256 with k = 4096: a step takes 331 clocks, 256 of them in the FP64 unit; without the
+were 4 % slower, and longer ones no faster (before the short start). *Limits* on an H200, 256 × 256 with k = 4096: a step takes 331 clocks, 256 of them in the FP64 unit; without the
 mma it still takes 319, because the unit reads 8 fragments per mma from shared memory while the copies write to it. 512 × 512 runs into the
 power limit instead (1650 MHz at 560 W). Four warps of 16 × 32 load less but took 398 clocks.
 *The short start* (`IMD_K8_LEAN` 6, the default on the 32×64 and 128×64 tiles). *What:* the copies that fill the ring before the loop use the loop's own
 pointers instead of the general `fetch()`. *Why:* `fetch()` can handle every edge of an operand, and the compiler unrolls all its guards; a block runs that code only
-once, so a short call pays for it without any gain. The order of the mma, and so the bits, stay the same. *When:* aligned operands and enough K to fill the ring (k ≥ 96; 32 on 128×64); partial tiles for every
-such k, whole 32×64 tiles only if k is a multiple of 32. Without that last condition the same calls took 0.2 to 0.3 µs longer; why is not known. On an H200, µs per call
+once. The instructions left out explain 40 % or more of the time saved, the rest is open. The order of the mma, and so the bits, stay the same. *When:* aligned operands and enough K. On 32×64: whole tiles from k = 96 if k is a multiple
+of 32, partial ones from k = 128. On 128×64: whole tiles from k = 32, partial ones from k = 80. Without the condition on multiples of 32 the same calls took 0.2 to 0.3 µs longer; why is not known. On an H200, µs per call
 before and after: 512 × 512 with k = 256, 512 and 1024 went from 7.82, 10.54 and 16.45 to 6.86, 9.48 and 15.72, 256 × 256 with k = 512 from 10.03 to 9.05, and 500 × 500
 with k = 256 from 8.06 to 7.18; 512 × 512 with k = 500, which has no short start, stayed within 1 %. On 128×64, 500 × 500 with k = 512 gained 4 %. Not measured: the H100.
-The shipped time tables were fitted before this change and do not know it.
+The shipped time tables have no rates for this mode (§6i.5), so their predictions do not change.
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
