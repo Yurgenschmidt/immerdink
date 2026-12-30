@@ -53,7 +53,7 @@
 #ifndef IMD_K8_ST128
 #define IMD_K8_ST128 3
 #endif
-// The 32x64 tile (hw_rules.hpp hw_fits_32x64: a C of few tiles), eight warps of 16 x 16, see pair_step. Its ring buffers, 3 or more, of two steps each. H200: 5 give the same speed at k = 4096 and 4 % less at k = 1024 (more to copy before the start).
+// The 32x64 tile (hw_rules.hpp hw_fits_32x64: a C of few tiles), eight warps of 16 x 16, see pair_step. Its ring buffers, 3 or more, of two steps each. H200, before the short start (IMD_K8_LEAN): 5 give the same speed at k = 4096 and 4 % less at k = 1024.
 #ifndef IMD_K8_ST32
 #define IMD_K8_ST32 4
 #endif
@@ -68,12 +68,14 @@
 #define IMD_K8_PDL 0
 #endif
 // The short start: shorter code around the loop of the 32x64 and 128x64 tiles. The mma and their order are the same.
-// Default 6 (bits 2 and 4); 0 is the code without it. On an H200 it takes 0.7 to 1.1 us off a call of 7 to 28 us.
-// Bit 1 (off: no gain on top of bit 2, and more registers and a stack): k a multiple of 32: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
+// Default 6 (bits 2 and 4); 0 is the code without it. On an H200 it takes 0.7 to 1.1 us off a call of 8 to 29 us on 32x64
+// and 1.5 us off one of 37 us on 128x64.
+// Bit 1 (off: no gain on top of bit 2, and more registers and a stack): k a multiple of 32: the last pairs without the
+// guarded copies, when nothing is left to copy (whole and partial tiles).
 // Bit 2: aligned operands: the copies before the loop with the loop's own pointers instead of fetch(), whose code with all
-// its guards is unrolled and run once per block. Partial tiles: every k. Whole tiles: k a multiple of 32 only; without that
+// its guards is unrolled and run once per block. Partial tiles: k >= 128. Whole tiles: k >= 96 and a multiple of 32; without that
 // condition the same calls took 0.2 to 0.3 us longer on an H200, with no more instructions (cause not known).
-// Bit 4: the same for the 128x64 tile, whole and partial, every k.
+// Bit 4: the same for the 128x64 tile: whole tiles k >= 32, partial ones k >= 80 (they need an interior step, see nfull).
 #ifndef IMD_K8_LEAN
 #define IMD_K8_LEAN 6
 #endif
@@ -283,7 +285,8 @@ struct HwK8 {
   }
 
   // The copies of the interior steps: this thread's sources (advanced one step of K at a time, so no index is computed
-  // in the loop) and its places in a ring buffer. Only for a full tile with 16-byte copies, see interior().
+  // in the loop) and its places in a ring buffer. Only for a full tile with 16-byte copies, see interior(). With the short start (IMD_K8_LEAN)
+  // also the copies before the loop, on partial tiles through copy_clamped and copy_part.
   static constexpr int NA = TM * 8 / kThreads, NB = TN * 8 / kThreads, Q = kThreads / 8;  // pairs per thread, as fetch
   struct Copies {
     const double *pa, *pb;
