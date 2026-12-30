@@ -185,8 +185,8 @@ def test_calibrated(lib):
 
 def test_route(lib):
     """§6i.7 routing on family 90: a fully affine call runs the own kernel, and so pays the own
-    feature (hw_gemm.own x the tile flops), exactly when k >= 128 on the 128x128 tile and
-    k >= 1024 on 64x128. Two calibrations that differ only in hw_gemm.own: the times differ by that much
+    feature (hw_gemm.own x the tile flops), exactly when k >= 16 on the 128x128 tile and
+    k >= 1024 on 64x128, and always on 128x64, which k = 16 to 64 takes instead of 128x128. Two calibrations that differ only in hw_gemm.own: the times differ by that much
     times the flops from that k on and not below."""
     cal = calibrated(lib)
     text = cal.format()
@@ -195,7 +195,7 @@ def test_route(lib):
     cal2 = host.Calibration.parse(text.replace(key, "hw_gemm.own = 3e-06"), lib)
     sms = host.Calibration.parse(text, lib).meta["sm_count"]
     seen = set()
-    for m, k in ((m, k) for m in (1536, 2048, 4096) for k in (64, 112, 128, 512, 1008, 1024, 2048)):
+    for m, k in ((m, k) for m in (1536, 2048, 4096) for k in (8, 16, 64, 65, 128, 512, 1008, 1024, 2048)):
         n = m
         t = []
         for c in (cal, cal2):
@@ -203,15 +203,15 @@ def test_route(lib):
                               calib=c, lib=lib)
             t.append((pr.phases[0].time_s, pr.hw_tile))
         tile = t[0][1]
-        check(tile in (0, 1) and tile == rule_tile(m, n, 1, sms), f"tile {tile} of {m} x {n} on family 90")
-        routed = k >= (128 if tile == 0 else 1024)
+        check(tile in (0, 1, 3) and tile == rule_tile(m, n, 1, sms, k), f"tile {tile} of {m} x {n} on family 90")
+        routed = tile == 3 or k >= (16 if tile == 0 else 1024)
         seen.add((tile, routed))
-        tm, tn = (128, 128) if tile == 0 else (64, 128)
+        tm, tn = TILE_SHAPES[tile][:2]
         flop = -(-m // tm) * -(-n // tn) * 2 * tm * tn * up16(k)
         want = 2e-6 * flop * 1e-9 if routed else 0.0
         check(close(t[1][0] - t[0][0], want, 1e-6) if routed else t[1][0] == t[0][0],
               f"k {k}: own term {t[1][0] - t[0][0]}, want {want}")
-    check(len(seen) == 4, f"both tiles on both sides of their limit: {seen}")
+    check(len(seen) == 5, f"two tiles on both sides of their limit, and 128x64: {seen}")
     print("ok    route")
 
 
@@ -248,7 +248,8 @@ def rule_tile(m, n, b, sms, k=0):
         x = -(-tiles // sms) * sms * tm * tn * 1024 // (m * n * b)
         y = tiles * tm * tn * 1024 // (m * n * b)
         cost[t] = x * max(2 * clock * x, power * (y + 1024))
-    return min(cost, key=cost.get)  # a tie: the first of this order, the larger tile
+    best = min(cost, key=cost.get)  # a tie: the first of this order, the larger tile
+    return 3 if best == 0 and 16 <= k <= 64 else best  # short k: two blocks per SM
 
 
 def test_tiles(lib):
@@ -272,6 +273,9 @@ def test_tiles(lib):
     check(tile(589824, 64, spec="ik,jk->ji") == 1, "C stored by columns: the GEMM is 64 x 589824")
     check([tile(512, 512, k=k) for k in (16, 255, 256)] == [2, 2, 4], "32x64 from k = 256")
     check(tile(512, 520) == 2 and tile(544, 512) == 2, "32x64 only up to one tile per SM")  # 144 and 136 tiles
+    check([tile(4096, 4096, k=k) for k in (15, 16, 64, 65)] == [0, 3, 3, 0], "128x64 for k = 16 to 64")
+    check([tile(1536, 1536, k=k) for k in (16, 64)] == [1, 1], "short k: only where 128x128 was")
+    check(tile(3000, 2048, k=64, spec="ik,jk->ji") == 3, "short k, C stored by columns")  # the lowering swaps the operands
     rng = random.Random(75)
     for _ in range(300):
         m, n, b, k = (int(2 ** rng.uniform(1, top)) for top in (11, 11, 5, 11))
@@ -279,9 +283,9 @@ def test_tiles(lib):
     seen = set()
     for _ in range(300):
         m, n, b = (int(2 ** rng.uniform(1, top)) for top in (13, 13, 8))  # no extent 1: see below
-        got = tile(m, n, b, k=16)
+        got = tile(m, n, b, k=80)
         seen.add(got)
-        check(got == rule_tile(m, n, b, 132), f"tile of {m} x {n} ({b}): {got}")
+        check(got == rule_tile(m, n, b, 132, 80), f"tile of {m} x {n} ({b}): {got}")
     # n = 1: j is dropped, C's fastest index is i, so the lowering swaps the operands
     check(tile(704, 1, 44, k=16) == rule_tile(1, 704, 44, 132) != rule_tile(704, 1, 44, 132), "n = 1")
     check(seen == {0, 1, 2, 3}, f"random shapes reach every tile: {seen}")
@@ -321,7 +325,7 @@ def test_narrow(lib):
     text = calibrated(lib).format()
     sms = host.Calibration.parse(text, lib).meta["sm_count"]
     cal = host.Calibration.parse(text.replace(f"sm_count = {sms}\n", "sm_count = 132\n"), lib)
-    b, m, n, k = 700, 128, 700, 64  # freebatch's GEMM: 5 columns of 128x128, then 60 of 64x64
+    b, m, n, k = 700, 128, 700, 80  # freebatch's GEMM: 5 columns of 128x128, then 60 of 64x64
     spec, ext = "lik,ljk->lij", dict(l=b, i=m, j=n, k=k)
     pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", calib=cal, lib=lib)
     g = pr.phase("HWGEMM gemm")
@@ -339,9 +343,10 @@ def test_narrow(lib):
         m, n, b = (int(2 ** rng.uniform(1, top)) for top in (12, 12, 9))
         n = n // 128 * 128 + rng.choice((1, 17, 60, 64, 65, 100)) if n >= 128 else n
         spec = "lik,ljk->lij" if b > 1 else "ik,jk->ij"
-        ext = dict(i=m, j=n, k=16, **(dict(l=b) if b > 1 else {}))
+        k = rng.choice((16, 80))  # short k takes 128x64 tiles, which have no narrow columns
+        ext = dict(i=m, j=n, k=k, **(dict(l=b) if b > 1 else {}))
         lw = host.lowering(spec, ext, N=8, mode="HWGEMM", table_id=1, sm_count=132, lib=lib)
-        want = rule_narrow(lw.m, lw.n, lw.b, rule_tile(lw.m, lw.n, lw.b, 132), 132)
+        want = rule_narrow(lw.m, lw.n, lw.b, rule_tile(lw.m, lw.n, lw.b, 132, k), 132)
         split += want > 0
         check(lw.kernel_launches == 1 + (want > 0),
               f"launches of {m} x {n} ({b}): {lw.kernel_launches}, narrow {want}")

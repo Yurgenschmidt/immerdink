@@ -42,11 +42,12 @@ constexpr bool hw_fp64_class(int cc_major) { return cc_major >= 8; }
 // §6i.7 routing (issue 75 step 2): a fully affine call runs through the own kernel (the k8 loop)
 // instead of stage 1's CUTLASS GemmUniversal when it is on the Sm90 family, the GEMM's own C is
 // row-major and k is at least the tile's limit; always on 128x64, which stage 1 does not have. The
-// limits (H200): 128x128 from 128: k = 128 to 512 gained 4 to 9 % (aqb, 2048^2, 4096^2), k = 700 0 to
-// 1 %, k = 16 to 64 lost 1 to 2 %. 64x128 from 1024: k = 1536 gained 3 to 4 %, k = 800 (zpq) lost 3 %.
+// limits (H200): 128x128 from 16: with the short store (hw_k8.cuh IMD_K8_SHORT) k = 16 to 96 gained 5 to 13 % (8192
+// products of 128 x 1200, 2048^2, 3000^2, 4096^2); a C with alpha, beta or tables, which cannot use it, -2 to +1 %. Shorter k is
+// not measured. 64x128 from 1024: k = 1536 gained 3 to 4 %, k = 800 (zpq) lost 3 %.
 // 64x64 from 1024: 1764 x 256 gained 5 to 7 % at k = 1024, 16 % at 4096, and lost 5 to 8 % at 512; below
 // the limit the own kernel, too, runs CUTLASS's loop on this tile (hw_own_sm90.cu).
-constexpr int64_t hw_route_kmin_of(int32_t tile) { return tile == kHw128x128 ? 128 : 1024; }
+constexpr int64_t hw_route_kmin_of(int32_t tile) { return tile == kHw128x128 ? 16 : 1024; }
 constexpr int64_t kHwRouteDefault = INT64_MIN;  // kmin: the limits above; >= 0: this one for every tile; other < 0: never
 constexpr bool hw_route_rule(bool fully_affine, bool c_row, bool sm90, int32_t tile, int64_t k, int64_t kmin) {
   if (!fully_affine || !c_row || !sm90) return false;
@@ -71,8 +72,12 @@ constexpr int64_t kHw32x64Kmin = 256;
 constexpr bool hw_fits_32x64(int64_t m, int64_t n, int64_t b, int64_t k, int sms) {
   return k >= kHw32x64Kmin && i128{(m - 1) / 32 + 1} * ((n - 1) / 64 + 1) * b <= sms;
 }
-// own: the call can run on the own kernel, which has the 128x64 and the 32x64 tile. k = 0: without the 32x64 tile, for a choice
-// that must not depend on k or on the card.
+// Short k: where the model below takes 128x128, 128x64 does for k = 16 to 64. A tile's fixed work (start, last sums, the store of C)
+// is then a large part of its time, and with two blocks per SM one can compute while the other does it. H200, with the short store,
+// against 128x128: +4 to +22 % at k = 16, 32 and 64 (four shapes); +2 to +15 % at 96, +3 to +8 % at 128, -1 % at 256 (one shape).
+constexpr int64_t kHwShortKmin = 16, kHwShortKmax = 64;
+// own: the call can run on the own kernel, which has the 128x64 and the 32x64 tile. k = 0: without the 32x64 tile and the rule for short k,
+// for a choice that must not depend on k or on the card.
 constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, int64_t k, bool sm90, int sms, bool own = true) {
   if (!sm90 || m <= 0 || n <= 0 || b <= 0 || sms <= 0) return kHw64x64;
   if (own && hw_fits_32x64(m, n, b, k, sms)) return kHw32x64;
@@ -89,6 +94,7 @@ constexpr int32_t hw_tile_rule(int64_t m, int64_t n, int64_t b, int64_t k, bool 
     const i128 cost = x * (clock > power ? clock : power);
     if (t == kHw128x128 || cost < least) best = t, least = cost;
   }
+  if (own && best == kHw128x128 && k >= kHwShortKmin && k <= kHwShortKmax) return kHw128x64;
   return best;
 }
 // The fastest measured of the three tiles (H100 and H200):
@@ -118,6 +124,10 @@ static_assert(hw_tile_rule(64, 64, 66, 4096, true, 132) == kHw32x64);
 static_assert(hw_tile_rule(64, 64, 67, 4096, true, 132) != kHw32x64);
 static_assert(!hw_fits_32x64(INT32_MAX, INT32_MAX, INT64_MAX, INT64_MAX, 132));  // no overflow
 static_assert(hw_tile_rule(512, 512, 1, 4096, false, 132) == kHw64x64);
+static_assert(hw_tile_rule(4096, 4096, 1, 15, true, 132) == kHw128x128 && hw_tile_rule(4096, 4096, 1, 16, true, 132) == kHw128x64);
+static_assert(hw_tile_rule(4096, 4096, 1, 64, true, 132) == kHw128x64 && hw_tile_rule(4096, 4096, 1, 65, true, 132) == kHw128x128);
+static_assert(hw_tile_rule(4096, 4096, 1, 64, true, 132, false) == kHw128x128);  // stage 1
+static_assert(hw_tile_rule(1536, 1536, 1, 64, true, 132) == kHw64x128);          // only where the model takes 128x128
 // An RTX PRO 6000 Blackwell (compute capability 12.0, 188 SMs) gets 64x64 for every shape.
 static_assert(hw_tile_rule(8192, 8192, 1, 0, hw_sm90_class(12), 188) == kHw64x64);
 static_assert(hw_tile_rule(8192, 8192, 1, 0, hw_sm90_class(9), 132) == kHw128x128);

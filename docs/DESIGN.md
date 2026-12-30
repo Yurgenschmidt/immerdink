@@ -7032,6 +7032,12 @@ and half as many flops per SM win. On an H200, against the library without this 
 short call is mostly start and end. Batches of 32 to 132 tiles gained 15 to 50 %, least where they read their operands from memory; a call that packs
 an operand and scatters C gained 32 % (all at k ≥ 512); at k = 256 calls of these kinds gained 18 to 26 %. More tiles than SMs need a second round: 1024 × 512 (256 tiles) lost 15 % at
 k = 2048. Not measured: the H100. With K slabs (§6i.3), k is the length of a slab.
+**Short k.** *What:* where the rule above takes 128×128, a call with k = 16 to 64 takes 128×64. *Why:* a tile has fixed work (its start, the last
+sums, the store of C) that does not shrink with k. 128×64 runs two blocks per SM, so one can compute while the other does that work: at k = 128 the FP64 unit was 70 % busy
+instead of 63 %. On an H200, with the short store (below), against 128×128: 4 to 22 % faster at k = 16, 32 and 64 (8192 products of 128 × 1200, 2048², 3000², 4096²), 2 to 15 % at
+k = 96, 3 to 8 % at k = 128, 1 % slower at k = 256 (one shape); the limit is the last k where every shape gained at least 3 % and all shorter ones did too.
+Against the library before (stage 1 on 128×128) the gain was 14 to 38 %. A C that cannot use the short store gained 2 to 5 % over 128×128. Not measured: k below 16,
+which keeps 128×128, shapes that the rule gives to 64×128, and the H100.
 128×64 and 32×64 are left out where only stage 1 can run the call. The move choice (§6i.2) and the staged C do not see this
 tile, since neither may depend on the card.
 **Narrow last columns** (issue 75 step 4; `hw_narrow_rule`, `src/host/hw_rules.hpp`, through `hw_plan_narrow`).
@@ -7151,12 +7157,13 @@ only stores took up to twice as long, probably because its sums go through memor
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
 says so. The rule (`hw_route_rule`, `hw_route_kmin_of` in hw_rules.hpp) is used by both the plan and the
 host performance model, so a prediction made without a GPU charges the same kernel the call will run.
-It routes a call on the Sm90 family when the GEMM's own C is row-major and k ≥ 128 on the 128×128 tile or k ≥ 1024
+It routes a call on the Sm90 family when the GEMM's own C is row-major and k ≥ 16 on the 128×128 tile or k ≥ 1024
 on 64×128 and 64×64; on 128×64 and 32×64 always, since stage 1 does not have those tiles. A column-major C still routes: the lowering swaps
 A and B when C's fastest index belongs to A, so only an empty I or J leaves the GEMM's C column-major. Why a limit
 per tile: 128×128 runs the stream loop, 64×128 the plain one. On an H200, stream against stage 1 (immerdink-eval
 `analysis/20261224-native-fp64/k8-loop`): k = 128 to 512 gained 4 to 9 %, k = 700 0 to 1 %, k = 16 to 64 lost 1 to 2 %, where
-a tile's fixed work decides. The plain loop gained 0.9 to 3.6 % for k ≥ 1536 on H100 and H200 (`analysis/20261209-j1`) and
+a tile's fixed work decides. The short store turned that around: k = 16 to 96 now gains 5 to 13 % on 128×128. A C with alpha, beta or tables does not have it and
+stays within −2 to +1 %; the plan cannot tell, since alpha and beta come with the call. The plain loop gained 0.9 to 3.6 % for k ≥ 1536 on H100 and H200 (`analysis/20261209-j1`) and
 lost 3 % at k = 800. On 64×64 the limit is where the stream loop with six buffers starts to win whether or not the operands are in the L2 cache: 1764 × 256 gained
 5 to 7 % at k = 1024 and 16 to 17 % at 4096, and lost 5 to 8 % at 512. Every routed result equals the unrouted one bit for bit. Hooks: `imd_test_set_hw_route`
 (-1 the default, -2 off, else a kmin) and `imd_test_set_hw_own` (every HWGEMM call through here).

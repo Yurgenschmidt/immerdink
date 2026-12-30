@@ -870,14 +870,14 @@ def plan_route(lib, A, B, Cd, tile):
 def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
     """Step 2 (§6i.7 routing, hook imd_test_set_hw_route): fully affine plans with row-major C on
     every tile and k >= kmin run through the own kernel (k8 on sm_90). Which plans
-    route: by default k >= 128 on 128x128 and k >= 1024 on 64x128 and 64x64 (hw_rules.hpp; set_hw_route(-1) restores it, -2
+    route: by default k >= 16 on 128x128 and k >= 1024 on 64x128 and 64x64 (hw_rules.hpp; set_hw_route(-1) restores it, -2
     turns routing off), never with k < kmin or outside compute capability 9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
     A's, so the GEMM's own C is row-major (index_map.cpp; only an empty I or J leaves it column-
     major). The routed calls are bit-identical to DIRECT (every layout of A, B and C, narrow
     columns, batches, alpha = 0 included), and with --shim launch the plan's count."""
     n = 0
     sm90 = 1 if cc_major == 9 else 0
-    for (tile, k_, want) in ((0, 127, 0), (0, 128, sm90), (1, 1023, 0), (1, 1024, sm90),
+    for (tile, k_, want) in ((0, 15, 0), (0, 16, sm90), (1, 1023, 0), (1, 1024, sm90),
                              (2, 1023, 0), (2, 1024, sm90)):
         A, B, Cd = gemm_case(300, 260, k_, 1, "r", "c", "r")
         if plan_route(lib, A, B, Cd, tile) != want:
@@ -997,15 +997,19 @@ def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
     # The plan's own tile (src/api.cpp): 2048^2 is 256 tiles of 128x128, enough for 128x128 on any
     # SM count up to 512, but only compute capability 9.x has that tile (on sm_120 the Sm90 kernels
     # failed to launch, PR #100). Then the call runs with it.
-    A, B, Cd = gemm_case(2048, 2048, 16, 1, "r", "r", "r")
-    st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
-    if st != "SUCCESS":
-        raise Fail(f"plan tile: HWGEMM plan {st}")
-    got, want = plan_tile(lib, ph), 0 if cc_major == 9 else 2
-    lib.plan_destroy(ph)
-    if got != want:
-        raise Fail(f"plan tile on compute capability {cc_major}: {got}, want {want}")
-    n += run_case(lib, cuda, "the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
+    # For k = 16 to 64 it takes 128x64 instead, and from k = 16 on both run on the own kernel (hw_rules.hpp).
+    for k_, own_tile, routed in ((15, 0, 0), (16, 3, 1), (64, 3, 1), (65, 0, 1)):
+        A, B, Cd = gemm_case(2048, 2048, k_, 1, "r", "r", "r")
+        st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+        if st != "SUCCESS":
+            raise Fail(f"plan tile: HWGEMM plan {st}")
+        got, want = plan_tile(lib, ph), own_tile if cc_major == 9 else 2
+        lib.plan_destroy(ph)
+        if got != want:
+            raise Fail(f"plan tile of 2048 x 2048 x {k_} on compute capability {cc_major}: {got}, want {want}")
+        if (got := plan_route(lib, A, B, Cd, -1)) != (routed if cc_major == 9 else 0):
+            raise Fail(f"2048 x 2048 x {k_} on compute capability {cc_major}: route {got}")
+        n += run_case(lib, cuda, f"2048x2048x{k_}, the plan's own tile", A, B, Cd, ab[:2], rng, verbose=verbose)
     # a C of few tiles: 32x64 from k = 256, on the own kernel (hw_rules.hpp hw_fits_32x64)
     for k_, own_tile in ((255, 2), (256, 4)):
         A, B, Cd = gemm_case(256, 250, k_, 1, "r", "c", "r")
