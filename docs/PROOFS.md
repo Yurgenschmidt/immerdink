@@ -618,8 +618,9 @@ modelling choices are in `proofs/NOTES.md`.
     checked in Lean.
 - **Algorithm level only.** The capstones are stated at the algorithm level: the mathematical
   mod in the epilogue, and the CRT word as a natural number.
-  - R5–R6 prove each machine-word realization step separately: the reductions, the epilogue's
-    u32 / u64 Barrett on every reachable input, the centring forms, and no wrap.
+  - R5–R6 prove each machine-word realization step separately: the reductions, the
+    epilogue's Barrett form from before DESIGN v1.30 on every reachable input, the centring
+    forms, and no wrap. The epilogue's present form is R8, a hand proof outside Lean.
   - They are not composed into one statement about the kernel.
 - **[v1.19]** L3c (the ν form, its NORMWISE / ELEMENTWISE / ABSOLUTE compositions with the
   final rounding, and the native chain's γ_k) and L7 were added for NOTES-C1 stage 3 (IR5).

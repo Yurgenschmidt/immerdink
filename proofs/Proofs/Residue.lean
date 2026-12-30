@@ -14,8 +14,9 @@ hypotheses (`r ≡ a'`, `|r·s| ≤ Q`):
   (`smod_neg_odd`, and the byte form for `p = 256`, `smod_neg_byte`), and the v1.14
   byte-weight residue (`byte_weights_modEq`, `byte_weights_le`);
 * the multiply-high reductions: the generic Granlund–Montgomery lemma
-  (`mulhi_div_eq`), the A5 `mod_p_bytes32` lemma (`mod_p_bytes32`), the epilogue's
-  `umulhi64` Barrett reduction with the bias (`barrett_epilogue`), the residue map's
+  (`mulhi_div_eq`), the A5 `mod_p_bytes32` lemma (`mod_p_bytes32`), the `umulhi64`
+  Barrett reduction with the bias that the epilogue used before DESIGN v1.30
+  (`barrett_epilogue`), the residue map's
   `(r·(2^ε mod p)) mod p` by the same `umulhi64` (`residue_mul_reduction`), and the CRT digit
   `y = (q·W) mod p` by the 32-bit magic `mod_p_small32` (`crt_y_small32`);
 * the capstone `emulated_product_exact_smod`: `Exact.emulated_product_exact` with the residues
@@ -214,7 +215,9 @@ theorem mod_p_bytes32 {p s : ℕ} (hp : 0 < p) (hp256 : p ≤ 256) (hs : s < 2 ^
   have := Nat.div_add_mod s p
   omega
 
-/-- **The epilogue reduction (DESIGN §3.5, `cert_barrett`).** For `2 ≤ p ≤ 256`, an int32
+/-- **The epilogue reduction before DESIGN v1.30.** The epilogue now stores `v·2⁻³² mod p`
+(DESIGN §3.5; PROOFS R8, a hand proof; `cert_pair_epilogue`), which this theorem does not
+cover. For `2 ≤ p ≤ 256`, an int32
 input `v ≥ −2³¹` and `n = v + bias` with `bias = p·⌈2³¹/p⌉` fitting a u32, the quotient
 `q = umulhi64(⌈2⁶⁴/p⌉, n)` gives `n − p·q = v mod p` (the non-negative residue). -/
 theorem barrett_epilogue {p : ℕ} (hp : 0 < p) (hp256 : p ≤ 256) {v : ℤ}
@@ -253,8 +256,8 @@ theorem barrett_epilogue {p : ℕ} (hp : 0 < p) (hp256 : p ≤ 256) {v : ℤ}
   rw [this, Int.add_mul_emod_self_left]
 
 /-- **The residue map's product (DESIGN §3.4; `residue()` in `src/kernels/numerics.cuh`).**
-`(r·(2^ε mod p)) mod p` with both factors `< p ≤ 256`, by the epilogue's `umulhi64(⌈2⁶⁴/p⌉)`
-(`mod_p_small` with `epi_magic`). -/
+`(r·(2^ε mod p)) mod p` with both factors `< p ≤ 256`, by `umulhi64(⌈2⁶⁴/p⌉)`
+(`mod_p_small` with `magic64`). -/
 theorem residue_mul_reduction {p qd w : ℕ} (hp : 0 < p) (hp256 : p ≤ 256) (hq : qd < p) (hw : w < p) :
     qd * w - p * (qd * w * ((2 ^ 64 + p - 1) / p) / 2 ^ 64) = qd * w % p := by
   have he : (2 ^ 64 + p - 1) / p * p - 2 ^ 64 < p := by
