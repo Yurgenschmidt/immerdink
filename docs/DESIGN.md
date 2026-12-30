@@ -1750,6 +1750,17 @@ const char*  imd_status_string(imd_status_t);
   `IMD_VEC_RESIDENT`, the plan's device allocation (and **[v1.5]** with `k4_tune`, its
   temporary allocation); any other CUDA failure, including plan creation's device-property
   and kernel-attribute calls, is CUDA_ERROR. **[v1.2: no pinned allocation any more]**
+- **Callers' kernels with programmatic dependent launch.** A kernel launched with
+  `cudaLaunchAttributeProgrammaticStreamSerialization` may start before the kernel in front of it on the stream has
+  finished. If a caller launches such a kernel Y on a stream that also carries this library's calls, every block of Y must
+  call `cudaGridDependencySynchronize()` before it touches memory of a call, and before it triggers
+  (`cudaTriggerProgrammaticLaunchCompletion`) or exits.
+  - *Why before touching memory:* without the wait, Y can read C before the call in front of it has written it.
+  - *Why also when Y touches none of our memory:* the wait covers only the kernel directly in front. In "call 1, Y, call 2",
+    with call 2 launched the same way (`IMD_K8_PDL`, an experiment that is off), call 2 waits for Y alone. If Y ended without waiting, call 2
+    could read call 1's output too early.
+  - Ordinary launches need nothing: they start after everything in front of them on the stream has finished.
+  - The library cannot detect a violation. No test covers it either: a run with right results would not prove the order.
 - **Threads [v1.2] [spec: HostAPI]:**
   - `imd_plan_create` does all host-side GEMM setup: it reads the SM count and the K4
     kernels' occupancy, sets their dynamic shared-memory attribute (CUDA runtime calls,
@@ -7103,6 +7114,13 @@ second half is left out rather than filled with zeros: adding +0 could turn a su
 were 4 % slower, and longer ones no faster. *Limits* on an H200, 256 × 256 with k = 4096: a step takes 331 clocks, 256 of them in the FP64 unit; without the
 mma it still takes 319, because the unit reads 8 fragments per mma from shared memory while the copies write to it. 512 × 512 runs into the
 power limit instead (1650 MHz at 560 W). Four warps of 16 × 32 load less but took 398 clocks.
+*The short start* (`IMD_K8_LEAN` 6, the default on the 32×64 and 128×64 tiles). *What:* the copies that fill the ring before the loop use the loop's own
+pointers instead of the general `fetch()`. *Why:* `fetch()` can handle every edge of an operand, and the compiler unrolls all its guards; a block runs that code only
+once, so a short call pays for it without any gain. The order of the mma, and so the bits, stay the same. *When:* aligned operands and enough K to fill the ring (k ≥ 96; 32 on 128×64); partial tiles for every
+such k, whole 32×64 tiles only if k is a multiple of 32. Without that last condition the same calls took 0.2 to 0.3 µs longer; why is not known. On an H200, µs per call
+before and after: 512 × 512 with k = 256, 512 and 1024 went from 7.82, 10.54 and 16.45 to 6.86, 9.48 and 15.72, 256 × 256 with k = 512 from 10.03 to 9.05, and 500 × 500
+with k = 256 from 8.06 to 7.18; 512 × 512 with k = 500, which has no short start, stayed within 1 %. On 128×64, 500 × 500 with k = 512 gained 4 %. Not measured: the H100.
+The shipped time tables were fitted before this change and do not know it.
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule

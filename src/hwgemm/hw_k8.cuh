@@ -58,6 +58,25 @@
 #define IMD_K8_ST32 4
 #endif
 
+// Experiment (off): the 32x64 tile's launches overlap with the call before them (programmatic dependent launch, compute
+// capability 9.0). A block may start while the previous kernel of the stream still runs, and waits before its first read of
+// global memory until that kernel has completed and its results are visible. The next kernel may start when all blocks of
+// this one have passed their trigger: 1 right after that wait, 2 after the last mma, before C is written.
+// Every block that touches global memory must wait first: a wait covers only the kernel directly before. A stream that is
+// being captured into a graph gets ordinary launches, so that the graph keeps ordinary edges.
+#ifndef IMD_K8_PDL
+#define IMD_K8_PDL 0
+#endif
+// The short start: shorter code around the loop of the 32x64 and 128x64 tiles. The mma and their order are the same.
+// Default 6 (bits 2 and 4); 0 is the code without it. On an H200 it takes 0.7 to 1.1 us off a call of 7 to 28 us.
+// Bit 1 (off: no gain on top of bit 2, and more registers and a stack): k a multiple of 32: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
+// Bit 2: aligned operands: the copies before the loop with the loop's own pointers instead of fetch(), whose code with all
+// its guards is unrolled and run once per block. Partial tiles: every k. Whole tiles: k a multiple of 32 only; without that
+// condition the same calls took 0.2 to 0.3 us longer on an H200, with no more instructions (cause not known).
+// Bit 4: the same for the 128x64 tile, whole and partial, every k.
+#ifndef IMD_K8_LEAN
+#define IMD_K8_LEAN 6
+#endif
 #ifndef IMD_K8_EMU
 #include <cuda_runtime.h>
 
@@ -101,6 +120,16 @@ template <int N> IMD_K8_DV void wait_group() {
 #endif
 }
 IMD_K8_DV void sync() { __syncthreads(); }
+IMD_K8_DV void grid_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+}
+IMD_K8_DV void grid_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 IMD_K8_DV void sts64(int o, int64_t v) { *reinterpret_cast<int64_t*>(hw_k8_smem + o) = v; }
 IMD_K8_DV int64_t lds64(int o) { return *reinterpret_cast<const int64_t*>(hw_k8_smem + o); }
 // Special registers read again where they are needed: nothing derived from them holds a
@@ -141,6 +170,7 @@ IMD_K8_DV void mma16(double* c, const double* a, const double* b) {
 #endif
 }
 IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: without any, a pass would mean little
+IMD_K8_DV void count_lean(int) {}   // ... and the blocks and pairs that took a path of IMD_K8_LEAN
 }  // namespace k8
 #else
 #define IMD_K8_DV inline
@@ -156,6 +186,7 @@ struct HwK8 {
   static constexpr int KH = IK / 4, GR = 16 / IK;   // h per thread and mma row; groups per step
   static constexpr int STAGE = (TM + TN) * 16;      // one step's 16 values of K, in doubles: a ring buffer (kPair: half of one)
   static constexpr bool kPair = TM == 32;  // pair_step instead of stream_step
+  static constexpr int kPdl = kPair ? IMD_K8_PDL : 0;
   static constexpr int NBUF = kPair ? 2 * ST : ST;  // steps in the ring
   static constexpr int kOff = NBUF * STAGE;         // A's and B's offsets for this lambda (2 x int64)
   static constexpr int kSmemBytes = (kOff + 2) * 8;
@@ -400,7 +431,7 @@ struct HwK8 {
   }
   // One step of phase U. Full: an interior step of a full tile; Part: of a partial one with even sizes; Odd: of any
   // partial one; Edge: any size and alignment, and it may be the last one.
-  enum Step { Full, Part, Odd, Edge_ };
+  enum Step { Full, Part, Odd, Edge_, Last_ };  // Last_ (IMD_K8_LEAN 1): a pair after which no copy is left
   template <int U, Step M, class F>
   IMD_K8_DV static void stream_step(double (&acc)[NJ][MI][4], double (&ah)[3][2 * SH], double (&bc)[3][SH],
                                     Copies& cp, int sizes, const F& fetch_step, bool more, int wa, int wb, int g, int t) {
@@ -509,8 +540,9 @@ struct HwK8 {
   IMD_K8_DV static void pair_step(double (&acc)[NJ][MI][4], double (&ah)[2][2 * SH], double (&bc)[4][SH], Copies& cp,
                                   int sizes, const F& fetch_step, bool two, bool more, int wa, int wb, int g, int t) {
     constexpr int r0 = (2 * U + 1) * STAGE, r1 = 2 * ((U + 1) % ST) * STAGE, w = 2 * ((U + ST - 1) % ST) * STAGE;
-    constexpr bool Edge = M == Edge_;
-    if (!Edge) k8::count_interior();
+    constexpr bool Edge = M == Edge_, Copy = !Edge && M != Last_;
+    if (Copy) k8::count_interior();
+    if (M == Last_) k8::count_lean(0);
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       if (c < 2 || two) k8::mma16(acc[c & 1][0], ah[c >> 1], bc[c]);
@@ -520,7 +552,7 @@ struct HwK8 {
         load_bc(bc[c ^ 2], c & 1, r + wb, g, t);
         load_ah(ah[c < 2], 0, y, y + 2, r + wa, g, t);
       }
-      if (!Edge && c < 2) {
+      if (Copy && c < 2) {
 #pragma unroll
         for (int x = 0; x < 3; ++x) {
           if (M == Part) cp.copy_clamped(x, w + c * STAGE, sizes);
@@ -545,6 +577,7 @@ struct HwK8 {
     Copies cp(p, sf);  // the loop's first copy is pair ST - 1
     const int sizes = M == Part ? cp.clamp(p) : M == Odd ? Copies::part_sizes(p) : 0;
     const int nint = M != Full || interior(p) ? nfull(p) : 0, np = (p.steps + 1) / 2;  // interior pairs, all pairs
+    const bool last = (IMD_K8_LEAN & 1) && p.k % 32 == 0 && nint >= np - kPre;  // every copy belongs to an interior pair or to those before the loop
     int s = 0;
 #pragma unroll 1
     for (; s + ST <= nint; s += ST)  // whole turns: the ring is back at phase 0
@@ -559,6 +592,8 @@ struct HwK8 {
         if (s < nint) {
           pair_step<decltype(v)::value, M>(acc, ah, bc, cp, sizes, fetch_step, true, true, wa, wb, g, t);
           sf += 2, wr = wr == (NBUF - 2) * STAGE ? 0 : wr + 2 * STAGE;
+        } else if (last) {
+          pair_step<decltype(v)::value, Last_>(acc, ah, bc, cp, 0, fetch_step, true, s + 1 < np, wa, wb, g, t);
         } else {
           pair_step<decltype(v)::value, Edge_>(acc, ah, bc, cp, 0, fetch_step, 2 * s + 1 < p.steps, s + 1 < np, wa, wb, g, t);
         }
@@ -589,6 +624,8 @@ struct HwK8 {
 
   template <bool PART>
   IMD_K8_DV static void run_tile(const Params& p) {
+    if constexpr (kPdl != 0) k8::grid_wait();  // before the first read of a table, A, B, or C
+    if constexpr (kPdl == 1) k8::grid_trigger();
     // The operands' offsets for this lambda, found once (a table load, a 64-bit modulo: a call) and kept in shared
     // memory, read by every step's copies: neither the call nor 4 more registers in the loop (k8 job 16885250:
     // the call in the loop cost 14 % per clock).
@@ -611,8 +648,40 @@ struct HwK8 {
       k8::commit(), ++sf;  // an empty group keeps wait_group's count right
       wr = wr == (NBUF - 1) * STAGE ? 0 : wr + STAGE;
     };
+    bool ahead = false;
+#if IMD_K8_LOOP == 2
+    if constexpr (kStream && (kPair ? IMD_K8_LEAN & 2 : TM == 128 && TN == 64 ? IMD_K8_LEAN & 4 : 0) != 0) {
+      constexpr int kAhead = (kPair ? 2 : 1) * kPre;  // steps, all whole and with 16-byte copies
+      const auto start = [&](auto& cp, const auto& copy) {
 #pragma unroll
-    for (int s = 0; s < kPre; ++s) fetch_step();
+        for (int s = 0; s < kAhead; ++s) {
+#pragma unroll
+          for (int x = 0; x < NA + NB; ++x) copy(x, s * STAGE);
+          cp.next();
+          if (!kPair || s % 2 == 1) k8::commit();
+        }
+        sf = kAhead, wr = kAhead * STAGE, ahead = true;
+        k8::count_lean(1);
+      };
+      if constexpr (PART) {  // run() comes here only with aligned operands and interior steps, so k > 16 kAhead
+        Copies cp(p, 0);
+        if (Copies::even(p)) {
+          const int have = cp.clamp(p);
+          start(cp, [&](int x, int to) { cp.copy_clamped(x, to, have); });
+        } else {
+          const int sizes = Copies::part_sizes(p);
+          start(cp, [&](int x, int to) { cp.copy_part(x, to, sizes); });
+        }
+      } else if (interior(p) && (!kPair || p.k % 32 == 0) && p.k >= 16 * kAhead) {  // kPair: see IMD_K8_LEAN
+        Copies cp(p, 0);
+        start(cp, [&](int x, int to) { cp.copy(x, to); });
+      }
+    }
+#endif
+    if (!ahead) {
+#pragma unroll
+      for (int s = 0; s < kPre; ++s) fetch_step();
+    }
     k8::wait_group<kPre - 1>();
     k8::sync();
 
@@ -628,6 +697,7 @@ struct HwK8 {
       else if (kTail && Copies::even(p)) steps<Part>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       else steps<Odd>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       k8::wait_group<0>();
+      if constexpr (kPdl == 2) k8::grid_trigger();
       store(p, acc, p.z0 + k8::cz_());
       return;
     }
@@ -771,6 +841,12 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
   p.steps = static_cast<int>((c.k + 15) / 16);
   p.alpha = c.alpha, p.beta = c.beta;
   p.vec2 = c.c_pair && imd::detail::hw_own_vec2();
+  bool overlap = false;
+  if constexpr (kPdl != 0) {
+    cudaStreamCaptureStatus cs;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
+    overlap = cs == cudaStreamCaptureStatusNone;
+  }
   constexpr int64_t kMaxGrid = 65535;
   const int64_t tiles_m = (c.m - c.i_begin + TM - 1) / TM;
   if (tiles_m > INT32_MAX / kHwStrip) return IMD_STATUS_INVALID_VALUE;
@@ -784,7 +860,16 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
                                            static_cast<int>((nn + TN - 1) / TN), static_cast<int>(nb));
       p.tiles_n = tiles.n(), p.lg_strip = HwTileOrder::get_log_tile(tiles);
       const dim3 grid = HwTileOrder::get_grid_shape(tiles);
-      hw_k8_kernel<HwK8><<<grid, kThreads, kSmemBytes, stream>>>(p);
+      if constexpr (kPdl != 0) {
+        cudaLaunchAttribute at{};
+        at.id = cudaLaunchAttributeProgrammaticStreamSerialization, at.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid, cfg.blockDim = dim3(kThreads), cfg.dynamicSmemBytes = kSmemBytes, cfg.stream = stream;
+        cfg.attrs = overlap ? &at : nullptr, cfg.numAttrs = overlap ? 1 : 0;
+        if (cudaLaunchKernelEx(&cfg, hw_k8_kernel<HwK8>, p) != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
+      } else {
+        hw_k8_kernel<HwK8><<<grid, kThreads, kSmemBytes, stream>>>(p);
+      }
       if (cudaPeekAtLastError() != cudaSuccess) return IMD_STATUS_CUDA_ERROR;
     }
   }
