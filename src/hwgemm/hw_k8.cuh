@@ -67,14 +67,15 @@
 #ifndef IMD_K8_PDL
 #define IMD_K8_PDL 0
 #endif
-// Experiment (off): shorter code around the 32x64 tile's loop. The mma and their order are the same.
-// Bit 1: k a multiple of 32: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
+// The short start: shorter code around the loop of the 32x64 and 128x64 tiles. The mma and their order are the same.
+// Default 6 (bits 2 and 4); 0 is the code without it. On an H200 it takes 0.7 to 1.1 us off a call of 7 to 28 us.
+// Bit 1 (off: no gain on top of bit 2, and more registers and a stack): k a multiple of 32: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
 // Bit 2: aligned operands: the copies before the loop with the loop's own pointers instead of fetch(), whose code with all
 // its guards is unrolled and run once per block. Partial tiles: every k. Whole tiles: k a multiple of 32 only; without that
 // condition the same calls took 0.2 to 0.3 us longer on an H200, with no more instructions (cause not known).
 // Bit 4: the same for the 128x64 tile, whole and partial, every k.
 #ifndef IMD_K8_LEAN
-#define IMD_K8_LEAN 0
+#define IMD_K8_LEAN 6
 #endif
 #ifndef IMD_K8_EMU
 #include <cuda_runtime.h>
