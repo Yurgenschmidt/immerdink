@@ -79,6 +79,11 @@
 #ifndef IMD_K8_LEAN
 #define IMD_K8_LEAN 6
 #endif
+// Experiment (off): a short store for whole tiles of a plain C, see plain_c. store() tests bounds, tables, alignment, alpha
+// and beta for every pair of elements; at k = 128 that is almost half of the instructions of a 128x128 tile.
+#ifndef IMD_K8_SHORT
+#define IMD_K8_SHORT 0
+#endif
 #ifndef IMD_K8_EMU
 #include <cuda_runtime.h>
 
@@ -173,6 +178,7 @@ IMD_K8_DV void mma16(double* c, const double* a, const double* b) {
 }
 IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: without any, a pass would mean little
 IMD_K8_DV void count_lean(int) {}   // ... and the blocks and pairs that took a path of IMD_K8_LEAN
+IMD_K8_DV void count_short() {}     // ... and the threads that took store_whole
 }  // namespace k8
 #else
 #define IMD_K8_DV inline
@@ -214,6 +220,7 @@ struct HwK8 {
     int tiles_n, lg_strip;              // column tiles; the strip width (log2, hw_order.cuh)
     double alpha, beta;
     bool vec2;                          // columns (j, j + 1), j even, are neighbours in C
+    bool c_plain;                       // plain_c(): whole tiles take store_whole
   };
 
   // The tile of this block (HwTileOrder::get_tile_offset, from the special registers each time)
@@ -357,6 +364,25 @@ struct HwK8 {
   IMD_K8_DV static double out(const Params& p, double d, double c) {  // §3.7 store_out, as hw_own.cuh
     const double e = p.alpha == 1.0 ? d : __dmul_rn(p.alpha, d);
     return p.beta == 0.0 ? e : __fma_rn(p.beta, c, e);
+  }
+
+  // C = A B into a C without tables, whose columns are contiguous and whose pairs of columns are all on 16-byte boundaries.
+  static bool plain_c(const Params& p) {
+    return p.vec2 && !p.c_row && !p.c_col && !p.c_bat && p.c_sj == 1 && p.c_si % 2 == 0 && p.c_bs % 2 == 0 && p.j0 % 2 == 0 &&
+           (reinterpret_cast<uintptr_t>(p.C) & 15) == 0 && p.alpha == 1.0 && p.beta == 0.0;
+  }
+  // store() for a whole tile of such a C: 2 MI rows of NJ pairs per thread, one row address that advances.
+  IMD_K8_DV static void store_whole(const Params& p, const double (&acc)[NJ][MI][4], int64_t lam) {
+    const int tid = k8::tid_(), g = tid >> 2 & 7, t = tid & 3, w = tid >> 5;
+    const int i0 = m0(p) + w % (TM / WM) * WM, j0 = n0(p) + w / (TM / WM) * WN;
+    double* d = p.C + (lam - p.c_lam0) * p.c_bs + int64_t{i0 - p.c_i0 + (AK ? g : 2 * g)} * p.c_si + j0 + 2 * t;
+#pragma unroll
+    for (int e = 0; e < 2 * MI; ++e) {  // e = 2 mi + x
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj)
+        *reinterpret_cast<double2*>(d + 8 * nj) = {acc[nj][e / 2][e % 2 * 2], acc[nj][e / 2][e % 2 * 2 + 1]};
+      if (e + 1 < 2 * MI) d += (AK ? 8 : e % 2 ? 15 : 1) * p.c_si;
+    }
   }
 
   // acc[nj][mi][2x + f]: mma row 8x + g (A F: row 2g + x), column 2t + f of mma tile (mi, nj).
@@ -701,7 +727,12 @@ struct HwK8 {
       else steps<Odd>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       k8::wait_group<0>();
       if constexpr (kPdl == 2) k8::grid_trigger();
-      store(p, acc, p.z0 + k8::cz_());
+      if (IMD_K8_SHORT && !PART && p.c_plain && interior(p)) {
+        k8::count_short();
+        store_whole(p, acc, p.z0 + k8::cz_());
+      } else {
+        store(p, acc, p.z0 + k8::cz_());
+      }
       return;
     }
 #endif
@@ -858,7 +889,7 @@ imd_status_t HwK8<TM, TN, AK, BK>::launch(const imd::detail::HwOwnCall& c, cudaS
     const int64_t nb = c.b - z0 < kMaxGrid ? c.b - z0 : kMaxGrid;
     for (int64_t j0 = c.j_begin; j0 < c.n; j0 += col_chunk) {
       const int64_t nn = c.n - j0 < col_chunk ? c.n - j0 : col_chunk;
-      p.z0 = z0, p.j0 = static_cast<int>(j0), p.n = static_cast<int>(j0 + nn);
+      p.z0 = z0, p.j0 = static_cast<int>(j0), p.n = static_cast<int>(j0 + nn), p.c_plain = plain_c(p);
       const cutlass::gemm::GemmCoord tiles(static_cast<int>(tiles_m),
                                            static_cast<int>((nn + TN - 1) / TN), static_cast<int>(nb));
       p.tiles_n = tiles.n(), p.lg_strip = HwTileOrder::get_log_tile(tiles);
