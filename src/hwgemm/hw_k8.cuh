@@ -70,7 +70,9 @@
 // Experiment (off): shorter code around the 32x64 tile's loop. The mma and their order are the same.
 // Bit 1: k a multiple of 32: the last pairs without the guarded copies, when nothing is left to copy (whole and partial tiles).
 // Bit 2: aligned operands: the copies before the loop with the loop's own pointers instead of fetch(), whose code with all
-// its guards, unrolled and run once per block, took about 1 us of a call on an H200. Bit 4: the same for the other tiles.
+// its guards is unrolled and run once per block. Partial tiles: every k. Whole tiles: k a multiple of 32 only; without that
+// condition the same calls took 0.2 to 0.3 us longer on an H200, with no more instructions (cause not known).
+// Bit 4: the same for the 128x64 tile, whole and partial, every k.
 #ifndef IMD_K8_LEAN
 #define IMD_K8_LEAN 0
 #endif
@@ -647,7 +649,7 @@ struct HwK8 {
     };
     bool ahead = false;
 #if IMD_K8_LOOP == 2
-    if constexpr (kStream && (IMD_K8_LEAN & (kPair ? 2 : 4)) != 0) {
+    if constexpr (kStream && (kPair ? IMD_K8_LEAN & 2 : TM == 128 && TN == 64 ? IMD_K8_LEAN & 4 : 0) != 0) {
       constexpr int kAhead = (kPair ? 2 : 1) * kPre;  // steps, all whole and with 16-byte copies
       const auto start = [&](auto& cp, const auto& copy) {
 #pragma unroll
@@ -669,7 +671,7 @@ struct HwK8 {
           const int sizes = Copies::part_sizes(p);
           start(cp, [&](int x, int to) { cp.copy_part(x, to, sizes); });
         }
-      } else if (interior(p) && p.k >= 16 * kAhead) {
+      } else if (interior(p) && (!kPair || p.k % 32 == 0) && p.k >= 16 * kAhead) {  // kPair: see IMD_K8_LEAN
         Copies cp(p, 0);
         start(cp, [&](int x, int to) { cp.copy(x, to); });
       }
