@@ -485,25 +485,37 @@ bool hw_move(Lowered* lw, int g, const std::vector<int32_t>& stay) {
   return mul_i64(lw->b * lw->m, lw->k, &t) && mul_i64(lw->b * lw->n, lw->k, &t);
 }
 
-// Whether X, which is not in place in C's order, is not worth batch labels because its pack is cheap. Every packed element
+// Whether the call should stay one product because its packs, at least one, are all cheap. Every packed element
 // takes part in `uses` multiply-adds: the pack costs kCostPack / uses of the call and has k / uses of C's size. One product
-// then has fewer partly empty tiles and reads its operands once, which hw_cost does not count. The limits: 1 % of the call
+// then has fewer partly empty tiles and reads its operands once, which hw_cost undercounts (H200, DESIGN 6i.2). The limits: 1 % of the call
 // and 1/8 of C. Only from k = 256 on: at short k a pack costs more than kCostPack per element, and C should stay plain for
-// the short store.
+// the short store. One decision for the whole call, on the plan that would run: if one operand's pack is dear, or if
+// hw_orders reads an operand in an order that moves C's neighbours apart instead of packing it, hw_cost decides.
 constexpr int64_t kHwOneUses = 100 * kCostPack, kHwOneKmin = 256;
-bool hw_one_product(const Lowered& lw, int X) {
-  const i128 uses = i128{lw.b / hw_view(lw).batches[X]} * (X == kA ? lw.n : lw.m);
-  return lw.k >= kHwOneKmin && uses >= kHwOneUses && uses >= i128{8} * lw.k;
+bool hw_one_product(const Lowered& lw) {
+  if (lw.k < kHwOneKmin) return false;
+  Lowered o = lw;
+  hw_orders(&o);
+  if (o.order[kRowClass[kA]] != lw.order[kRowClass[kA]] || hw_columns_apart(o) != 1) return false;
+  const HwView v = hw_view(o);
+  bool packed = false;
+  for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
+    if (v.acc[X].affine) continue;
+    packed = true;
+    const i128 uses = i128{o.b / v.batches[X]} * (X == kA ? o.n : o.m);
+    if (uses < kHwOneUses || uses < i128{8} * o.k) return false;
+  }
+  return packed;
 }
 
 }  // namespace
 
 void hw_batches(Lowered* lw, std::optional<Lowered>* before) {
+  if (lw->m <= kHwMaxMN && lw->n <= kHwMaxMN && hw_one_product(*lw)) return;
   for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
     const int g = kRowClass[X];
     const bool over = lw->m > kHwMaxMN || lw->n > kHwMaxMN;
     if (!over && hw_access(*lw, X, g, kK).affine) continue;  // in place, and C in its own order
-    if (!over && hw_one_product(*lw, X)) continue;
     const std::vector<HwMode> K = hw_fused(*lw, X, kK);
     if (K.size() != 1 || K.front().stride < 0) continue;  // no choice of rows puts X in place
     const std::vector<int32_t> own = hw_own_order(*lw, X, g);

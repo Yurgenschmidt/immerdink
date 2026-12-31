@@ -11,7 +11,7 @@ namespace imd::detail {
 
 // The GEMM tiles (src/hwgemm/): 128x128 and 64x128 need the Sm90 kernel family; Sm80 has 64x64.
 // 128x64 (issue 75) is the k8 loop with half the columns, so two blocks fit on an SM: for a C at most 64 columns
-// wide past a multiple of 128. Only the own kernel has it (stage 1's CUTLASS GEMM does not).
+// wide past a multiple of 128, and for short k. Only the own kernel has it (stage 1's CUTLASS GEMM does not).
 // 32x64 (issue 75) likewise, for a C of few tiles: twice as many tiles as with 64x64 keep more SMs busy (hw_fits_32x64).
 enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHw128x64 = 3, kHw32x64 = 4, kHwTileCount = 5 };
 constexpr int32_t kHwTileCutlass = 3;  // the tiles before this one exist on stage 1 and have a row of their own in the kernel tables
@@ -41,9 +41,10 @@ constexpr bool hw_fp64_class(int cc_major) { return cc_major >= 8; }
 
 // §6i.7 routing (issue 75 step 2): a fully affine call runs through the own kernel (the k8 loop)
 // instead of stage 1's CUTLASS GemmUniversal when it is on the Sm90 family, the GEMM's own C is
-// row-major and k is at least the tile's limit; always on 128x64, which stage 1 does not have. The
+// row-major and k is at least the tile's limit; always on 128x64 and 32x64, which stage 1 does not have. The
 // limits (H200): 128x128 from 16: with the short store (hw_k8.cuh IMD_K8_SHORT) k = 16 to 96 gained 5 to 13 % (8192
-// products of 128 x 1200, 2048^2, 3000^2, 4096^2); a C with alpha, beta or tables, which cannot use it, -2 to +1 %. Shorter k is
+// products of 128 x 1200, 2048^2, 3000^2, 4096^2); before calls with alpha or beta had a short store
+// too, they gained -2 to +1 %. By default this limit decides below k = 16 and from 65 on: hw_tile_rule gives 128x64 between. Shorter k is
 // not measured. 64x128 from 1024: k = 1536 gained 3 to 4 %, k = 800 (zpq) lost 3 %.
 // 64x64 from 1024: 1764 x 256 gained 5 to 7 % at k = 1024, 16 % at 4096, and lost 5 to 8 % at 512; below
 // the limit the own kernel, too, runs CUTLASS's loop on this tile (hw_own_sm90.cu).
