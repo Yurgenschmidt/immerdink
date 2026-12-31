@@ -92,7 +92,8 @@ struct ExecPlan {
 
   HwView hw;            // v1.21 §6i.2: kHwGemm's access view (index_map.hpp hw_view)
   int32_t hw_tile = -1; // v1.21 §6i.7: kHwGemm's tile (hwgemm.hpp HwTile; -1 = the rule per call)
-  int64_t hw_narrow = 0; // §6i.7: the GEMM's last hw_narrow columns run as a second launch of 64x64 tiles
+  int64_t hw_narrow = 0; // §6i.7: the GEMM's last hw_narrow columns run as a second launch
+  int32_t hw_narrow_tile = 2;  // ... with this tile (HwTile, kHw64x64; stage 1 always takes 64x64)
   // §6i.7 routing (issue 75 step 2): a fully affine call that runs through the own kernel (the k8
   // loop on sm_90) instead of stage 1's CUTLASS GemmUniversal; decided at plan time (api.cpp).
   bool hw_route = false;

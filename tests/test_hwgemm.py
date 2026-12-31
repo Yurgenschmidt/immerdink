@@ -58,6 +58,8 @@ def setup_hooks(lib):
     L.imd_test_set_hw_narrow.restype = C.c_int
     L.imd_test_plan_hw_narrow.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
     L.imd_test_plan_hw_narrow.restype = C.c_int
+    L.imd_test_plan_hw_narrow_tile.argtypes = [C.c_void_p, C.POINTER(C.c_int32)]
+    L.imd_test_plan_hw_narrow_tile.restype = C.c_int
     L.imd_test_set_hw_stage.argtypes = [C.c_int64]
     L.imd_test_set_hw_stage.restype = None
     L.imd_test_plan_hw_stage.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]
@@ -72,13 +74,19 @@ def setup_hooks(lib):
     L.imd_test_plan_hw_route.restype = C.c_int
 
 
-NARROW_SEEN = []  # (case, tile, the plan's narrow columns) of every HWGEMM plan run_case made
+NARROW_SEEN = []  # (case, tile, the plan's narrow columns, their tile or -1) of every HWGEMM plan run_case made
 
 
 def plan_narrow(lib, plan):
     r = C.c_int64(-9)
     assert lib.lib.imd_test_plan_hw_narrow(plan, C.byref(r)) == 0
     return r.value
+
+
+def plan_narrow_tile(lib, plan):
+    t = C.c_int32(-9)
+    assert lib.lib.imd_test_plan_hw_narrow_tile(plan, C.byref(t)) == 0
+    return t.value
 
 
 STAGE_SEEN = []  # (case, the plan's batches per staged group, 0: direct store)
@@ -175,14 +183,15 @@ def bit_mismatches(got, want, exact_zero=False):
 
 def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", launches=None,
              specials=False, tiles=(-1,), c_fill_nan=False, verbose=False, affine=True,
-             exact_zero=False, own=False, vec=hz.VEC_GENERATE):
+             exact_zero=False, own=False, vec=hz.VEC_GENERATE, c_shift=0):
     """Plans DIRECT and HWGEMM for (A, B, C); expect = HWGEMM / DIRECT / SCALE (dispatch of
     the HWGEMM plan) or NOT_SUPPORTED (plan creation). Compares every (alpha, beta).
     affine = False: a stage-2 call (packs, scattered C or a multi-mode batch: workspace may be
     nonzero). exact_zero: zero signs must match too. own: the reference is the same HWGEMM
     plan on stage 1's CUTLASS kernel and the tested run uses the own kernel (hook), bit for
     bit including zero signs. vec: the HWGEMM plan's offset tables (RESIDENT: built once, owned
-    by the plan; its device bytes must then match the tables it holds)."""
+    by the plan; its device bytes must then match the tables it holds). c_shift: C starts that
+    many elements into its buffer (1: not on a 16-byte boundary)."""
     st, ws = lib.workspace_size(A.t, B.t, Cd.t, 14, mode=HWGEMM, vec=vec)
     if expect == "NOT_SUPPORTED":
         if st != "NOT_SUPPORTED":
@@ -201,6 +210,7 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
     la, ba = A.span()
     lb, bb = B.span()
     lc, bc = Cd.span()
+    lc, bc = lc + c_shift, bc + c_shift
     hA, hB = mixed(rng, la, specials), mixed(rng, lb, specials)
     hC0 = np.full(lc, np.nan) if c_fill_nan else mixed(rng, lc)
     dA, dB, dC = cuda.malloc(8 * la), cuda.malloc(8 * lb), cuda.malloc(8 * lc)
@@ -235,7 +245,7 @@ def run_case(lib, cuda, name, A, B, Cd, alphas_betas, rng, expect="HWGEMM", laun
                         raise Fail(f"{name}: resident tables at {dev}, {entries} entries, plan "
                                    f"device bytes {nbytes}, {'fully affine' if affine else 'needed'}")
                 got_tile = plan_tile(lib, ph)
-                NARROW_SEEN.append((name, got_tile, plan_narrow(lib, ph)))
+                NARROW_SEEN.append((name, got_tile, plan_narrow(lib, ph), plan_narrow_tile(lib, ph)))
                 STAGE_SEEN.append((name, plan_stage(lib, ph)))
                 if expect == "HWGEMM" and tile >= 0 and got_tile != tile:
                     raise Fail(f"{name}: plan tile {got_tile}, want {tile}")
@@ -817,6 +827,11 @@ def suite_k8(lib, cuda, rng, ab, quick, verbose, cc_major):
                           own=True, verbose=verbose)
             n += run_case(lib, cuda, f"k8 own tiles 130x258x{k_} A{la} B{lb}", A, B, Cd, ab[:2], rng, tiles=(3, 4),
                           verbose=verbose)
+    # a plain C that starts 8 bytes off a 16-byte boundary: whole tiles must not write pairs of columns with one store
+    for k_ in (16, 64):
+        A, B, Cd = gemm_case(130, 258, k_, 1, "r", "c", "r")
+        n += run_case(lib, cuda, f"k8 130x258x{k_} C off 16 bytes", A, B, Cd, ab, rng, tiles=(0, 1), own=True, c_shift=1, verbose=verbose)
+        n += run_case(lib, cuda, f"k8 own tiles 130x258x{k_} C off 16 bytes", A, B, Cd, ab, rng, tiles=(3, 4), c_shift=1, verbose=verbose)
     # 32x64 goes by pairs of steps, four in its ring: one and two whole turns of it, the pairs after them, an odd number of
     # steps (half a pair at the end), row counts around the tile's
     for (i_, k_) in ((32, 224), (32, 288), (33, 304), (46, 333), (32, 352), (31, 416), (34, 464), (64, 1040), (45, 1040)):
@@ -870,14 +885,14 @@ def plan_route(lib, A, B, Cd, tile):
 def suite_route(lib, cuda, rng, ab, quick, verbose, cc_major):
     """Step 2 (§6i.7 routing, hook imd_test_set_hw_route): fully affine plans with row-major C on
     every tile and k >= kmin run through the own kernel (k8 on sm_90). Which plans
-    route: by default k >= 128 on 128x128 and k >= 1024 on 64x128 and 64x64 (hw_rules.hpp; set_hw_route(-1) restores it, -2
+    route: by default k >= 16 on 128x128 and k >= 1024 on 64x128 and 64x64 (hw_rules.hpp; set_hw_route(-1) restores it, -2
     turns routing off), never with k < kmin or outside compute capability 9.x. A column-major C routes too: the lowering swaps A and B when C's fastest index is one of
     A's, so the GEMM's own C is row-major (index_map.cpp; only an empty I or J leaves it column-
     major). The routed calls are bit-identical to DIRECT (every layout of A, B and C, narrow
     columns, batches, alpha = 0 included), and with --shim launch the plan's count."""
     n = 0
     sm90 = 1 if cc_major == 9 else 0
-    for (tile, k_, want) in ((0, 127, 0), (0, 128, sm90), (1, 1023, 0), (1, 1024, sm90),
+    for (tile, k_, want) in ((0, 15, 0), (0, 16, sm90), (1, 1023, 0), (1, 1024, sm90),
                              (2, 1023, 0), (2, 1024, sm90)):
         A, B, Cd = gemm_case(300, 260, k_, 1, "r", "c", "r")
         if plan_route(lib, A, B, Cd, tile) != want:
@@ -976,6 +991,9 @@ def suite_chunks(lib, cuda, rng, ab, quick, verbose, cc_major):
     A, B, Cd = gemm_case(2, 3, 5, 70000, "r", "r", "r", batch=True)
     n += run_case(lib, cuda, "70000 batches", A, B, Cd, [(1.0, 0.0), (3.0, -2.0)], rng,
                   verbose=verbose)
+    if cc_major == 9:  # the k8 loop, whose second launch starts at batch 65535
+        A, B, Cd = gemm_case(2, 3, 16, 70000, "r", "r", "r", batch=True)
+        n += run_case(lib, cuda, "70000 batches, 128x64", A, B, Cd, [(1.0, 0.0), (3.0, -2.0)], rng, tiles=(3,), verbose=verbose)
     if not quick:
         # DIRECT's scatter vectors are 67 MB here, just over harness.plan_create's 64 MiB guard
         saved, lib.MAX_PLAN_VEC = lib.MAX_PLAN_VEC, 128 << 20
@@ -997,15 +1015,19 @@ def suite_tiles(lib, cuda, rng, ab, quick, verbose, cc_major):
     # The plan's own tile (src/api.cpp): 2048^2 is 256 tiles of 128x128, enough for 128x128 on any
     # SM count up to 512, but only compute capability 9.x has that tile (on sm_120 the Sm90 kernels
     # failed to launch, PR #100). Then the call runs with it.
-    A, B, Cd = gemm_case(2048, 2048, 16, 1, "r", "r", "r")
-    st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
-    if st != "SUCCESS":
-        raise Fail(f"plan tile: HWGEMM plan {st}")
-    got, want = plan_tile(lib, ph), 0 if cc_major == 9 else 2
-    lib.plan_destroy(ph)
-    if got != want:
-        raise Fail(f"plan tile on compute capability {cc_major}: {got}, want {want}")
-    n += run_case(lib, cuda, "the plan's own tile", A, B, Cd, ab[:1], rng, verbose=verbose)
+    # For k = 16 to 64 it takes 128x64 instead, and from k = 16 on both run on the own kernel (hw_rules.hpp).
+    for k_, own_tile, routed in ((15, 0, 0), (16, 3, 1), (64, 3, 1), (65, 0, 1)):
+        A, B, Cd = gemm_case(2048, 2048, k_, 1, "r", "r", "r")
+        st, ph = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM)
+        if st != "SUCCESS":
+            raise Fail(f"plan tile: HWGEMM plan {st}")
+        got, want = plan_tile(lib, ph), own_tile if cc_major == 9 else 2
+        lib.plan_destroy(ph)
+        if got != want:
+            raise Fail(f"plan tile of 2048 x 2048 x {k_} on compute capability {cc_major}: {got}, want {want}")
+        if (got := plan_route(lib, A, B, Cd, -1)) != (routed if cc_major == 9 else 0):
+            raise Fail(f"2048 x 2048 x {k_} on compute capability {cc_major}: route {got}")
+        n += run_case(lib, cuda, f"2048x2048x{k_}, the plan's own tile", A, B, Cd, ab[:2], rng, verbose=verbose)
     # a C of few tiles: 32x64 from k = 256, on the own kernel (hw_rules.hpp hw_fits_32x64)
     for k_, own_tile in ((255, 2), (256, 4)):
         A, B, Cd = gemm_case(256, 250, k_, 1, "r", "c", "r")
@@ -1076,6 +1098,62 @@ def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
     split = [x for x in seen if x[2] > 0]
     if len(split) != len(seen):
         raise Fail(f"{len(seen) - len(split)} plans did not split: {[x for x in seen if x[2] == 0][:3]}")
+    # the last column of tiles on 32x64 (hook 4): on every tile, tables, beta, odd sizes, slabs and k below and above 64x64's limit
+    if cc_major == 9:
+        first = len(NARROW_SEEN)
+        lib.lib.imd_test_set_hw_narrow(4)
+        try:
+            for (i_, j_, k_, b_) in ((130, 300, 77, 1), (97, 257, 333, 2), (160, 256, 1024, 1), (33, 385, 1040, 1)):
+                for la, lb in (("r", "c"), ("c", "r"), ("r", "r"), ("c", "c")):
+                    A, B, Cd = gemm_case(i_, j_, k_, b_, la, lb, "r", batch=b_ > 1)
+                    n += run_case(lib, cuda, f"last column {i_}x{j_}x{k_} b{b_} A{la} B{lb}", A, B, Cd, abn[:1], rng, tiles=(0, 1, 2, 3),
+                                  c_fill_nan=True, specials=True, verbose=verbose)
+                    n += run_case(lib, cuda, f"last column {i_}x{j_}x{k_} b{b_} A{la} B{lb} beta", A, B, Cd, abn[1:], rng,
+                                  tiles=(0, 1, 2, 3), verbose=verbose)
+                    n += run_case(lib, cuda, f"last column {i_}x{j_}x{k_} b{b_} A{la} B{lb} own", A, B, Cd, abn[:2], rng, tiles=(0, 1, 2),
+                                  own=True, verbose=verbose)
+            A, B = Desc([I1, K1], [136, 80], [2, 2 * 136 + 1]), Desc([K1, J1], [80, 390], [390, 1])
+            for what, sc in (("C row", [390, 1]), ("C scattered", [2, 2 * 136 + 3])):
+                Cd = Desc([I1, J1], [136, 390], sc)
+                n += run_case(lib, cuda, f"last column, A packed, {what}", A, B, Cd, abn[:1], rng, affine=False, tiles=(0, 1, 2, 3),
+                              c_fill_nan=True, verbose=verbose)
+                n += run_case(lib, cuda, f"last column, A packed, {what}, beta", A, B, Cd, abn[1:], rng, affine=False,
+                              tiles=(0, 1, 2, 3), verbose=verbose)
+            A, B, Cd = Desc([I1, K1], [70, 100], [2, 141]), Desc([K1, J1], [100, 390], [1, 100]), Desc([I1, J1], [70, 390], [390, 1])
+            n += run_slab_case(lib, cuda, "last column, slabs", A, B, Cd, (1, 0), 40, 48, ab, rng, tiles=(0, 1, 2, 3), verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+        if any(x[2] == 0 for x in NARROW_SEEN[first:]):
+            raise Fail(f"last column: a plan did not split: {[x for x in NARROW_SEEN[first:] if x[2] == 0][:3]}")
+        # the rule: 1536 x 1536 is one round of 128x128 and 128 columns of 32x64 on 132 SMs, from k = 1024 on;
+        # another SM count may choose otherwise, with the same bits
+        sms = cuda.device_attr(16)  # cudaDevAttrMultiProcessorCount
+        A, B, Cd = gemm_case(1536, 1536, 1024, 1, "r", "c", "r")
+        n += run_case(lib, cuda, "last round 1536x1536x1024", A, B, Cd, abn[:2], rng, verbose=verbose)
+        if sms == 132 and NARROW_SEEN[-1][1:3] != (0, 128):
+            raise Fail(f"last round: {NARROW_SEEN[-1]}")
+        lib.lib.imd_test_set_hw_narrow(3)
+        try:
+            n += run_case(lib, cuda, "last round 1536x1536x1024, not split", A, B, Cd, abn[:1], rng, verbose=verbose)
+        finally:
+            lib.lib.imd_test_set_hw_narrow(-1)
+        if sms == 132 and NARROW_SEEN[-1][1:3] != (1, 0):
+            raise Fail(f"last round, hook 3: {NARROW_SEEN[-1]}")
+        # a rest of 320 columns on 64x64: whole tiles of the k8 loop at a column offset, plain and with alpha and beta
+        A, B, Cd = gemm_case(1600, 1600, 1024, 1, "r", "c", "r")
+        n += run_case(lib, cuda, "last round 1600x1600x1024", A, B, Cd, abn[:2], rng, verbose=verbose)
+        if sms == 132 and NARROW_SEEN[-1][1:] != (0, 320, 2):
+            raise Fail(f"last round, rest on 64x64: {NARROW_SEEN[-1]}")
+        # slabs of 512 are too short to split, whatever k is (the plan only, no run)
+        A, B, Cd = gemm_case(1536, 1536, 2048, 1, "r", "c", "r")
+        for slab, want in ((0, 128), (512, 0)):
+            st, plan = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM, k_slab=slab)
+            if st != "SUCCESS":
+                raise Fail(f"last round, k_slab {slab}: plan {st}")
+            got = plan_narrow(lib, plan)
+            lib.plan_destroy(plan)
+            if sms == 132 and got != want:
+                raise Fail(f"last round, k_slab {slab}: {got} narrow columns, want {want}")
     # the rule (hook -1) never splits where the only tile is 64 wide
     A, B, Cd = gemm_case(128, 700, 64, 3, "r", "c", "r", batch=True)
     n += run_case(lib, cuda, "narrow rule 128x700x64 b3", A, B, Cd, abn[:1], rng, verbose=verbose)
@@ -1092,7 +1170,7 @@ def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
     columns, K slabs (the copy with the slab's beta). Then the rule (hook off): a small call stays
     direct."""
     I1, J1, K1, L1, L2 = 1, 2, 3, 6, 7
-    tiles = (0, 2) if cc_major == 9 else (2,)
+    tiles = (0, 2, 3) if cc_major == 9 else (2,)  # 128x64: the rule's tile for k = 16 to 64
     n, first = 0, len(STAGE_SEEN)
     abn = [(1.0, 0.0), (3.0, -2.0), (-1.5, 1.0)]
 
@@ -1105,7 +1183,7 @@ def suite_staged(lib, cuda, rng, ab, quick, verbose, cc_major):
 
     lib.lib.imd_test_set_hw_stage(4)
     try:
-        for (i_, j_, k_, b_) in ((70, 90, 33, 10), (129, 65, 50, 9), (8, 200, 17, 4)):
+        for (i_, j_, k_, b_) in ((70, 90, 33, 10), (129, 65, 50, 9), (8, 200, 17, 4), (128, 128, 16, 9)):
             for ao in ((1, 0, 2), (0, 1, 2)):
                 A, B, Cd = call(i_, j_, k_, b_, ao)
                 n += run_case(lib, cuda, f"staged {i_}x{j_}x{k_} b{b_} A{ao}", A, B, Cd, abn, rng,

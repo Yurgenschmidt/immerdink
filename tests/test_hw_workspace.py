@@ -146,6 +146,35 @@ BATCH_CASES = [
     # leaves both in order
     ("free_columns", "ik,bak->iab", dict(i=256, a=64, b=256, k=1536), (64, 256, 256, 1536), False, 0,
      0),
+    # a call of (T): the pack of A is 0.5 % of one product of 37800 x 17640, so nothing becomes a batch
+    ("one_product", "jbad,kicd->ijkabc", dict(i=42, j=42, k=14, a=30, b=30, c=30, d=1470), (1, 37800, 17640, 1470), True, 1, 0),
+    # ... from k = 256 on
+    ("one_product_k255", "jbad,kicd->ijkabc", dict(i=42, j=42, k=14, a=30, b=30, c=30, d=255), (420, 1260, 1260, 255), True, 0, 0),
+    ("one_product_k256", "jbad,kicd->ijkabc", dict(i=42, j=42, k=14, a=30, b=30, c=30, d=256), (1, 37800, 17640, 256), True, 1, 0),
+    # ... if each packed element takes part in at least 9600 multiply-adds (9600 and 9599 columns)
+    ("one_product_9600", "jbad,kicd->ijkabc", dict(i=40, j=42, k=8, a=30, b=30, c=30, d=700), (1, 37800, 9600, 700), True, 1, 0),
+    ("one_product_9599", "jbad,kicd->ijkabc", dict(i=331, j=42, k=1, a=30, b=30, c=29, d=700), (30, 1260, 9599, 700), True, 0, 0),
+    # ... and the pack has at most 1/8 of C's elements: here A's pack has 1/50 and B's 1/6
+    ("one_product_eighth", "kcad,jibd->ijkabc", dict(a=100, b=16, c=128, d=2048, i=100, j=8, k=8), (100, 12800, 1024, 2048), True, 0, 0),
+    # ... and A is not read in its own row order, which moves C's rows apart: from n <= 8 k on (17640 columns, k = 2205)
+    ("one_product_2204", "jbad,kicd->ijkabc", dict(i=42, j=42, k=14, a=30, b=30, c=30, d=2204), (1, 37800, 17640, 2204), True, 1, 0),
+    ("one_product_2205", "jbad,kicd->ijkabc", dict(i=42, j=42, k=14, a=30, b=30, c=30, d=2205), (420, 1260, 1260, 2205), True, 0, 0),
+    ("one_product_long_n", "jbad,kicd->ijkabc", dict(i=108, j=108, k=108, a=14, b=14, c=14, d=591), (1, 21168, 163296, 591), True, 1, 0),
+    # the mirror form packs both operands
+    ("one_product_both", "kcad,jibd->ijkabc", dict(i=42, j=42, k=42, a=30, b=30, c=30, d=1470), (1, 52920, 37800, 1470), True, 1, 1),
+    # one operand's pack is cheap and the other's is not: no single product, so both give up an index as without the rule (deciding
+    # per operand left one operand unpacked and in batches, with C's neighbours apart)
+    ("one_product_mixed", "bka,xyk->bayx", dict(a=128, b=80, k=300, x=128, y=2), (160, 128, 128, 300), True, 0, 0),
+    # nothing to pack (B is in place in its own order): no single product by this rule, hw_cost decides
+    ("one_product_no_pack", "ap,xyzp->yaxz", dict(a=300, x=10, y=14, z=80, p=1024), (10, 300, 1120, 1024), True, 0, 0),
+    # an operand would be read in an order that moves C's columns, or C's rows, apart: hw_cost decides
+    ("one_product_columns_apart", "bak,xyk->yaxb", dict(a=200, b=128, k=2048, x=16, y=32), (200, 512, 128, 2048), True, 0, 0),
+    ("one_product_rows_apart", "abk,cdk->bdac", dict(a=64, b=256, c=200, d=16, k=512), (64, 256, 3200, 512), True, 0, 1),
+    # below 2^34 multiply-adds the launches of the pack and of K0 cost more than 1 % of the call: x = 32 has 1.0e10 and x = 64 2.0e10
+    ("one_product_small", "xki,jk->xij", dict(x=2, k=256, i=128, j=9600), (2, 128, 9600, 256), False, 0, 0),
+    ("one_product_below", "xki,jk->xij", dict(x=32, k=256, i=128, j=9600), (32, 128, 9600, 256), False, 0, 0),
+    ("one_product_above", "xki,jk->xij", dict(x=64, k=256, i=128, j=9600), (1, 8192, 9600, 256), True, 1, 0),
+    ("one_product_mixed_rows", "bak,xyk->yaxb", dict(a=40, b=256, x=64, y=128, k=256), (2560, 128, 256, 256), True, 0, 0),
     # n = 2^32 is over the limit of one GEMM: a moves although 16-wide GEMMs are slow
     ("free_limit", "aqb,pq->apb", dict(a=1 << 28, b=16, q=2, p=16), (1 << 28, 16, 16, 2), False, 0,
      0),

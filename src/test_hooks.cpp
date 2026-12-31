@@ -553,8 +553,14 @@ IMD_API int imd_test_plan_hw_narrow(imd_plan_t plan, int64_t* cols) {
   *cols = plan->exec.path == imd::detail::Path::kHwGemm ? plan->exec.hw_narrow : 0;
   return 0;
 }
+// The tile of that second launch (HwTile; -1 without one).
+IMD_API int imd_test_plan_hw_narrow_tile(imd_plan_t plan, int32_t* tile) {
+  if (plan == nullptr || tile == nullptr) return 1;
+  *tile = plan->exec.path == imd::detail::Path::kHwGemm && plan->exec.hw_narrow > 0 ? plan->exec.hw_narrow_tile : -1;
+  return 0;
+}
 IMD_API int imd_test_set_hw_narrow(int32_t mode) {
-  if (mode < -1 || mode > 2) return 1;
+  if (mode < -1 || mode > 4) return 1;
   imd::detail::hw_narrow_override() = mode;
   return 0;
 }

@@ -283,7 +283,9 @@ int main(int argc, char** argv) {
       {"pack_k_slow", "kaib", "jk", "abij", {{'k', 8192}, {'a', 96}, {'i', 60}, {'b', 96}, {'j', 64}}, {}, 4096, 1, 0, false, true},
       {"pack_k_fast", "iabk", "jk", "abij", {{'k', 8192}, {'a', 96}, {'i', 60}, {'b', 96}, {'j', 64}}, {}, 4096, 1, 0, false, true},
       // C over 2^31 elements, as a matrix and scattered
-      {"c_mat", "ik", "jk", "ij", {{'i', 49408}, {'j', 49152}, {'k', 32}}, {}, 0, 3, -2, true, true},
+      // (k = 15: stage 1, then the own kernel; k = 32: the own kernel's 128x64 on sm_90)
+      {"c_mat", "ik", "jk", "ij", {{'i', 49408}, {'j', 49152}, {'k', 15}}, {}, 0, 3, -2, true, true},
+      {"c_mat_k32", "ik", "jk", "ij", {{'i', 49408}, {'j', 49152}, {'k', 32}}, {}, 0, 3, -2, false, true},
       {"c_scatter", "abk", "kcd", "cadb", {{'a', 222}, {'b', 222}, {'c', 222}, {'d', 222}, {'k', 32}}, {}, 0, 3, -2, false, true},
       // two column chunks, the second from element 2.416e9 of B; with A packed the own kernel
       // gets the tile of the default rule (128 wide on H100: the tile that straddles the border)

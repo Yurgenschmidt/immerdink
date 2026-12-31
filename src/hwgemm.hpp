@@ -57,7 +57,8 @@ bool hw_sm90_usable();
 int& hw_tile_override();
 // Test / benchmark hook (imd_test_set_hw_narrow, imd_prof_set_hw_narrow) for plans created
 // afterwards: -1 the rule (hw_narrow_rule), 0 never, 1 whenever possible (hw_narrow_cols),
-// 2 (tests) split n mod 128 <= 64 columns off whatever the tile, also on sm_8x (64x64 twice).
+// 2 (tests) split n mod 128 <= 64 columns off whatever the tile, also on sm_8x (64x64 twice), 3 the rule without the split
+// of a mostly empty last round (hw_split_rule), 4 (tests, sm_90) split the last column of tiles off, on 32x64 tiles.
 int& hw_narrow_override();
 
 // Queue the GEMM(s) of one call on `stream` (chunks of <= 65535 batches on grid.z and of
@@ -92,6 +93,7 @@ struct HwOwnCall {
   double alpha = 1.0, beta = 0.0;
   int32_t tile = -1;
   int64_t narrow = -1;  // as HwGemmCall::narrow
+  int32_t narrow_tile = kHw64x64;  // the second launch's tile
   int64_t j_begin = 0;  // the first column this call computes (the narrow launch: n - narrow)
   int64_t z_begin = 0;  // the first batch this call computes (b: the end); §6i.2 staged C's groups
   int64_t c_lam0 = 0;   // an affine C's batch lambda is at (lambda - c_lam0) c_bstride (PC: the group's first)
@@ -138,15 +140,15 @@ int& hw_own_override();
 // thread's two C columns as one 16-byte store when they are neighbours in memory (HwView::c_pair,
 // hw_own.cuh); 0: element-wise stores (the A/B timing; the values are the same).
 bool& hw_own_vec2();
-// Step 5 (§6i.7, imd_test_set_hw_k8): true (default) runs the own kernel's sm_90 128x128 and
-// 64x128 tiles with the m16n8k8 loop (src/hwgemm/hw_k8.cuh); false: the CUTLASS m16n8k4
-// mainloop (hw_own.cuh). The same bits either way.
+// Step 5 (§6i.7, imd_test_set_hw_k8): true (default) runs the own kernel's sm_90 tiles with the loops of
+// src/hwgemm/hw_k8.cuh (64x64 from k = 1024); false: the CUTLASS m16n8k4 mainloop (hw_own.cuh), which is not
+// built for 32x64 (64x64 runs) and 128x64 (refused). The same bits either way.
 bool& hw_k8();
 // Step 2 routing (§6i.7, imd_test_set_hw_route): fully affine HWGEMM plans created afterwards run
 // through the own kernel when they are on the Sm90 family, C is row-major (the GEMM is not
 // transposed: the own kernel's paired C stores), k >= this
 // value (hw_route_rule). Default kHwRouteDefault (hw_rules.hpp: a limit per tile); -1: never, every
-// fully affine call runs stage 1's GemmUniversal.
+// fully affine call runs stage 1's GemmUniversal, except on 128x64 and 32x64, which only the own kernel has.
 int64_t& hw_route_kmin();
 
 // Device-status coverage (issue 18 D4, src/device_state.cpp): the code versions of one kernel

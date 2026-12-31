@@ -485,9 +485,36 @@ bool hw_move(Lowered* lw, int g, const std::vector<int32_t>& stay) {
   return mul_i64(lw->b * lw->m, lw->k, &t) && mul_i64(lw->b * lw->n, lw->k, &t);
 }
 
+// Whether the call should stay one product because its packs, at least one, are all cheap. Every packed element
+// takes part in `uses` multiply-adds: the pack costs kCostPack / uses of the call and has k / uses of C's size. One product
+// then has fewer partly empty tiles and reads its operands once, which hw_cost undercounts (H200, DESIGN 6i.2). The limits: 1 % of the call
+// and 1/8 of C. Only from k = 256 on: at short k a pack costs more than kCostPack per element, and C should stay plain for
+// the short store. And only from 2^34 multiply-adds on: the pack and its index vectors (K0) are up to two more launches of
+// about 3 us, 1 % of a call of that size (0.7 ms). One decision for the whole call, on the plan that would run: if one
+// operand's pack is dear, if hw_orders reads an operand in an order that moves C's neighbours apart instead of packing it,
+// or if a staged C would be cut into blocks of rows (each a small GEMM with a last round of its own), hw_cost decides.
+constexpr int64_t kHwOneUses = 100 * kCostPack, kHwOneKmin = 256, kHwOneWork = int64_t{1} << 34;
+bool hw_one_product(const Lowered& lw) {
+  if (lw.k < kHwOneKmin || i128{lw.b} * lw.m * lw.n * lw.k < kHwOneWork) return false;
+  Lowered o = lw;
+  hw_orders(&o);
+  if (o.order[kRowClass[kA]] != lw.order[kRowClass[kA]] || hw_columns_apart(o) != 1) return false;
+  const HwView v = hw_view(o);
+  bool packed = false;
+  for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
+    if (v.acc[X].affine) continue;
+    packed = true;
+    const i128 uses = i128{o.b / v.batches[X]} * (X == kA ? o.n : o.m);
+    if (uses < kHwOneUses || uses < i128{8} * o.k) return false;
+  }
+  int64_t rows = 0;  // slab 0: the choice must not depend on the slab length
+  return packed && (hw_stage_group(o, v, 0, &rows) == 0 || rows >= o.m);
+}
+
 }  // namespace
 
 void hw_batches(Lowered* lw, std::optional<Lowered>* before) {
+  if (lw->m <= kHwMaxMN && lw->n <= kHwMaxMN && hw_one_product(*lw)) return;
   for (const int X : {static_cast<int>(kA), static_cast<int>(kB)}) {
     const int g = kRowClass[X];
     const bool over = lw->m > kHwMaxMN || lw->n > kHwMaxMN;

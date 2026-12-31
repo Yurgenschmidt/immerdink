@@ -1197,7 +1197,9 @@ enum { IMD_PERF_PACK_NONE = 1, IMD_PERF_PACK_A = 2, IMD_PERF_PACK_B = 4, IMD_PER
 enum { IMD_PERF_MODE_EMULATE = 1, IMD_PERF_MODE_DIRECT = 2, IMD_PERF_MODE_HWGEMM = 4 };
 /* v16: imd_perf_rank_request_t.hw_flags */
 enum { IMD_PERF_HW_FIT_SLAB = 1 /* add the largest k_slab (a multiple of 16) whose candidate
-                                   fits budget_bytes (needs a budget; skipped if none fits) */ };
+                                   fits budget_bytes (needs a budget; skipped if none fits).
+                                   Large calls may need it: a cheap pack, up to 1/8 of C per
+                                   operand, is preferred to many small products (§6i.2) */ };
 typedef struct {
   uint32_t struct_size;          /* sizeof(imd_perf_rank_request_t)                          */
   uint32_t candidate_size;       /* sizeof(imd_perf_candidate_t) as compiled by the caller   */
