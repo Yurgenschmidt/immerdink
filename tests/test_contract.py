@@ -971,7 +971,7 @@ def suite_api(lib, cuda, verbose):
     names = {1: "kf16", 2: "kf4", 3: "kl8", 4: "kl4", 5: "pack"}   # IMD_PERF_KERNEL_*
     for kern, name in names.items():
         rows = {w: lib.kernel_occupancy_w(kern, w) for w in (0, 2, 3)}
-        status, msg = oc.occupancy_verdict(name, rows, cc_major)
+        status, msg = oc.occupancy_verdict(name, rows, (cc_major, cuda.device_attr(76)))   # 76: cudaDevAttrComputeCapabilityMinor
         if status == "fail":
             raise Fail(msg)
         if status == "known":
