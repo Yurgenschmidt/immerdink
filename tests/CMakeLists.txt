@@ -20,6 +20,19 @@ add_test(NAME calib_strings_too_long
 # a property value is a list.)
 set_tests_properties(calib_strings_too_long PROPERTIES PASS_REGULAR_EXPRESSION
   "too_long[.]calib:9:[ \n]+'notes'[ \n]+is[ \n]+128[ \n]+bytes.[ \n]+the[ \n]+calibration[ \n]+field[ \n]+holds[ \n]+127")
+# DESIGN §6h.7: the architecture check of the configure step, run as a script. A list below sm_80 stops and names the option;
+# the option takes 75-real alone; the release list passes.
+set(check_archs "${PROJECT_SOURCE_DIR}/src/k4/check_archs.cmake")
+add_test(NAME k4_archs_release
+         COMMAND "${CMAKE_COMMAND}" "-DCMAKE_CUDA_ARCHITECTURES=80-real;89;90a-real;100a-real;120-real" -P "${check_archs}")
+add_test(NAME k4_archs_below_80
+         COMMAND "${CMAKE_COMMAND}" "-DCMAKE_CUDA_ARCHITECTURES=89;75-real" -P "${check_archs}")
+add_test(NAME k4_archs_test_build
+         COMMAND "${CMAKE_COMMAND}" -DIMMERDINK_SM75_TEST_BUILD=ON -DCMAKE_CUDA_ARCHITECTURES=75-real -P "${check_archs}")
+add_test(NAME k4_archs_test_build_mixed
+         COMMAND "${CMAKE_COMMAND}" -DIMMERDINK_SM75_TEST_BUILD=ON "-DCMAKE_CUDA_ARCHITECTURES=75-real;89" -P "${check_archs}")
+set_tests_properties(k4_archs_below_80 PROPERTIES PASS_REGULAR_EXPRESSION "IMMERDINK_SM75_TEST_BUILD=ON")
+set_tests_properties(k4_archs_test_build_mixed PROPERTIES PASS_REGULAR_EXPRESSION "75-real[ \n]+alone")
 # Issue 22 (docs/NOTES-22.md "Library integration (design)"): the Hopper K4 backend's host rules (device-class table, legality, the R2 tile /
 # scheduler table, the profitability floor), CUDA-free: runs on every machine, with the backend built in or not.
 # Issue 109 (gate G0): every per-card plan-time decision, printed for tools/decision_ident.sh; run here as a smoke test.
@@ -88,6 +101,11 @@ if(Python3_FOUND)
   add_executable(test_l2_knobs test_l2_knobs.cpp)
   target_link_libraries(test_l2_knobs PRIVATE imd_host_internal imd_warnings)
   add_test(NAME host_l2_knobs COMMAND test_l2_knobs)
+
+  # DESIGN §6h.7: the K4 tile against the device's shared memory per block, and which cards may run native FP64. CPU only.
+  add_executable(test_k4_smem test_k4_smem.cpp)
+  target_link_libraries(test_k4_smem PRIVATE imd_host_internal imd_warnings)
+  add_test(NAME host_k4_smem COMMAND test_k4_smem)
 
   # Issue 21 / R2: the per-device-class sequence defaults (sm_90 = E1 + F1 + limb CRT = 13, sm_89 = 1, sm_120 = 0) and the forcing rules. CPU only, CUDA-free.
   add_executable(test_seq_table test_seq_table.cpp)
@@ -368,12 +386,23 @@ set_tests_properties(stream_permute_example PROPERTIES RESOURCE_LOCK gpu TIMEOUT
 
 # DESIGN §6i.6 (issue #75): IMD_HWGEMM on tensors over 2^31 and 2^32 elements, with known exact answers, and IMD_EMULATE with n over
 # 2^31 (emu_n). A case that does not fit the card's free memory is skipped and counted (emu_n needs 97 GB; all others fit 80 GB, and
-# two shapes 24 GB), and so are the two cases that one SM computes alone where FP64 is slow; skipped as a test only when no large case
+# some 24 GB), and so are the three k_ cases, which one SM computes alone, where FP64 is slow; skipped as a test only when no large case
 # fits: on an 80 GB card the test passes without emu_n.
 add_executable(test_hwgemm_sizes test_hwgemm_sizes.cu)
 target_link_libraries(test_hwgemm_sizes PRIVATE immerdink CUDA::cudart)
 add_test(NAME hwgemm_sizes COMMAND test_hwgemm_sizes)
 set_tests_properties(hwgemm_sizes PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900 SKIP_RETURN_CODE 77)
+
+# The 32x64 tile of the native FP64 GEMM (compute capability 9.x) in chains, reused workspaces, streams with events and
+# graphs. "base": the library's launches do not overlap (IMD_K8_PDL 0); with the switch on, run it without --control.
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+  find_package(Threads REQUIRED)
+  add_executable(test_hw_overlap test_hw_overlap.cu)
+  set_target_properties(test_hw_overlap PROPERTIES CUDA_ARCHITECTURES "90")
+  target_link_libraries(test_hw_overlap PRIVATE immerdink CUDA::cudart Threads::Threads ${CMAKE_DL_LIBS})
+  add_test(NAME hw_overlap COMMAND test_hw_overlap --control base)
+  set_tests_properties(hw_overlap PROPERTIES RESOURCE_LOCK gpu TIMEOUT 1500 SKIP_RETURN_CODE 77)
+endif()
 
 # LD_PRELOAD counter of CUDA runtime allocations: imd_contract must allocate nothing (M3).
 add_library(imd_alloc_shim SHARED alloc_shim.c)
@@ -392,8 +421,9 @@ if(Python3_FOUND)
   # layout, tile, chunking, specials, the stage-1 NOT_SUPPORTED cases).
   add_test(NAME hwgemm_vs_direct
            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_hwgemm.py"
-                   --lib "$<TARGET_FILE:immerdink>")
-  set_tests_properties(hwgemm_vs_direct PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900)
+                   --lib "$<TARGET_FILE:immerdink>" --shim "${shim}")
+  set_tests_properties(hwgemm_vs_direct PROPERTIES RESOURCE_LOCK gpu TIMEOUT 900
+                       ENVIRONMENT "LD_PRELOAD=${shim}")
   foreach(suite api stages e2e tensor bigk replay every_n k_align pad_mutation eps)
     add_test(NAME contract_${suite}
              COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_contract.py"
@@ -794,6 +824,15 @@ if(Python3_FOUND)
                    --lib "$<TARGET_FILE:immerdink>" --host-lib "$<TARGET_FILE:immerdink_host>"
                    --quick)
   set_tests_properties(accuracy_err_api_quick PROPERTIES RESOURCE_LOCK gpu TIMEOUT 300)
+endif()
+
+# The sm_75 test build (DESIGN §6h.7) leaves out the tests of what the card lacks: CUTLASS's own m16n8k32 kernels (empty below
+# sm_80; K4 does not use them there) and the FP64 tensor cores.
+if(IMMERDINK_SM75_TEST_BUILD)
+  set_tests_properties(cutlass_int8_gemm cutlass_mod_epilogue hwgemm_sizes PROPERTIES DISABLED TRUE)
+  if(Python3_FOUND)
+    set_tests_properties(hwgemm_vs_direct PROPERTIES DISABLED TRUE)
+  endif()
 endif()
 
 # GPU tests share one device; run them one at a time.

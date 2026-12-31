@@ -114,6 +114,8 @@ v1.26 (§6j, docs/NOTES-contract-to-pack.md) designs `imd_contract_to_pack`: a c
 
 v1.27 (§6c.11, issue 109, host API 29) adds a predicted time table for the B200. v1.28 (§6c.12 and §6c.14, issue 23, host API 30) adds time tables made by users, and a lower bound on every predicted call time: the call's bytes at the card's peak memory rate. Marked **[v1.27]** and **[host API 30]**. Host API 31 adds the rate of K6S, `imd_contract_to_pack`'s kernel for N ≤ 6 (§6c.13, §6j "Small N").
 
+v1.29 (§6i.2, §6i.7, issue 75, host API 32) speeds up `IMD_HWGEMM`: free indices run as batch indices, a scattered C can be staged, narrow last columns get their own launch, and long contracted indices use an own main loop on compute capability 9.0.
+
 Sources:
 - Ozaki–Uchino–Imamura, arXiv:2504.08009 v4 [OZ2].
 - Uchino et al., arXiv:2508.03984 [SC25].
@@ -960,6 +962,8 @@ Properties checked by **[spec: Pipeline]**:
       | 64×64 | 1333 | 944 | 1088 | 802 |
     - Choice: 128×256 unless another configuration's estimate is below 95 % of 128×256's
       (`kK4MarginPermille` = 50: model error); then the smallest estimate (ties: lower id).
+      A tile that needs more shared memory than the device gives one block is not run: the first
+      that fits is (6h.7; all four fit every supported card).
       On the 84 fitted cases the rule's K4 total is 4.1 % below always-128×256 and 0.4 %
       above the per-case best, and it never picks a configuration slower than 128×256
       (NOTES-A3 §3).
@@ -1746,6 +1750,18 @@ const char*  imd_status_string(imd_status_t);
   `IMD_VEC_RESIDENT`, the plan's device allocation (and **[v1.5]** with `k4_tune`, its
   temporary allocation); any other CUDA failure, including plan creation's device-property
   and kernel-attribute calls, is CUDA_ERROR. **[v1.2: no pinned allocation any more]**
+- **Callers' kernels with programmatic dependent launch.** A kernel launched with
+  `cudaLaunchAttributeProgrammaticStreamSerialization` may start before the kernel in front of it on the stream has
+  finished. If a caller launches such a kernel Y on a stream that also carries this library's calls, every block of Y must
+  call `cudaGridDependencySynchronize()` before it touches memory of a call, and before it triggers
+  (`cudaTriggerProgrammaticLaunchCompletion`) or exits.
+  - *Why before touching memory:* without the wait, Y can read C before the call in front of it has written it.
+  - *Why also when Y touches none of our memory:* the wait covers only the kernel directly in front. In "call 1, Y, call 2",
+    with call 2 launched the same way (`IMD_K8_PDL`, an experiment that is off), call 2 waits for Y alone. If Y ended without waiting, call 2
+    could read call 1's output too early.
+  - Ordinary launches need nothing: they start after everything in front of them on the stream has finished.
+  - The library cannot detect a violation. No test can prove it either: `test_hw_overlap` runs
+    such a sequence (X1) but only records the result, since right results do not prove the order.
 - **Threads [v1.2] [spec: HostAPI]:**
   - `imd_plan_create` does all host-side GEMM setup: it reads the SM count and the K4
     kernels' occupancy, sets their dynamic shared-memory attribute (CUDA runtime calls,
@@ -6608,7 +6624,7 @@ the K4 cost table and its margin (host/k4_config.hpp `K4Table`), later the perfo
 section fixes how a card is described, which table set it gets, and what is reported. It changes no result.
 
 **6h.1 Device class** `imd_device_class_t` (host API 14): compute capability, SM count, L2 bytes, the largest
-dynamic shared memory per block (informational), name (63 characters). The device API reads it with
+dynamic shared memory per block (limits the K4 tile, 6h.7), name (63 characters). The device API reads it with
 `cudaDeviceGetAttribute` for the *current* device at plan creation and caches it per device; the handle's
 own device is not used.
 
@@ -6645,11 +6661,84 @@ image, 222: PTX newer than the driver), and for a plan its K4 configuration.
 
 **6h.5 Table set in the planner.** `imd_lowering_t` v7 has an input `table_id` next to `sm_count`; `imd_plan_create`
 runs `k4_select` with the plan's table set and SM count, so `imd_lowering(sm_count, table_id)` from the plan's
-`imd_plan_info` is the plan's configuration. The performance model (§6c) keeps the SM count of its
+`imd_plan_info` is the plan's configuration (except on a device that cannot hold that tile, 6h.7). The performance model (§6c) keeps the SM count of its
 calibration, which is per card (issue 23); for a borrowed table set the plan is `APPROXIMATE`.
 
 **6h.6 Limits.** At most `IMD_K4_CONFIG_COUNT` = 4 K4 configurations, each with launch parameters within
 `kK4BlobBytes` = 256 bytes. **Build.** `IMMERDINK_CUDA_ARCHS`, `IMMERDINK_EMBED_PTX` (CMakeLists.txt).
+
+### 6h.7 Test build for compute capability 7.5 **[test only; no API, layout, format or decision change on supported cards]**
+
+**What and why.** immerdink supports NVIDIA GPUs from compute capability 8.0 on (architecture sm_80). A machine
+may also hold idle cards of the generation before, compute capability 7.5 (sm_75, "Turing", for example a Quadro
+RTX 6000). A build option lets the *correctness* tests run there while other cards are busy. It is not support:
+no time table, no tuning, no speed claim. The results are the same bits as on every other card, because the INT8
+sums are exact integers.
+
+**What sm_75 lacks.** K4 is the kernel that multiplies the INT8 residue matrices, on the GPU's tensor cores.
+
+| missing below sm_80 | what the test build does |
+|---|---|
+| `mma.sync m16n8k32` (INT8), K4's one multiply instruction | four `m8n8k16`, which sm_75 has (`src/k4/mma_m8n8k16.cuh`) |
+| `__reduce_{min,max,or}_sync` | five shuffle steps (`src/contract.cu`, `warp_min`, `warp_max`, `warp_or`) |
+| `cp.async` (background copy to shared memory) | CUTLASS substitutes a plain copy. A copy that finishes at once is one of the timings `cp.async` already allows, and every barrier stays, so the kernel's ordering argument is unchanged |
+| more than 64 KB of shared memory per block (K4's 128×256 tile needs 72 KB) | that tile is not chosen, and a forced one is refused |
+| FP64 tensor cores (`IMD_HWGEMM`) | plan creation returns `NOT_SUPPORTED` |
+
+The first row is the dangerous one. CUTLASS compiles its INT8 `m16n8k32` to *nothing* below sm_80 in a release
+build: the code builds, runs, and gives wrong results. So a build below sm_80 without the option is an error, at
+configure time (`src/k4/check_archs.cmake`) and again in the compiler (`src/k4/k4_cfg.cuh`).
+
+**Decides**
+1. *Which architectures K4 may be compiled for:* those at or above `IMD_ARCH_FLOOR`.
+2. *Whether a device is accepted:* the registry (6h.2) is unchanged and knows no card below 8.0. In a test build
+   `device_state.cpp` shows it a device between the floor and 8.0 as an 8.0 one. The device therefore gets the
+   sm89 table set, match `generation`, status `approximate`. `imd_device_info` still reports the true 7.5.
+3. *Which K4 tile runs:* the rule's choice (§4) if its shared memory fits the device, else the first tile in the
+   table that fits (`k4_fits`). `k4_prepare` refuses a tile that does not fit (`NOT_SUPPORTED`), so `k4_tune`
+   skips it.
+4. *Whether native FP64 runs:* only from compute capability 8.0 on (`hw_fp64_class`), checked at plan creation.
+
+**Reads.** The build's `IMD_ARCH_FLOOR`; the device's compute capability and its largest shared memory per block
+(`smem_optin_bytes`, 6h.1).
+
+**Why four multiplies equal one.** An `m16n8k32` adds A (16 × 32) times B (32 × 8) to C. Cut its 16 rows into two
+halves h and its 32 inner positions into two halves q. Each quarter is an `m8n8k16`, and the PTX ISA (9.7.16.5.3,
+9.7.16.5.10) places each quarter in the same registers of the same threads: `D_h = C_h + A[h] B[0] + A[h+2] B[1]`.
+No data moves, so K4's main loop and epilogue are the shipped ones. Both forms saturate at the int32 limits, and
+they could differ only if a partial sum saturated. None does: a launch adds at most `K_c' = 131008` products of
+size at most 128², so any partial sum is at most 2 146 435 072 < 2³¹ (§3.5; `proofs/Proofs/Chunk.lean`,
+`tree_chunk_eq_sum`, any order of additions).
+
+**Parameters**
+
+| name | value | source |
+|---|---|---|
+| `IMMERDINK_SM75_TEST_BUILD` | OFF | build option; ON accepts only the architecture list `75-real` |
+| `IMD_ARCH_FLOOR` | 80; 75 in the test build | PTX ISA: INT8 `m16n8k32` needs sm_80, `m8n8k16` needs sm_75 |
+| `kK4SmemSupported` | 99 KB | smallest per-block limit from 8.0 on (CUDA Programming Guide, "Compute Capabilities"). Compile-time only: it shows that every tile fits every supported card, so rule 3 changes nothing there |
+
+The device's own shared-memory limit is read at run time, not assumed.
+
+**Limits**
+- Correctness only. The library holds sm_75 machine code alone: it runs on no other card and is never combined
+  with another architecture.
+- `imd_lowering` has no shared-memory input, so it can name the 128×256 tile where the plan runs another one.
+  `imd_plan_info` reports the tile that runs.
+- `imd_perf_calib_for_device` answers `NOT_SUPPORTED`, as for any card below 8.0.
+- Four tests are left out; ctest lists them as disabled (`tests/CMakeLists.txt`). `cutlass_int8_gemm` and
+  `cutlass_mod_epilogue` multiply with CUTLASS's own `m16n8k32`, which is empty here; `hwgemm_sizes` and
+  `hwgemm_vs_direct` need FP64 tensor cores. Tests that go through the K4 tiles use those that fit the card
+  (`k4_configs` in `tests/harness.py`).
+
+**Build and run**, from the repository root on a machine whose first visible GPU is the sm_75 card. The build
+directory is its own, so that `build/` keeps the supported architectures:
+
+```
+IMMERDINK_SM75_TEST_BUILD=ON IMMERDINK_CUDA_ARCH=75-real IMMERDINK_BUILD_DIR=build-sm75 tools/test.sh
+```
+
+`tools/test.sh` passes the first two to CMake as `-DIMMERDINK_SM75_TEST_BUILD=ON -DCMAKE_CUDA_ARCHITECTURES=75-real`.
 
 ### 6i. Hardware GEMM mode `IMD_HWGEMM` (FP64 tensor cores first) **[v1.21; issue #75: stages 1 and 2 implemented]**
 
@@ -6674,7 +6763,8 @@ K-slabs on both paths (§6i.3), and the HWGEMM performance model in the planning
 fully affine call, which has no scatter vectors, a strided β-only kernel with the same
 operations), DIRECT (K-empty, k = 1), else HWGEMM. Int8 packs: their keys are checked, then they
 are ignored. Unlike DIRECT, a HWGEMM plan does not adopt their orders (§6b.2): it has the
-workspace and the bits of the plan without packs.
+workspace and the bits of the plan without packs. The keys are those of the descriptors, also when the
+plan runs a free index as a batch (§6i.2).
 The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
 
 **6i.2 Operand access.** Per post-swap operand X, a pure function of the lowering, reported in
@@ -6682,34 +6772,109 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
 - **in place** if X is *affine*: one fused mode in its row group and one in K, stride exactly
   +1 in one of them and ≥ 0 in the other; CUTLASS reads it with those strides;
 - **packed** otherwise: a gather kernel writes X K-contiguous into an FP64 workspace region of
-  b·rows·k̂ values (k̂ = k, or the slab length, rounded up to HWGEMM's K quantum 16, the K tile
+  b_X·rows·k̂ values (b_X: the batches in which X differs, below; k̂ = k, or the slab length, rounded up to HWGEMM's K quantum 16, the K tile
   of every §6i.7 kernel, not EMULATE's k_align; rows = m or n, unpadded): region `PA`
   (`IMD_REGION_PA` = 8) for the GEMM's A and `PB` (= 9) for its B, after `vec`, 256-aligned,
   every EMULATE region absent. The GEMM reads positions h < k, or all k̂ when both operands
   are packed (§6i.4).
 - Batch (one decision per call): one fused batch mode → a per-operand stride (0 = broadcast);
   several → per-λ base offsets from the λ scatter vectors (so K0 runs), read once per CTA (no
-  host loop over λ).
+  host loop over λ). An operand that does not depend on the slowest batch modes is shared by them: with
+  b_X = the product of the batch extents up to the last mode X depends on, batch λ of the GEMM reads
+  batch λ mod b_X of X. A pack therefore holds, and copies, b_X batches and not b.
+- **Free indices as batches** (`hw_batches`, host API 32). In `ijk,jr->irk` the index i lies outside j and k
+  in memory. With (i, k) as the columns of one GEMM, `ijk` is not a plain matrix and would be packed:
+  2.77 GB for 700³. But for each i it *is* a plain matrix, so HWGEMM runs i as a batch index: nothing is
+  copied, and `jr` is shared by all batches. Batch declared by hand against the pack, r = 128: 35.5 against
+  19.6 TFLOPS on H100, 37.1 against 21.6 on H200.
+  - *Candidates.* For an operand X that is not in place in C's order: the labels that stay are a contiguous run
+    of X in its own order, the others move to the batch; X must then be in place.
+  - *Order.* The old batch labels come first, unchanged, then the moved ones by C's strides. K keeps the order it
+    had before the move, although step 8 (§5) would sort it by the new m and n: K's order decides the
+    bits. So the bits do not change (up to the zero signs of §6i.4).
+  - *Choice.* The cheapest plan by an integer cost in multiply-adds; a tie keeps the plan without the move.
+    Tiles · tm · tn · (k + 128), with the tile that §6i.7 picks for 132 SMs and weights 24, 25, 28 over 24;
+    96 per packed element; 600 per element of C if C's unit stride is a batch (each store then writes one
+    element of a 32-byte sector, and its neighbours come from other blocks); 30·min(p, 8) per element if C's
+    neighbours are p columns apart; 32 per element that a large operand (over 24 MiB per batch) is read again.
+    The pack and store costs are measured on H100 and H200, the 128 and the 32 are estimates.
+  - *What it must not depend on.* The card: the choice decides the workspace, which the GPU-free library must
+    know exactly. The constants are for H100 and H200; a card with few FP64 units, such as an RTX 4090, may
+    lose about 1.2× in some cases. The slab length: the workspace must stay affine in it (§6i.5).
+  - *Size limit.* If m or n is over the limit of one GEMM (§6i.6), a move that brings both within it is taken
+    whatever it costs, also from an operand that is in place.
+  - `imd_lowering_t` reports the m, n, b, workspace and launches of the GEMMs that run. DIRECT and EMULATE
+    plans do not change.
+  **[spec: IndexMap HwBatch, HwBatches, HwBatchExact, for any choice of candidate; mutants batch_resort_k,
+  batch_read_lam, batch_ws_b]**
 - C: affine with a unit stride → strided store; otherwise through `c_row` / `c_col`. The own
   kernel stores columns j and j + 1 (j even) with one 16-byte instruction when they are
   neighbours in C: the first mode of J over C has stride 1 and an even extent, or no mode after
   it. C's rows may be scattered. **[spec: IndexMap HwPairExact]**
+- **Staged C** (issue 75 step 3; `hw_stage_group`, `src/host/index_map.cpp`). *What:* when C's fastest index is a
+  batch index, the GEMM writes E = RN(α·D) of a group of G batches into a new workspace region `PC`
+  (`IMD_REGION_PC` = 10), dense with the batch slowest, and a copy kernel then stores PC into C through C's vectors:
+  C = β = 0 ? E : fma(β, C, E). *Why:* with the batch fastest in C, a warp's store touches up to 32 cache lines with
+  one 8-byte element each, which costs 3 to 6 times a copied element per element of C on H100 and H200 (the
+  `store` and `batchfast` probes, immerdink-eval `analysis/20261208-next-packed/store-c`); written dense and copied
+  once, the same C costs about one copied element. The two operations are those of the direct store, in the same
+  order, so the bits do not change. With slabs (§6i.3) every slab's GEMM writes PC and its copy follows, with the
+  caller's β on slab 0 and β = 1 later, as the direct store does.
+  - *When:* C is not affine, its columns are not stored in pairs, the first batch label (λ's fastest digit) has
+    stride ±1 in C and extent ≥ 8. Then, with `lines` the distinct 128-byte lines among C's elements of rows 0..7
+    and columns 0, 2, 4, 6 of batch 0 (what one warp store touches), w = 3 · lines / 32 copied elements per element
+    of C, doubled when four neighbouring batches' tiles do not fit in one round (3 · tiles per batch ≥ 132), and
+    u = 1 + 2²¹ / (b·m·n) for the staged copy (2²¹ stands for its fixed cost, about 8 µs): stage iff
+    min(k, L) ≤ 2560 · (w − u), that is iff staging saves about 5 % of the multiply-adds. Integers only:
+    min(k, L) · b·m·n ≤ 80 · ((3 · lines · d − 32) · b·m·n − 2²⁶), d = 1 or 2. The tile is the family-90 rule's on
+    132 SMs, as for the move choice, because the decision sets the workspace, which must not depend on the card.
+  - *Groups* (copy v2): a group is G batches x R rows of C. u = min(16, the first batch extent) batches fill one
+    128-byte line of C, so G is a multiple of u: the largest with G·m·n ≤ 2²² (PC ≤ 32 MiB), at most b and 65520
+    (one batch chunk), and R = m; if u·m·n is larger but at most 2²⁴ (128 MiB), G = u and R = m; above that, G = u
+    and R = the largest multiple of 128 (the tile height) with u·R·n ≤ 2²², at least 128 (so PC exceeds 32 MiB there
+    only when u·128·n does: n > 2048 for u = 16). PC = 8·G·R·n bytes. Per slab: the packs (all batches), then per
+    group the GEMM on its batches and rows (with its narrow launch if any) and the copy. Batchfast (16 × 1024³): 16
+    batches with all rows, one group, PC = 128 MiB. The copy-v2 job (immerdink-eval analysis/20261209-copyv2-job) measured
+    16 batches × 256-row groups there: copy 0.097 ms but the GEMM 5 % slower (B reused by 2 row tiles instead of 8);
+    with all rows: copy 0.076 ms and the GEMM as before. The first version (groups of 4 batches, all rows) wrote one
+    32-byte sector of each line of C per group (copy 0.15 ms) and gave bigstore (16 × 11600², k = 32) a 4.3 GB PC;
+    groups now write whole lines, and with row blocks every group reads all of B again (B is packed once).
+  - *Switch:* `imd_options_t.hw_store` (was `reserved0`): 0 = the rule, 1 = never stage (no PC). Other values, or
+    1 outside `IMD_HWGEMM`, are INVALID_VALUE. Host API 31.
+  - *Copy kernel* `hw_copy_c_kernel` (`src/hwgemm.cu`, copy v2): a warp takes 16 batches × 4 columns, so each
+    8-byte store instruction writes 2 × 16 neighbouring batches (whole lines of C); each thread reads its two
+    columns of PC as one 16-byte load (8-byte loads when n is odd). A block is 16 batches × 32 columns; per step
+    4 rows, with all loads (PC, `c_row`, and C when β ≠ 0) issued before any store.
+  - The move choice (§6i.2 *Choice*) does not see staging; its `kCostBatchStore` still prices the direct store.
+  - Model: `kernel_launches` counts per slab and group the GEMM launches and one copy; the time model has a phase
+    "HWGEMM copy C" (`IMD_PERF_PHASE_HW_COPY_C` = 16, class `hw_pack`, its occupancy chain priced as the row
+    pack's until the copy is calibrated), and the GEMM phase stores dense.
+  - Test hook `imd_test_set_hw_stage(g)`: g > 0 stages whenever C's fastest index is a batch index, with g batches
+    per group, so small calls and partial groups run on any card (`tests/test_hwgemm.py` suite staged, bit for
+    bit against DIRECT); `tests/test_hw_perf.py` test_stage checks PC, the launches and the phase against the
+    rule written out.
+  **[spec: HwGemmPipeline CStage: per slab, group by group, GEMM -> PC then copy; mutants copy_two_streams,
+  gemms_then_copies, pc_short, pc_cell_by_batch, copy_last_slab_only, and the slab-beta mutants with staging]**
 - **Row orders.** The canonical order of the free groups I and J follows C's strides (§5 step 8).
   An operand that is one contiguous matrix in its *own* order then looks permuted and would be
   packed: in `kaib,jk->abij` A holds its rows as (a, i, b), C as (a, b, i). HWGEMM therefore
   gives the group of a non-affine operand the operand's order (|s_X|, |s_C|, position) if that
   makes the operand affine: the operand is read in place, and only C, usually the smaller
   tensor, is scattered. The order of I and J does not change the order in which a sum adds its
-  products, so the bits stay the same. K, which does decide the bits, and L keep the canonical order.
-  - I (the GEMM's A): always. The column pairs of C are not affected.
-  - J (the GEMM's B): only if the stores of C stay cheap. A tile stores 64 or 128 neighbouring
-    columns. Let p be the number of columns between two neighbours of C in the operand's
-    order. For p > 1 a share min(p, 64) / 64 of the stores writes a single element of a 32-byte
-    sector, which costs about 6 times as much as packing one element (estimated from H100 and
-    H200 timings of whole calls; not yet measured alone). C has b·m·n elements and the pack
-    b·n·k, so the order is taken iff 6·m·min(p, 64) ≤ 64·k, or p = 1, or J has no unit stride
-    in C (no neighbours to lose).
-  **[spec: IndexMap HwOrders, HwOrderExact; mutants order_stale, order_k]**
+  products, so the bits stay the same. K, which does decide the bits, and L keep their order.
+  This is decided after the free indices that run as batches have left I and J.
+  The order is taken only if C's dearer stores cost less than the pack it saves (measured on H100 and H200, k from
+  64 to 2560; both cards give the same factors):
+  - I (the GEMM's A): iff n ≤ 8·k. Neighbouring rows of C move apart, which costs 1/8 to 1/4 of a packed
+    element for each of C's b·m·n elements, against a pack of b·m·k. From k = n / 8 to n / 4 it is a tie within
+    3 %, which goes to the order that needs no workspace. The column pairs of C are not affected.
+  - J (the GEMM's B): let p be the number of columns between two neighbours of C in the operand's
+    order. A warp stores 8 neighbouring columns; from p = 8 on none of them are neighbours in C, and every
+    store writes a single element of a 32-byte sector. Extra cost per element of C, in packed elements:
+    2.2-2.7 at p = 64 and 16, about 1 at p = 4; the rule uses 2.5·min(p, 8) / 8. C has b·m·n elements and the
+    pack b·n·k, so the order is taken iff 5·m·min(p, 8) ≤ 16·k, or p = 1, or J has no unit stride
+    in C (no neighbours to lose). The tie was measured at p = 64 (k = 2.5 to 2.8 m); at 16 and 4 it is derived.
+  **[spec: IndexMap HwOrders, HwRowsOK, HwColumnsOK, HwOrderExact; mutants order_stale, order_k]**
 - K0 runs only if some operand is packed, C is scattered or the batch has several modes (the
   GEMM then reads the per-λ offsets: mutant needvec_no_multibat), and `vec_mode` is GENERATE;
   with RESIDENT the plan builds the same vectors once, in its own device memory.
@@ -6722,8 +6887,9 @@ canonical K positions [sL, min((s+1)L, k)), S = ⌈k/L⌉. Per slab s, on one st
 slab s, then GEMM(s); a fully affine call runs one GemmUniversal per slab with A and B offset
 to the slab's first K position. Slab 0's epilogue uses the caller's β (β = 0: C is not read);
 later slabs use β = 1; α applies to each slab's sum; α = 0 is the β-only kernel, once. Packed
-regions are sized by the largest slab (8·b·rows·⌈L⌉₁₆ bytes) and reused; the vectors still
-describe all of k. `kernel_launches` = K0 + S·(packs + GEMM chunks). Tests: the DIRECT slab
+regions are sized by the largest slab (8·b_X·rows·⌈L⌉₁₆ bytes) and reused; the vectors still
+describe all of k. `kernel_launches` = K0 + S·(packs + GEMM chunks), with a staged C (§6i.2)
+K0 + S·(packs + groups·(GEMM chunks + 1)). Tests: the DIRECT slab
 chain bit for bit (`tests/test_hwgemm.py` suite slabs), exact bytes
 (`tests/test_hw_workspace.py`). **[spec: HwGemmPipeline
 ResultExact, NoBadStep, SlabsPartition]**
@@ -6775,12 +6941,13 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
 - Two calibration classes (done; class 14 stays free for FP32 compute):
   `hw_pack` (12): launch, sector (bytes read in 32-byte sectors: the element-wise pack of a
   source whose fastest index runs along the rows reads one sector per 8-byte element, 4×; the
-  tiled pack and a K-fastest source 1×), write (8·b·rows·Σ⌈len_s⌉₁₆), chain (the grid chain
+  tiled pack and a K-fastest source 1×), write (8·b_X·rows·Σ⌈len_s⌉₁₆), chain (the grid chain
   of its launches). `hw_gemm` (13): launch, flop (the padded tiles' flops,
   2·tm·tn·tiles·Σ⌈len_s⌉₁₆, with the GEMM's own m × n: after the C^T swap of a column-major C
-  on stage 1, unswapped on the own kernel), wave (the idle CTA slots of the last wave, in the
-  same flops; occupancy from `kernel.hw_gemm_<tile>`), byte (DRAM: a packed operand's k̂
-  buffer, an affine operand's source once per batch, or once when broadcast (batch stride 0),
+  on stage 1, unswapped on the own kernel; in family 90 times 1.061 for 64×128, 1.172 for 64×64, 1.064 for 128×64
+  and 1.4 for 32×64, which draw more power or wait for shared memory: in this time feature only, not in the phase's work), wave (the idle
+  SMs of the last round, in the same flops; a round is one tile per SM, §6i.7), byte (DRAM: a packed operand's k̂
+  buffer, an affine operand's source, each once per distinct batch b_X (§6i.2),
   C written S times and read S − 1 + [β ≠ 0] times, ×4 for the 32-byte sectors of a C whose
   neighbouring columns are not stored in pairs),
   own (flop again on the own kernel: its efficiency against stage 1), call. Time = launch +
@@ -6795,7 +6962,10 @@ power; `flops_eq` = 2bmnk and `tflops_eq`; `err_bound` (γ_k, L7 form with slabs
   takes the roofline max(bytes / peak DRAM, flops / peak) + launches × `direct.launch`, a
   LOWER bound. `imd_perf_t.uncalibrated_phases` and `imd_perf_candidate_t.uncalibrated_phases`
   (bit i: phase i) say so; such a phase's interval is [t, t]. A ranking that mixes them favours
-  HWGEMM: the caller must look at the bits.
+  HWGEMM: the caller must look at the bits. The shipped tables (`src/host/calib/h200_sm90.calib`
+  and the default) carry `hw_family` but no `hw_*` parameters, so every HWGEMM phase they predict
+  is such a lower bound, flagged in `uncalibrated_phases`; the launch counts (`plan_launches`) are
+  exact (`tests/test_hwgemm.py --shim` compares them with the launches of every call).
 - No power model for HWGEMM (no FP64 tensor-core energy key yet): `power_w` = 0, and SUSTAINED
   resolves to the top clock. Cache terms as for the other modes (the packs and the GEMM's
   affine operands read the inputs first).
@@ -6823,7 +6993,8 @@ strides and byte counts are 64-bit on every path, so A, B and C may each have mo
 (the slab length with `k_slab`) ≤ 2³¹ − 16; beyond that INVALID_VALUE, like row 5. Why not 2³¹ − 1:
 CUTLASS holds extents in 32-bit ints and rounds up before it divides by the tile, (k + 15) / 16
 K steps and (m + 127) / 128 row tiles, which overflow past these values. n has m's limit because
-a column-major C runs as C^T with the two swapped. A longer k runs in slabs (`k_slab`, §6i.3). Launch chunks:
+a column-major C runs as C^T with the two swapped. A larger free group runs if one of its indices can
+become a batch index (§6i.2). A longer k runs in slabs (`k_slab`, §6i.3). Launch chunks:
 batches in chunks of ≤ 65535 (grid.z) and C's
 columns (after the C^T swap of a column-major C) in chunks of 65535 · 64 (≤ 65535 tiles on
 grid.y for every tile width), so `kernel_launches` = ⌈b / 65535⌉ · ⌈cols / (65535 · 64)⌉
@@ -6836,11 +7007,51 @@ not LinearCombination): `arch::Sm90` 16×8×4 on cc ≥ 9 (when the kernels carr
 `ptxVersion` ≥ 90), `arch::Sm80` 8×8×4 on sm_80 / sm_89 (a different kernel). One instantiation
 per (tile, A layout, B layout); C is always row-major in the kernel (a column-major C runs as
 C^T = B^T A^T, the same K order). Tiles on sm_90: 128×128 (warp 32×64), 64×128 (warp 32×64),
-64×64 (warp 32×32), 4 stages; sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
-fixed at plan creation (reproducibility): the provisional rule `hwgemm_tile` (64×64 when m or n
-≤ 64; 64×128 when 128×128 tiles would fill fewer than half the SMs; else 128×128), fitted to
-the six gate shapes, or the benchmark hook `imd_prof_set_hw_tile`. The per-shape rule is the
-tuning stage's deliverable. Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
+64×64 (warp 32×32), 4 stages; on the own kernel also 128×64 (4 warps, two blocks per SM; the k8 loop below) and 32×64 (8 warps); sm_80 / sm_89: 64×64 only (correctness, not tuned). The tile is
+fixed at plan creation (reproducibility): the rule below, or the benchmark hook `imd_prof_set_hw_tile`.
+Gate (NOTES-HWGEMM §4.3): passed on H100 except sq8192 (89 %).
+Tile rule (`hw_tile_rule`, `src/host/hw_rules.hpp`; planner and device call it through `hw_plan_tile`): the
+tile with the smallest predicted time. The card works in rounds of one tile per SM: 144 tiles on 132 SMs
+take as long as 264. With u = m·n·b, x = ⌈tiles / SMs⌉ · SMs · tm · tn / u (whole rounds) and
+y = tiles · tm · tn / u (whole tiles), the squared time is proportional to x · max(2 · clock · x, power · (y + 1)),
+with clock = 10, 10, 11, 10 and power = 16, 18, 22, 20 for 128×128, 64×128, 64×64 and 128×64. The first arm is the
+top clock; the second the power limit, where the clock falls: idle SMs save power, a partly empty tile
+does not. Integers only (x and y with 10 fraction bits); a tie keeps the larger tile (order: 128×128, 64×128, 128×64, 64×64).
+128×64 is left out where only stage 1 can run the call (fully affine with a column-major C). It is for a C at most 64
+columns wide past a multiple of 128, which leaves half of every 128-wide tile empty and on 64×64 tiles does twice the
+shared-memory loads per flop: on an H200 a 589824 × 64 C ran 12 to 19 % faster than on 64×64 for k = 128 to 4096, and with the
+fourth tile the mean loss over 22 cases (k = 16 to 8192) fell from 4.0 to 0.3 %. On 52 measured cases
+(H100 and H200, 9 different m × n × b) the time lost against the best of the three tiles falls from 8.5 / 11.2 %
+with the first rule to 0.3 / 0.2 % on average; the choice changes at 1536 × 1536 and 256 × 256. Not measured:
+cards without 132 SMs, and partly empty tiles except for one shape; below k = 512 there is hardly any data.
+**A C of few tiles** (`hw_fits_32x64`). *What:* before the rule above, a call whose whole C is at most one 32×64 tile per SM
+(⌈m / 32⌉ · ⌈n / 64⌉ · b ≤ SMs) with k ≥ 256 takes the 32×64 tile. *Why:* an SM then has one tile whatever the tile is, and the
+others stand idle; 512 × 512 is 64 tiles of 64×64 for 132 SMs, but 128 of 32×64. The smaller tile takes 1.2 times as long per flop,
+and half as many flops per SM win. On an H200, against the library without this tile (before the short start, see below):
+512 × 512 gained 22, 48, 43 and 39 % at k = 256, 512, 1024 and 4096, 256 × 256 28, 52, 48 and 62 %; at k = 128 only 3 and 7 %, since a
+short call is mostly start and end. Batches of 32 to 132 tiles gained 15 to 50 %, least where they read their operands from memory; a call that packs
+an operand and scatters C gained 32 % (all at k ≥ 512); at k = 256 calls of these kinds gained 18 to 26 %. More tiles than SMs need a second round: 1024 × 512 (256 tiles) lost 15 % at
+k = 2048. Not measured: the H100. With K slabs (§6i.3), k is the length of a slab.
+128×64 and 32×64 are left out where only stage 1 can run the call. The move choice (§6i.2) and the staged C do not see this
+tile, since neither may depend on the card.
+**Narrow last columns** (issue 75 step 4; `hw_narrow_rule`, `src/host/hw_rules.hpp`, through `hw_plan_narrow`).
+*What:* with a 128-wide tile and n = 128·q + r, 0 < r ≤ 64, the last column of tiles is at most half full, yet
+each of its tiles takes a whole tile's time and power. The plan may run those r columns as a second launch of
+64×64 tiles, after the first launch has done columns [0, n − r) with the plan's tile. *Why:* on H100 and H200,
+`ijk,jr->irk` with 640 columns ran 6.4 / 7.0 % faster per flop than with 700 (immerdink-eval
+`analysis/20261208-batch-job`). The two launches write disjoint columns and keep the K order, so the bits do
+not change. *The rule:* the tile rule's time model per launch, T² ∝ X · max(2 · clock · X, power · (Y + U)) with
+X, Y as above and U the launch's useful elements, all in 1024ths of the call's; split iff
+T(main) + T(narrow) < 63/64 · T(one launch). The margin stands for the second launch's gap, which the model
+does not have; a call of one round or less is never split. The model gives 6.5 % for 640 against 700
+columns, and 4.5 % for that GEMM split. n is the GEMM's own (stage 1: after the C^T swap); the plan keeps the
+columns (`ExecPlan::hw_narrow`), stage 1 offsets B and C, the own kernel takes the column range itself.
+The narrow launch is one more launch per batch chunk and slab in `kernel_launches` and in the model's GEMM
+phase; the lowering counts it for `table_id` = `IMD_TABLE_SM90` at its `sm_count` (the tile the family 90
+rule takes there), never for the RTX 4090 table, whose only tile is 64 wide. The move choice (§6i.2) does
+not see the narrow launch. Hooks: `imd_prof_set_hw_narrow` (−1 the rule, 0 never, 1 whenever possible) and
+`imd_prof_plan_hw_narrow`, with `imd_test_*` twins; tests: `tests/test_hwgemm.py` suite `narrow`,
+`tests/test_hw_perf.py` `test_narrow`.
 Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
 row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
 running together share rows of A as well as columns of B. The grid is (row tiles · width, ⌈column tiles / width⌉,
@@ -6852,11 +7063,116 @@ instantiates, called the same way (so the sums are the same bits: `tests/test_hw
 `own` compares it with stage 1 on every tile and layout pair), with the batch base read per CTA
 (a stride or the λ vector) and a register-only epilogue that stores each accumulator through
 `c_bat[λ] + c_row[i] + c_col[j]` (or C's strides) with §3.7 `store_out`. No C^T swap (the
-store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ plus K0 and the
-packs. The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
-when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads 32 x 32
-tiles along the rows, transposes them in shared memory and writes along K; when K is fastest,
-`hw_pack_kernel` (one thread per element, K fastest) already reads coalesced. Cost model: a
+store is per element), so its launches are ⌈b / 65535⌉ · ⌈n / (65535 · 64)⌉ (plus the narrow launch) plus K0 and the
+packs.
+**m16n8k8 main loop** (issue 75 step 5; `src/hwgemm/hw_k8.cuh`). *What:* on sm_90 the own kernel's 128×128 and
+64×128 tiles run a main loop of the library's own instead of CUTLASS's: DMMA m16n8k8 (Hopper's 8-deep FP64
+mma) in place of m16n8k4, 3 shared-memory buffers of 16 K values each filled by `cp.async`, the next group of
+fragments loaded before the current one is multiplied, and the same tile order, batch bases and epilogue as
+`hw_own.cuh`. The 64×64 tile for k < 1024 and sm_8x keep `hw_own.cuh`. *Why:* half the mma instructions and fewer
+shared-memory loads per flop. In the library (immerdink-eval `analysis/20261209-k8`, H200 job 16890502 and H100
+job 16891921, loop on against off in one process, 560 W) it is 1-4 % faster: H200 sq8192 +1.8 %, sq4096 +3.5 %,
+sq1536 (64×128) +4.4 %, batchfast +3.1 %; H100 +0.9, +2.2, +4.3, +2.0 %. Per clock the two loops are equal (ncu
+sq8192: DMMA pipe 91.3 % against 92.1 %); the k8 loop issues 24 % fewer instructions, draws less power and so
+holds a higher clock under the power limit. The first build (25757b2) was 2-9 % slower: the operand base was
+recomputed at every step and put two calls of a 64-bit modulo into the loop (short-scoreboard stalls 8 % against
+1 %); each block now finds its batch offsets once (thread 0, into shared memory). m16n8k16 lost in the harness
+(its shared-memory loads stall). *The bits:* each accumulator still adds A(i, h)·B(h, j) for h ascending,
+one FMA each, out-of-range terms as +0, so the sums equal stage 1's and DIRECT's (step-5 gate 2 on H200;
+`tests/test_hwgemm.py` suites `own` and `k8` compare with stage 1 including zero signs). Operands are copied 16
+bytes at a time when the base is 16-byte aligned, ld and the batch stride are even and there is no λ table;
+otherwise 8 bytes at a time. An F operand of A (rows fastest) has mma rows g and g + 8 stand for rows 2g and
+2g + 1 (one 16-byte shared load); the epilogue maps them back. The plain loop needs 254-255 registers
+without spills: one 128×128 block or two 64×128 blocks per SM. A CPU check runs the loop's own code with each GPU thread as a fiber and
+checks every copy and shared access (immerdink-eval `analysis/20261209-k8/emu_k8.cpp`). Hook:
+`imd_test_set_hw_k8` (1 default, 0 the CUTLASS mainloop; the same bits).
+
+*The stream loop* (`IMD_K8_LOOP` 2, `IMD_K8_W64` 2, the default on the 128×128, 64×128 and 128×64 tiles, and on 64×64 from k = 1024). *What:* DMMA m16n8k16,
+one mma for a step's 16 values of K. Fragments are loaded two mma columns ahead of their use, copies and the barrier sit
+between single mma, and no ring offset or address is computed in the loop. *Why:* the loop above does all of a step's
+copies, loads and address arithmetic in one run, during which the FP64 unit idles. *Warps:* a warp holds 32 × 64 elements of C
+on the tiles with 128 rows and 32 × 32 on 64×128, so 128×128 and 64×128 have eight warps and 128×64 has four, with two
+blocks per SM. A C with fewer tiles than twice the SMs runs one block per SM; with four warps each of the SM's four schedulers then has one warp,
+and stands still whenever that warp waits. On an H200, 1024³ on 64×128 went from 40.6 to 47.9 TFLOPS with eight warps
+and the stream loop, the FP64 unit from 64 to 82 % busy; with two blocks per SM the gain was 1 to 5 %.
+*Partial tiles* (the last row or column of tiles, when m or n is not a multiple of the tile) run the same loop: which copies exist does not
+change along K, so each copy has a fixed count. The other places in shared memory may hold anything, since a missing row
+of A or column of B only reaches sums that are not stored. The last steps of K use guarded copies, and so do the first ones where the short start (below) does not apply. A partial tile
+is a function of its own in the machine code (`run_part`): inlined next to the full tiles' loop, it took their registers and full tiles lost 1 %.
+On an H200, shapes with partial tiles gained 8 to 11 %, and full tiles lose at most about 0.5 % on short calls.
+*The 64×64 tile* is for a C of about one tile per SM: 1764 × 256 is 112 tiles for 132 SMs, so every SM has at most one tile and the slowest tile sets the
+time of the call. Three things differ from the larger tiles. *Eight warps* of 16 × 32 elements, for the reason above. *Six buffers* in the
+ring instead of three (`IMD_K8_ST64`): a step of this tile takes about 0.3 µs, less than a read from DRAM under load, so copies leave five steps
+ahead instead of two; the FP64 unit went from 61 to 86 % busy at k = 4096. *Partial tiles without branches*: a copy whose row or column does not exist
+reads the tile's first one instead (even sizes; odd ones keep the fixed counts). On an H200, against CUTLASS's loop on the same tile:
+1764 × 256 with k = 4096 went from 31.6 to 36.7 TFLOPS, 512 × 512 with k = 4096 from 21.8 to 27.4, k = 65536 from 32.4 to 37.7. The larger ring costs a constant of
+1 to 3 µs per call, more on partial tiles. Tried against it without success: a barrier between the first fetches (no effect), and three copies of the step's
+code with a variable ring offset (partial tiles start faster, but every step is slower: −3 to −9 % at k ≥ 4096). With three buffers short calls are 14 to 18 % faster if
+their operands are in the L2 cache and 4 to 6 % slower than CUTLASS's loop if they are not; the library cannot know which, so short calls keep CUTLASS's loop.
+*The 32×64 tile* has eight warps of 16 × 16 elements (`pair_step`). Such a warp has only two mma per step of K, so the loop goes by pairs
+of steps: a ring buffer holds two steps, and there is one wait and barrier per 32 values of K. If the last pair is only half there, its
+second half is left out rather than filled with zeros: adding +0 could turn a sum of −0 into +0. Four buffers: with five, calls with k = 1024
+were 4 % slower, and longer ones no faster (before the short start). *Limits* on an H200, 256 × 256 with k = 4096: a step takes 331 clocks, 256 of them in the FP64 unit; without the
+mma it still takes 319, because the unit reads 8 fragments per mma from shared memory while the copies write to it. 512 × 512 runs into the
+power limit instead (1650 MHz at 560 W). Four warps of 16 × 32 load less but took 398 clocks.
+*The short start* (`IMD_K8_LEAN` 6, the default on the 32×64 and 128×64 tiles). *What:* the copies that fill the ring before the loop use the loop's own
+pointers instead of the general `fetch()`. *Why:* `fetch()` can handle every edge of an operand, and the compiler unrolls all its guards; a block runs that code only
+once. The instructions left out explain 40 % or more of the time saved, the rest is open. The order of the mma, and so the bits, stay the same. *When:* aligned operands and enough K. On 32×64: whole tiles from k = 96 if k is a multiple
+of 32, partial ones from k = 128. On 128×64: whole tiles from k = 32, partial ones from k = 80. Without the condition on multiples of 32 the same calls took 0.2 to 0.3 µs longer; why is not known. On an H200, µs per call
+before and after: 512 × 512 with k = 256, 512 and 1024 went from 7.82, 10.54 and 16.45 to 6.86, 9.48 and 15.72, 256 × 256 with k = 512 from 10.03 to 9.05, and 500 × 500
+with k = 256 from 8.06 to 7.18; 512 × 512 with k = 500, which has no short start, stayed within 1 %. On 128×64, 500 × 500 with k = 512 gained 4 %. Not measured: the H100.
+The shipped time tables have no rates for this mode (§6i.5), so their predictions do not change.
+*The short store* (`IMD_K8_SHORT` 1, the default on every tile of the stream loop). *What:* a whole tile writes its sums to C with one row address that
+advances, instead of the general `store()`. *Why:* `store()` tests bounds, offset tables, alignment, alpha and beta for every pair of elements; at k = 128
+that was almost half of the instructions a warp of a 128×128 tile runs (3149, now 1801). *When:* a C without offset tables whose
+columns are contiguous and whose pairs of columns all start on 16-byte boundaries (`plain_c`); every other call and every partial tile keeps `store()`. Calls with
+alpha ≠ 1 or beta ≠ 0 have a short store of their own, see below. The sums, and so the bits, are the same.
+On an H200, 16384 products of 128 × 1200 with k = 128 went from 30.0 to 32.8 TFLOPS on 128×128 and from 29.3 to 33.4 on 128×64, 2048² and 4096² with
+k = 128 gained 4 and 7 %, and k = 256 and 512 gained 2 to 6 %. Cases that looked up to 2 % slower in two passes were not slower in six. Not measured: the H100.
+*Adding to C* (beta ≠ 0: the call computes C = alpha A B + beta C, so it must read C first). *What:* a thread reads all old values that it needs from one row
+of C, then writes that row. The general `store()` does this, and whole tiles of a plain C have a short store for it, `store_whole_ab`, which also takes calls with
+alpha ≠ 1. `store()` now also reads the table of column offsets once per thread instead of once per row. *Why:* the kernel read one pair of elements, waited for it,
+wrote it, and went on to the next: 32 waits per thread on a 128×128 tile, now 4. The waits hardly depend on k (for one 2048² product about 25 µs at k = 16 and 64 and
+32 µs at k = 128; CUTLASS's kernel needs about 4 at k = 16 and 64), so short k suffered most. The sums, and so the bits, are the same. On an H200, beta = 0.5, TFLOPS:
+
+| C | k | before | after | CUTLASS's kernel |
+|---|---|---|---|---|
+| 2048² | 128 | 17.3 | 30.1 | 28.4 |
+| 4096² | 128 | 16.1 | 27.1 | 25.4 |
+| 8192 products of 128 × 1200 | 128 | 17.4 | 26.8 | 25.1 |
+| 1024² | 1024 | 46.8 | 49.1 | 43.4 |
+
+A C with a table of columns gained 11 % at k = 64 without beta and 53 % at k = 128 with it. *What it costs:* nothing measurable. Plain calls
+without beta stayed within 1 % on four shapes and four tiles from k = 16 to 1024, or gained up to 2 %. *What did not work:* the same short store as a branch inside the
+plain short store made calls without beta up to 10 % slower with almost the same number of instructions (+0.4 %); why the place matters is not known. A function that
+only stores took up to twice as long, probably because its sums go through memory. Not measured: the H100.
+
+*Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
+CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
+says so. The rule (`hw_route_rule`, `hw_route_kmin_of` in hw_rules.hpp) is used by both the plan and the
+host performance model, so a prediction made without a GPU charges the same kernel the call will run.
+It routes a call on the Sm90 family when the GEMM's own C is row-major and k ≥ 128 on the 128×128 tile or k ≥ 1024
+on 64×128 and 64×64; on 128×64 and 32×64 always, since stage 1 does not have those tiles. A column-major C still routes: the lowering swaps
+A and B when C's fastest index belongs to A, so only an empty I or J leaves the GEMM's C column-major. Why a limit
+per tile: 128×128 runs the stream loop, 64×128 the plain one. On an H200, stream against stage 1 (immerdink-eval
+`analysis/20261224-native-fp64/k8-loop`): k = 128 to 512 gained 4 to 9 %, k = 700 0 to 1 %, k = 16 to 64 lost 1 to 2 %, where
+a tile's fixed work decides. The plain loop gained 0.9 to 3.6 % for k ≥ 1536 on H100 and H200 (`analysis/20261209-j1`) and
+lost 3 % at k = 800. On 64×64 the limit is where the stream loop with six buffers starts to win whether or not the operands are in the L2 cache: 1764 × 256 gained
+5 to 7 % at k = 1024 and 16 to 17 % at 4096, and lost 5 to 8 % at 512. Every routed result equals the unrouted one bit for bit. Hooks: `imd_test_set_hw_route`
+(-1 the default, -2 off, else a kmin) and `imd_test_set_hw_own` (every HWGEMM call through here).
+The FP64 pack picks its read order with the emulated path's `pack_pivot` (index_map.hpp):
+when the operand's fastest index runs along the packed rows, `hw_pack_rows_kernel` reads tiles
+along the rows, transposes them in shared memory and writes along K; when K is fastest,
+`hw_pack_kernel` copies in the order it writes, which already reads coalesced. On H100 and H200 the first
+versions of both were limited by instructions, not memory (the same packs took 0.31 and 0.29 ms, although
+the H200 copies 1.4 times as fast), so both now avoid 64-bit divisions per element:
+- `hw_pack_kernel`: a thread divides once, then steps through (λ, r, h) by 256 elements with precomputed digits.
+  It has 8 elements in flight; packs small enough to run in one wave use 1 (latency counts there).
+- `hw_pack_rows_kernel`: tiles of at most 1024 elements, 32 x 32 when both sides have that many. A short side
+  gives its share to the other (`hw_pack_tile`, `src/host/hw_rules.hpp`): with 2 batches as the fastest index
+  the tile is 2 x 512. A block keeps its rows for up to 4 tiles along K.
+
+Cost model: a
 pack moves (sectors read) + (bytes written) at HBM bandwidth; the element-wise pack on a
 row-fastest operand reads one 32-byte sector per 8-byte element (H100: 3.2-3.7 TB/s in sector
 terms, i.e. at the bandwidth limit), the tiled pack reads only the sectors it uses (RTX 4090:
@@ -8145,8 +8461,8 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 
 ## v1.28 (§6c.12 time tables made by users; host API 30, calibration format 2 with optional keys; no semantic, layout, launch, pack-format or TLA+ change)
 
-- Host API 20 and 21 are issue 75's (free index as a batch index, staged C) and are not in this library; a version of 30
-  does not mean that they exist.
+- Host API 20 and 21 were issue 75's numbers (free index as a batch index, staged C). No library has them: these features
+  are host API 32 (v1.29), and a version of 30 does not mean that they exist.
 - The optional calibration keys `cc`, `kernels`, `library`, `scope`; `imd_perf_calib_t` grows by a version-30 tail
   (`kernels`, `cc_major`, `cc_minor`, `source`, `library`, `scope`, and §6c.14's `l2_physical_bytes`; 3904 to 4024
   bytes). `IMD_PERF_KERNELS`,
@@ -8188,7 +8504,19 @@ decisions (IR1–IR29, NOTES-C1 §5.3).
 - Why: the reduction is a large part of the INT8 GEMM's time on H100 and H200, and this one needs half the multiplies.
 - `IMD_PERF_SM90_KERNELS` is 3 and `IMD_PERF_KERNELS` is 2: the reduction changed on every card. The shipped RTX 4090 and RTX PRO
   6000 tables have no `kernels` key, so nothing marks that their K4 rates are from before this change.
-- v1.29 is the native FP64 line of issue 75, which is not in this library.
+
+## v1.29 (§6i native FP64: batches, staged C, narrow columns, the own k8 loop; issue 75; host API 32; no change to `IMD_EMULATE` or `IMD_DIRECT`)
+
+- Developed as host API 20 and 21 on a line of its own; `dev` had used the numbers after them, so all of it is host API 32.
+- `IMD_HWGEMM` may run a free index as a batch index (§6i.2). m, n, b, the workspace and the launches reported for such a
+  call are those of the GEMMs that run.
+- Staged C (§6i.2): `imd_options_t.hw_store` (was `reserved0`), `IMD_REGION_PC` (10), and the phase
+  `IMD_PERF_PHASE_HW_COPY_C`, which is 19 because 16 to 18 are §6j's (`IMD_PERF_PHASE_COUNT` 20).
+- Narrow last columns and the tile rule by predicted time (§6i.7), and routing of fully affine calls through the own k8 loop
+  on compute capability 9.0, from the k that §6i.7's rule gives for the tile.
+- The device-status list has the staged copy's kernel at index 30 (`kExtraKernels` 31); 16 to 22 are the other HWGEMM modules.
+- The H100 table gets `hw_family` and `peak_fp64_tc_flops_per_s`, as the H200's has.
+- Python: `API_VERSION` 32, the region `PC`, the phase "HWGEMM copy C".
 
 ## No 2³¹ limit on n in EMULATE mode (§4, §5 row 5; no host API number, no change to any call accepted before with m ≤ 2³¹ − 128)
 

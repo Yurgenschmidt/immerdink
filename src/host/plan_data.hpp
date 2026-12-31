@@ -92,10 +92,16 @@ struct ExecPlan {
 
   HwView hw;            // v1.21 §6i.2: kHwGemm's access view (index_map.hpp hw_view)
   int32_t hw_tile = -1; // v1.21 §6i.7: kHwGemm's tile (hwgemm.hpp HwTile; -1 = the rule per call)
+  int64_t hw_narrow = 0; // §6i.7: the GEMM's last hw_narrow columns run as a second launch of 64x64 tiles
+  // §6i.7 routing (issue 75 step 2): a fully affine call that runs through the own kernel (the k8
+  // loop on sm_90) instead of stage 1's CUTLASS GemmUniversal; decided at plan time (api.cpp).
+  bool hw_route = false;
   int64_t hw_slab = 0;  // §6i.3: kHwGemm's slab length L (workspace.hpp hw_slab_len; k: one slab)
   int64_t hw_slabs() const { return hw_slab > 0 && hw_slab < k ? (k + hw_slab - 1) / hw_slab : 1; }
+  int64_t hw_len() const { return hw_slab > 0 && hw_slab < k ? hw_slab : k; }  // K of one GEMM (the last slab may be shorter)
 
   int sms = 0;                         // SM count of the device at plan creation (K1 grids)
+  int32_t smem_max = 0;                // the device's largest shared memory per block (K4's tile, DESIGN §6h.7; 0: not known). (In the padding after sms: sizeof(ExecPlan) is unchanged.)
   int64_t l2_bytes = 0;                // L2 bytes of the device at plan creation (K1 rows in flight, issue 21; 0: the reference 72 MiB)
   std::shared_ptr<const K4Plan> k4;    // kGemm only: every K4 launch shape's parameters
 

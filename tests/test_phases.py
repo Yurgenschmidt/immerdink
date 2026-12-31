@@ -741,10 +741,10 @@ def suite_write_extent(lib, cuda, shim, verbose):
                     if not EXACT:
                         n_oracle += _sentinel_packs(lib, cuda, h, pX, pb, pw, od, ops[x], name)
                     n_pack += 1
-                    # every K4 configuration on every 12th case (the rule's on the others)
+                    # every K4 configuration the device can run on every 12th case (the rule's on the others)
                     n_contract += _exact_contracts(lib, cuda, h, pX, pb, pw, od, A, B, Cd, N,
                                                    rnd, ops, x, name,
-                                                   (-1, 0, 1, 2, 3) if t % 12 == 0 else (-1,))
+                                                   (-1, *cuda.k4_configs()) if t % 12 == 0 else (-1,))
                 finally:
                     lib.pack_destroy(h)
         finally:

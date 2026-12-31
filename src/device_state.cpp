@@ -78,7 +78,9 @@ cudaError_t classify(int device, imd_device_info_t* r) {
   std::memcpy(d.name, prop.name, sizeof d.name - 1);  // 256 bytes in prop; d.name is zeroed, 63 kept
   d.name[sizeof d.name - 1] = '\0';
   r->selection.struct_size = sizeof r->selection;
-  imd_device_select(&d, &r->selection);
+  imd_device_class_t seen = d;  // DESIGN §6h.7: the registry has no card below 8.0; a test build shows it one as the oldest it knows
+  if (d.cc_major < 8 && 10 * d.cc_major + d.cc_minor >= IMD_ARCH_FLOOR) seen.cc_major = 8, seen.cc_minor = 0;
+  imd_device_select(&seen, &r->selection);
   r->table_id = r->selection.table_id >= 0 ? r->selection.table_id : IMD_TABLE_SM89;
   if (r->selection.match != IMD_MATCH_UNSUPPORTED) {
     // Every kernel of the library, not only those of one plan: the plan's set depends on the path,

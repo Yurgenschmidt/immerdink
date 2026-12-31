@@ -93,6 +93,28 @@ __device__ __forceinline__ u128 shfl_down_u128(u128 v, int d) {
   return (static_cast<u128>(hi) << 64) | lo;
 }
 
+// Reductions over a full warp: all 32 lanes call them and every lane gets the result. The toolkit has the
+// one-instruction form from sm_80 on (crt/sm_80_rt.h, the same condition); below it (the test build, DESIGN
+// §6h.7) five xor shuffles, as in the KF / KL kernels.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+__device__ __forceinline__ int warp_max(int v) {
+  for (int d = 16; d > 0; d /= 2) v = max(v, __shfl_xor_sync(0xffffffffu, v, d));
+  return v;
+}
+__device__ __forceinline__ int warp_min(int v) {
+  for (int d = 16; d > 0; d /= 2) v = min(v, __shfl_xor_sync(0xffffffffu, v, d));
+  return v;
+}
+__device__ __forceinline__ unsigned warp_or(unsigned v) {
+  for (int d = 16; d > 0; d /= 2) v |= __shfl_xor_sync(0xffffffffu, v, d);
+  return v;
+}
+#else
+__device__ __forceinline__ int warp_max(int v) { return __reduce_max_sync(0xffffffffu, v); }
+__device__ __forceinline__ int warp_min(int v) { return __reduce_min_sync(0xffffffffu, v); }
+__device__ __forceinline__ unsigned warp_or(unsigned v) { return __reduce_or_sync(0xffffffffu, v); }
+#endif
+
 // One block of T threads per row (T = 1024 for long or few rows: more loads in flight per
 // row while few rows are resident, so the second pass re-reads from L2).
 template <int T>
@@ -114,8 +136,8 @@ __global__ void __launch_bounds__(T) k1_scale(ScaleArgs a) {
       if (non_finite(bits)) flag = 1;
       else if (finite_nonzero(bits)) gmax = max(gmax, ilogb_bits(bits));
     }
-    gmax = __reduce_max_sync(0xffffffffu, gmax);
-    flag = __reduce_or_sync(0xffffffffu, static_cast<unsigned>(flag));
+    gmax = warp_max(gmax);
+    flag = warp_or(static_cast<unsigned>(flag));
     if (lane == 0) {
       s_max[warp] = gmax;
       s_flag[warp] = flag;
@@ -2631,19 +2653,20 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
         pc.src = src, pc.bat = bat;
         pc.row = at(x == 0 ? vo.a_row : vo.b_col);
         pc.kk = at(x == 0 ? vo.a_k : vo.b_k) + h0;  // the slab's K offsets
-        pc.rows = rows, pc.k = len, pc.k_hat = k_hat, pc.b = p.b;
+        pc.rows = rows, pc.k = len, pc.k_hat = k_hat;
+        pc.b = v.batches[x];  // the first batches[x] entries of bat are all of its offsets
         pc.pad = x == 0 ? -0.0 : 0.0;
         pc.along_rows = p.pack_along_rows[x], pc.radix = p.pack_radix[x];
         pc.dst = region<double>(ws, p, x == 0 ? Region::PA : Region::PB);
         if (const imd_status_t st = hwgemm_pack(pc, stream); st != IMD_STATUS_SUCCESS) return st;
         IMD_PROF(stream, x == 0 ? "HWGEMM pack A" : "HWGEMM pack B");
-        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr};
+        op[x] = {pc.dst, k_hat, true, rows * k_hat, nullptr, false, pc.b < p.b ? pc.b : 0};
       } else {
         // in place, from the slab's first K position; a multi-mode batch reads its per-lambda
         // offsets from the vectors
         const int64_t k_step = v.acc[x].row ? 1 : v.acc[x].ld;
         op[x] = {src + h0 * k_step, v.acc[x].ld, v.acc[x].row, v.bstride[x],
-                 v.batch_affine ? nullptr : bat};
+                 v.batch_affine ? nullptr : bat, v.bat_even[x], 0};
       }
     }
     HwOwnCall oc;
@@ -2660,10 +2683,37 @@ imd_status_t enqueue_hwgemm_own(const ExecPlan& p, double alpha, const double* A
     oc.c_bstride = v.bstride[2], oc.c_pair = v.c_pair;
     if (!v.batch_affine) oc.c_bat = at(vo.c_bat);
     oc.alpha = alpha, oc.beta = h0 == 0 ? beta : 1.0;
-    oc.tile = p.hw_tile;
-    const imd_status_t st = hwgemm_own_enqueue(oc, stream);
-    IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
-    if (st != IMD_STATUS_SUCCESS) return st;
+    oc.tile = p.hw_tile, oc.narrow = p.hw_narrow;
+    if (v.stage == 0) {
+      const imd_status_t st = hwgemm_own_enqueue(oc, stream);
+      IMD_PROF(stream, "HWGEMM gemm");  // the host model's phase name (IMD_PERF_PHASE_HW_GEMM), as stage 1
+      if (st != IMD_STATUS_SUCCESS) return st;
+      continue;
+    }
+    // §6i.2 staged C (spec/HwGemmPipeline.tla CStage): per group of v.stage batches the GEMM writes
+    // E = RN(alpha D) into PC (dense, batch slowest, beta 0), then the copy stores PC into C with
+    // this slab's beta; the next group's GEMM follows the copy on the one stream.
+    double* const pc = region<double>(ws, p, Region::PC);
+    const int64_t R = v.stage_rows;  // rows per group (copy v2: groups are batches x row blocks)
+    for (int64_t z0 = 0; z0 < p.b; z0 += v.stage) {
+      for (int64_t r0 = 0; r0 < p.m; r0 += R) {
+        const int64_t g = std::min(v.stage, p.b - z0), rr = std::min(R, p.m - r0);
+        HwOwnCall gc = oc;
+        gc.b = z0 + g, gc.z_begin = z0, gc.c_lam0 = z0;
+        gc.m = r0 + rr, gc.i_begin = r0, gc.c_i0 = r0;
+        gc.C = pc, gc.c_si = p.n, gc.c_sj = 1, gc.c_bstride = rr * p.n;
+        gc.c_row = gc.c_col = gc.c_bat = nullptr, gc.c_pair = true;
+        gc.beta = 0.0;
+        if (const imd_status_t st = hwgemm_own_enqueue(gc, stream); st != IMD_STATUS_SUCCESS) return st;
+        IMD_PROF(stream, "HWGEMM gemm");
+        HwCopyCall cc;
+        cc.src = pc, cc.m = rr, cc.n = p.n, cc.g = g, cc.z0 = z0, cc.r0 = r0;
+        cc.C = C, cc.c_row = at(vo.c_row), cc.c_col = at(vo.c_col), cc.c_bat = at(vo.c_bat);
+        cc.c_bstride = v.bstride[2], cc.beta = oc.beta;
+        if (const imd_status_t st = hwgemm_copy_c(cc, stream); st != IMD_STATUS_SUCCESS) return st;
+        IMD_PROF(stream, "HWGEMM copy C");
+      }
+    }
   }
   return IMD_STATUS_SUCCESS;
 }
@@ -2678,7 +2728,7 @@ imd_status_t enqueue_front(const ExecPlan& p, double alpha, const double* A, con
                            const void* const* packed, OutArgs& out, bool& residues) {
   residues = false;
   if (p.path == Path::kNoop) return IMD_STATUS_SUCCESS;
-  if (p.path == Path::kHwGemm && (!p.hw.fully_affine() || hw_own_override()))
+  if (p.path == Path::kHwGemm && (!p.hw.fully_affine() || p.hw_route || hw_own_override()))
     return enqueue_hwgemm_own(p, alpha, A, B, beta, C, ws, stream);
   if (p.path == Path::kHwGemm) {  // v1.21 §6i stage 1: fully affine, no workspace, no K0
     HwGemmCall hc;
@@ -2688,7 +2738,7 @@ imd_status_t enqueue_front(const ExecPlan& p, double alpha, const double* A, con
     hc.C = C, hc.ldc = p.hw.acc[2].ld, hc.c_j_contig = p.hw.acc[2].row;
     hc.c_bstride = p.hw.bstride[2];
     hc.alpha = alpha, hc.beta = beta;
-    hc.tile = p.hw_tile;
+    hc.tile = p.hw_tile, hc.narrow = p.hw_narrow;
     IMD_PROF(stream, "begin");
     if (alpha == 0.0) {
       const imd_status_t st = hwgemm_beta(hc, stream);
@@ -3122,9 +3172,9 @@ __global__ void __launch_bounds__(kThreads)
     const int s = a.sB[i];
     lo_t = min(lo_t, s), hi_t = max(hi_t, s), fl |= a.fB[i];
   }
-  lo_s = __reduce_min_sync(0xffffffffu, lo_s), hi_s = __reduce_max_sync(0xffffffffu, hi_s);
-  lo_t = __reduce_min_sync(0xffffffffu, lo_t), hi_t = __reduce_max_sync(0xffffffffu, hi_t);
-  fl = __reduce_or_sync(0xffffffffu, fl);
+  lo_s = warp_min(lo_s), hi_s = warp_max(hi_s);
+  lo_t = warp_min(lo_t), hi_t = warp_max(hi_t);
+  fl = warp_or(fl);
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   __shared__ unsigned s_fl[kW];
   if (lane == 0) s_v[0][warp] = lo_s, s_v[1][warp] = hi_s, s_v[2][warp] = lo_t, s_v[3][warp] = hi_t, s_fl[warp] = fl;
@@ -3196,8 +3246,8 @@ __global__ void __launch_bounds__(kThreads) k6x(const K6xArgs a) {
       if (non_finite(bits)) flag = 1;
       else if (finite_nonzero(bits)) gmax = max(gmax, ilogb_bits(bits));
     }
-    gmax = __reduce_max_sync(0xffffffffu, gmax);
-    flag = __reduce_or_sync(0xffffffffu, static_cast<unsigned>(flag));
+    gmax = warp_max(gmax);
+    flag = warp_or(static_cast<unsigned>(flag));
     if (lane == 0) s_max[warp] = gmax, s_flag[warp] = flag;
     __syncthreads();
     gmax = INT_MIN, flag = 0;
@@ -3406,7 +3456,7 @@ __device__ __forceinline__ void k6_body(const K6Args& a) {
       }
     }
     s_sum[tid] = s;
-    dm = __reduce_min_sync(0xffffffffu, dm);
+    dm = warp_min(dm);
     if (lane == 0) s_dm[warp] = dm;
     __syncthreads();
     for (int o = kThreads / 2; o >= 32; o /= 2) {  // the model's halving tree
@@ -3887,6 +3937,7 @@ cudaError_t extra_kernel_versions(int32_t index, int32_t* binary, int32_t* ptx) 
     case 27: return versions_of(k6x<imd::constants::kNMin>, binary, ptx);  // §6j: K6X (one instance per N, same module)
     case 28: return versions_of(k6<imd::constants::kNMin, kK6Word, kK6Group>, binary, ptx);  // §6j: K6 (one instance per N, load and index, same module)
     case 29: return versions_of(k6s<imd::constants::kNMin, kK6Word, kK6Group>, binary, ptx);  // §6j "Small N": K6S (as K6)
+    case 30: return hw_kernel_versions(7, binary, ptx);  // DESIGN §6i.7: the eighth HWGEMM module
     default: return cudaErrorInvalidValue;
   }
 }

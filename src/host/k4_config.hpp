@@ -31,6 +31,22 @@ constexpr K4ConfigDesc kK4Configs[kK4ConfigCount] = {
 constexpr int k4_threads(const K4ConfigDesc& c) {
   return 32 * (c.tile_m / c.warp_m) * (c.tile_n / c.warp_n);
 }
+// Dynamic shared memory of one block: `stages` int8 tiles of A (tile_m x 64) and of B (tile_n x 64).
+constexpr int32_t k4_smem_bytes(const K4ConfigDesc& c) { return c.stages * 64 * (c.tile_m + c.tile_n); }
+// Whether configuration cfg runs on a device whose largest shared memory per block is smem_max
+// (DESIGN §6h.7; 0: the limit is not known, as in the host queries).
+constexpr bool k4_fits(int32_t cfg, int32_t smem_max) {
+  return smem_max == 0 || k4_smem_bytes(kK4Configs[cfg]) <= smem_max;
+}
+// The smallest such limit of a supported card (compute capability 8.0 on: CUDA Programming Guide,
+// "Compute Capabilities"). Every configuration fits it, so the limit changes no supported card's choice.
+constexpr int32_t kK4SmemSupported = 99 << 10;
+constexpr bool k4_all_fit(int32_t smem_max) {
+  for (int32_t c = 0; c < kK4ConfigCount; ++c)
+    if (!k4_fits(c, smem_max)) return false;
+  return true;
+}
+static_assert(k4_all_fit(kK4SmemSupported), "a K4 tile does not fit every supported card");
 
 // SM count the selection assumes when the caller gives none (imd_lowering_t sm_count = 0):
 // the RTX 4090 the rule was fitted on.
@@ -112,7 +128,8 @@ IMD_HOST_INTERNAL u128 k4_estimate_fs(int c, int64_t m, int64_t n_hat, int64_t k
 // The K4 configuration of a plan with the emulated GEMM (DESIGN §4): a deterministic
 // function of the GEMM view (m, n_hat, k_hat, b), N, g and the device's SM count: the
 // smallest estimate, where a configuration other than 128x256 must beat 128x256's by the
-// margin. Returns IMD_K4_128x256 when the emulated GEMM does not run.
+// margin. Returns IMD_K4_128x256 when the emulated GEMM does not run. A choice that does not fit
+// the device's shared memory (e.smem_max) is replaced by the first configuration that does.
 IMD_HOST_INTERNAL int32_t k4_select(const ExecPlan& e, int32_t sms, int32_t table = IMD_TABLE_SM89);
 
 // Plan-time autotuning (imd_options_t.k4_tune, DESIGN §6): the device bytes imd_plan_create

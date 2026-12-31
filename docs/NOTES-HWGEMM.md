@@ -161,11 +161,11 @@ operand needs `8·b·rows·k̂_slab` bytes (k̂_slab = the largest slab padded t
 or n̂), reused per slab, plus the vec region when any operand or C needs scatter vectors. Slab
 s + 1's pack runs only after slab s's GEMM has read the buffer (stream order; checked in TLA+).
 In-place operands need no workspace, so a fully affine call never slabs for memory (but may for
-k > 2³¹ − 1, below). Slab 1 uses the caller's β with the C-not-read rule (β = 0: C is not
+k > 2³¹ − 16, below). Slab 1 uses the caller's β with the C-not-read rule (β = 0: C is not
 read); slabs 2..S use β = 1. k = 0 and K-empty never slab.
 
-**Limits** (IndexMap status row 5 for HWGEMM): m, n ≤ 2³¹ − 1 (HWGEMM does not pad n, so n, not
-n̂) and **k ≤ 2³¹ − 1** per GEMM (GemmCoord is int32; HWGEMM does not chunk K, so a longer k
+**Limits** (IndexMap status row 5 for HWGEMM): m, n ≤ 2³¹ − 128 (HWGEMM does not pad n, so n, not
+n̂) and **k ≤ 2³¹ − 16** per GEMM (GemmCoord is int32; HWGEMM does not chunk K, so a longer k
 needs slabs; without them it is INVALID_VALUE, like row 5 in EMULATE); n-tiles ≤ 65535 on grid.y
 (or swap); batch chunks ≤ 65535 on grid.z; int32 index vectors for main-loop gather.
 

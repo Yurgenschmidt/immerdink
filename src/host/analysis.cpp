@@ -22,7 +22,8 @@ bool options_ok(const imd_options_t& o) {
          o.residue_group <= o.num_moduli && (o.rounding == IMD_RN || o.rounding == IMD_TRUNC) &&
          (o.mode == IMD_EMULATE || o.mode == IMD_DIRECT || o.mode == IMD_HWGEMM) &&
          (o.vec_mode == IMD_VEC_GENERATE || o.vec_mode == IMD_VEC_RESIDENT) &&
-         (o.k4_tune == IMD_K4_TUNE_OFF || o.k4_tune == IMD_K4_TUNE_ON);
+         (o.k4_tune == IMD_K4_TUNE_OFF || o.k4_tune == IMD_K4_TUNE_ON) &&
+         (o.hw_store == 0 || (o.hw_store == 1 && o.mode == IMD_HWGEMM));  // §6i.2 staged C
 }
 
 // v1.21 §6i: the HWGEMM GEMM runs (HWGEMM mode, non-empty output, k >= 2).
@@ -39,9 +40,11 @@ std::optional<WorkspaceLayout> mode_layout(const Analysis& an, int32_t packed) {
     const HwView& v = an.hw;  // acc[0] / acc[1]: the post-swap A / B
     HwWorkspaceShape h;
     h.m = lw.m, h.n = lw.n, h.k = lw.k, h.b = lw.b;
+    h.batches_a = v.batches[0], h.batches_b = v.batches[1];
     h.need_vec = v.need_vec, h.vec_resident = an.options.vec_mode == IMD_VEC_RESIDENT;
     h.pack_a = !v.acc[0].affine, h.pack_b = !v.acc[1].affine;
     h.slab = hw_slab_len(an.options.k_slab, lw.k);
+    h.stage = v.stage, h.stage_rows = v.stage_rows;
     return hw_workspace_layout(h);
   }
   return workspace_layout({lw.m, lw.n, lw.k, lw.b, an.options.num_moduli,
@@ -119,7 +122,6 @@ imd_status_t read_options(const imd_options_t* in, imd_options_t* out) {
   std::memcpy(out, in, sizeof(imd_options_t));
   out->struct_size = sizeof(imd_options_t);
   if (out->dtype != IMD_F64 || out->compute != IMD_COMPUTE_DEFAULT) return IMD_STATUS_NOT_SUPPORTED;
-  if (out->reserved0 != 0) return IMD_STATUS_INVALID_VALUE;
   return IMD_STATUS_SUCCESS;
 }
 
@@ -151,12 +153,16 @@ imd_status_t analyze(const imd_tensor_t* A, const imd_tensor_t* B, const imd_ten
   // v1.21 §6i.6 row 5 for HWGEMM, then its access view (§6i.2): fully affine calls run on
   // CUTLASS's GemmUniversal (stage 1), the others on the own kernel with packs (stage 2).
   if (hw_runs(out->options, lw)) {
+    hw_batches(&out->lowered, &out->unmoved);  // may bring m and n within the limit
     const int64_t slab = hw_slab_len(out->options.k_slab, lw.k);  // §6i.3: one GEMM's K extent
     if (!hw_dims_ok(lw, slab)) return IMD_STATUS_INVALID_VALUE;
     // (with both operands packed the K extent is ceil(slab)_16: within the same limit)
     static_assert(kHwMaxK % kHwQ == 0);
     hw_orders(&out->lowered);
     out->hw = hw_view(lw);
+    // §6i.2 staged C: the batches per group, 0 for the direct store (hw_store = 1: never)
+    if (out->options.hw_store == 0)
+      out->hw.stage = hw_stage_group(lw, out->hw, slab, &out->hw.stage_rows);
   }
   const auto layout = mode_layout(*out, 0);
   if (!layout) return IMD_STATUS_INVALID_VALUE;
@@ -188,7 +194,7 @@ imd_status_t match_packs(const imd_tensor_t* A, const imd_tensor_t* B,
   // (scatter vectors in another order than an in-place operand's would give a wrong C).
   Lowered keys_only;
   const bool hw = hw_runs(out->options, out->lowered);
-  if (hw) keys_only = out->lowered;
+  if (hw) keys_only = out->unmoved ? *out->unmoved : out->lowered;
   Lowered& lw = hw ? keys_only : out->lowered;
   PackedSlots& ps = out->packed;
   const imd_tensor_t* X[2] = {A, B};
@@ -421,14 +427,22 @@ int64_t plan_launches(const ExecPlan& e, bool fused, int32_t fused_large, bool r
     // own kernel, hw_own.cuh): K0 when the vectors are needed and not resident, one pack per
     // packed operand, then the GEMM chunks over C's own columns.
     // §6i.3: S slabs, each its packs then its GEMM chunks (one stream).
+    // §6i.7: the narrow last columns (e.hw_narrow) are one more launch per batch chunk and slab.
     const int64_t S = e.hw_slabs();
-    if (e.hw.fully_affine()) {
-      const int64_t cols = e.hw.acc[2].row ? e.n : e.m;  // hwgemm.cu: C column-major -> C^T
-      return S * ((e.b + 65534) / 65535) * ((cols + 65535 * 64 - 1) / (65535 * 64));
-    }
+    const auto gemms = [&](int64_t cols) {
+      return ((e.b + 65534) / 65535) * ((cols - e.hw_narrow + 65535 * 64 - 1) / (65535 * 64) +
+                                        (e.hw_narrow > 0 ? 1 : 0));
+    };
+    if (e.hw.fully_affine())
+      return S * gemms(e.hw.acc[2].row ? e.n : e.m);  // hwgemm.cu: C column-major -> C^T
+    // §6i.2 staged C: per group of e.hw.stage batches (one batch chunk) x e.hw.stage_rows rows its
+    // GEMMs and a copy
+    const int64_t G = e.hw.stage, R = e.hw.stage_rows;
+    const int64_t groups = G > 0 ? (e.b + G - 1) / G * ((e.m + R - 1) / R) : 0;
+    const int64_t cols = (e.n - e.hw_narrow + 65535 * 64 - 1) / (65535 * 64) + (e.hw_narrow > 0 ? 1 : 0);
     return (resident ? 0 : 1) +
            S * ((e.hw.acc[0].affine ? 0 : 1) + (e.hw.acc[1].affine ? 0 : 1) +
-                ((e.b + 65534) / 65535) * ((e.n + 65535 * 64 - 1) / (65535 * 64)));
+                (G > 0 ? groups * (cols + 1) : gemms(e.n)));
   }
   const int64_t k0 = resident ? 0 : 1;
   if (!emulates(e)) return k0 + 1;  // DIRECT, K-empty or k = 0: K0 + one kernel

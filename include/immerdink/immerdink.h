@@ -61,7 +61,11 @@ IMD_API imd_status_t imd_plan_device_bytes(imd_plan_t plan, size_t* bytes);
 /* Enqueue the contraction on `stream`: no host synchronization, no allocation, no write to
  * the plan (one plan may serve several threads and streams at once). The workspace
  * (ws_bytes >= imd_workspace_size, 256-byte aligned) belongs to at most one in-flight
- * call. */
+ * call.
+ * Kernels of your own that you launch on `stream` with programmatic dependent launch
+ * (cudaLaunchAttributeProgrammaticStreamSerialization) may start before the work in front of
+ * them is done. Each of their blocks must call cudaGridDependencySynchronize() before it
+ * touches memory of a call and before it triggers or exits, even if it touches none (DESIGN §6). */
 IMD_API imd_status_t imd_contract(imd_plan_t plan, double alpha, const double* A,
                                   const double* B, double beta, double* C, void* ws,
                                   size_t ws_bytes, cudaStream_t stream);
