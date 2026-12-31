@@ -7137,13 +7137,13 @@ wrote it, and went on to the next: 32 waits per thread on a 128×128 tile, now 4
 
 | C | k | before | after | CUTLASS's kernel |
 |---|---|---|---|---|
-| 2048² | 128 | 17.3 | 29.9 | 28.1 |
-| 4096² | 128 | 16.0 | 26.8 | 25.0 |
-| 8192 products of 128 × 1200 | 128 | 17.4 | 26.6 | 25.0 |
-| 1024² | 1024 | 45.5 | 48.7 | 43.0 |
+| 2048² | 128 | 17.3 | 30.1 | 28.4 |
+| 4096² | 128 | 16.1 | 27.1 | 25.4 |
+| 8192 products of 128 × 1200 | 128 | 17.4 | 26.8 | 25.1 |
+| 1024² | 1024 | 46.8 | 49.1 | 43.4 |
 
-A C with a table of columns gained 10 % at k = 64 without beta and 32 % at k = 128 with it. *What it costs:* calls without beta stayed within 1 % from k = 64 on;
-2048² with k = 16 lost about 2 % on the 128×128 tile, which the library takes only from k = 128 on. *What did not work:* the same short store as a branch inside the
+A C with a table of columns gained 11 % at k = 64 without beta and 53 % at k = 128 with it. *What it costs:* nothing measurable. Plain calls
+without beta stayed within 1 % on four shapes and four tiles from k = 16 to 1024, or gained up to 2 %. *What did not work:* the same short store as a branch inside the
 plain short store made calls without beta up to 10 % slower with almost the same number of instructions (+0.4 %); why the place matters is not known. A function that
 only stores took up to twice as long, probably because its sums go through memory. Not measured: the H100.
 
