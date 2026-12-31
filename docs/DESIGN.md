@@ -7046,7 +7046,7 @@ k = 2048. Not measured: the H100. With K slabs (§6i.3), k is the length of a sl
 sums, the store of C) that does not shrink with k. 128×64 runs two blocks per SM, so one can compute while the other does that work: at k = 128 the FP64 unit was 70 % busy
 instead of 63 %. On an H200, with the short store (below), against 128×128: 4 to 22 % faster at k = 16, 32 and 64 (8192 products of 128 × 1200, 2048², 3000², 4096²), 2 to 15 % at
 k = 96, 3 to 8 % at k = 128, 1 % slower at k = 256 (one shape); the limit is the last k where every shape gained at least 3 % and all shorter ones did too.
-Against the library before (stage 1 on 128×128) the gain was 14 to 38 %. A C that cannot use the short store gained 2 to 5 % over 128×128. Not measured: k below 16,
+Against the library before (stage 1 on 128×128) the gain was 14 to 38 %. With beta = 0.5 it was 4 to 18 % (8192 products of 128 × 1200, 2048², 4096²; k = 16 and 64). A C that cannot use the short store gained 2 to 5 % over 128×128. Not measured: k below 16,
 which keeps 128×128, shapes that the rule gives to 64×128, and the H100.
 128×64 and 32×64 are left out where only stage 1 can run the call. The move choice (§6i.2) and the staged C see neither the 32×64 tile nor the rule for short k:
 32×64 depends on the card's SM count, on which neither may depend, and both rules on the slab length, on which the move choice may not depend either (the workspace must stay affine in it).
