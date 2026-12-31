@@ -6791,7 +6791,9 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
     is one product of 37800 × 17640 × 1470, and ran as 420 products of 1260 × 1260: 2.8 % more tiles, 19 of 100 of them partly empty, and operands read
     again for every batch. On an H200 that is 4 to 5 % slower than a call of the same size and flops that has no such choice. Each packed element takes part in
     u = n · b / b_X multiply-adds (m for the GEMM's B), so the pack costs 96 / u of the call and has k / u of C's size. The limits: k ≥ 256, u ≥ 9600 (1 % of the call)
-    and u ≥ 8 k (1/8 of C). Below k = 256 a pack costs more than 96 per element, and a plain C can use the short store. **Not measured yet:** the gain of this rule is a prediction, +4 %.
+    and u ≥ 8 k (1/8 of C). Below k = 256 a pack costs more than 96 per element, and a plain C can use the short store. On an H200, one product with the
+    pack against the batches: +7 % on that call and on its mirror image +9 %, +9 % on 21168 × 163296 × 591 (the same labels, 108³ × 14³ with 591 values of d), and +2 % on
+    37800 × 9600 × 700, right at the limit. The same bits. In place, without the pack, the gain was 0 to 5 %; why the packed call is faster still is not known. Not measured: the H100.
   - *Candidates.* For an operand X that is not in place in C's order: the labels that stay are a contiguous run
     of X in its own order, the others move to the batch; X must then be in place.
   - *Order.* The old batch labels come first, unchanged, then the moved ones by C's strides. K keeps the order it
@@ -7070,8 +7072,8 @@ and a third in which 24 SMs work and 108 wait; on an H200 it ran at 37 TFLOPS wh
 round of 128×128, and the other 128 are 96 tiles of 32×64. *The rule:* for a call on the own kernel with k ≥ 1024 (k ≥ 2048 if it is one round on its own tile; such a call may gain from a full round of smaller tiles and a rest) it compares, with the time model above per launch
 (T is the square root, and the launches add up), every main tile with the columns that save it one round, and both small tiles for the rest, with the call as planned so far. It splits
 if that gains 1/16; the second launch costs about 3 µs, 3 % of two rounds at k = 1024. The columns are disjoint and the K order is the same, so the bits do not change.
-Not split: a staged C, whose groups are GEMMs of their own, and a call on stage 1. The lowering counts the second launch as it does the narrow one; the move choice and `hw_cost` do not see it. **Not measured yet:** the gain is
-a prediction (1536³ from 37 to about 45 TFLOPS). Hooks: `imd_prof_set_hw_narrow` 3 (the rule without this split) and 4 (tests: the last column of tiles on 32×64), and `imd_test_plan_hw_narrow_tile`;
+Not split: a staged C, whose groups are GEMMs of their own, and a call on stage 1. The lowering counts the second launch as it does the narrow one; the move choice and `hw_cost` do not see it. On an H200, TFLOPS without and with
+the split: 1536³ 37.8 and 48.2, 1152² with k = 2048 36.7 and 41.8, 2560² with k = 1536 42.7 and 48.2, 2944² with k = 1536 44.4 and 48.2. Not measured: the H100. Hooks: `imd_prof_set_hw_narrow` 3 (the rule without this split) and 4 (tests: the last column of tiles on 32×64), and `imd_test_plan_hw_narrow_tile`;
 tests: `tests/test_hw_perf.py` `test_last_round` and `tests/test_hwgemm.py` suite `narrow`.
 Tile order (`src/hwgemm/hw_order.cuh`, both stages): blocks walk C in strips of 8 tile columns, row by
 row (4 from 3 column tiles, 2 from 2; CUTLASS `GemmIdentityThreadblockSwizzle<8>`), so that the blocks
@@ -7177,8 +7179,8 @@ on 64×128 and 64×64; on 128×64 and 32×64 always, since stage 1 does not have
 A and B when C's fastest index belongs to A, so only an empty I or J leaves the GEMM's C column-major. Why a limit
 per tile: 128×128 runs the stream loop, 64×128 the plain one. On an H200, stream against stage 1 (immerdink-eval
 `analysis/20261224-native-fp64/k8-loop`): k = 128 to 512 gained 4 to 9 %, k = 700 0 to 1 %, k = 16 to 64 lost 1 to 2 %, where
-a tile's fixed work decides. The short store turned that around: k = 16 to 96 now gains 5 to 13 % on 128×128. A C with alpha, beta or tables does not have it and
-stays within −2 to +1 %; the plan cannot tell, since alpha and beta come with the call. The plain loop gained 0.9 to 3.6 % for k ≥ 1536 on H100 and H200 (`analysis/20261209-j1`) and
+a tile's fixed work decides. The short store turned that around: k = 16 to 96 now gains 5 to 13 % on 128×128. A C with tables does not have it and
+stays within −2 to +1 %; calls with alpha or beta have a short store of their own (see *Adding to C*). The plan cannot tell those apart, since alpha and beta come with the call. The plain loop gained 0.9 to 3.6 % for k ≥ 1536 on H100 and H200 (`analysis/20261209-j1`) and
 lost 3 % at k = 800. On 64×64 the limit is where the stream loop with six buffers starts to win whether or not the operands are in the L2 cache: 1764 × 256 gained
 5 to 7 % at k = 1024 and 16 to 17 % at 4096, and lost 5 to 8 % at 512. Every routed result equals the unrouted one bit for bit. Hooks: `imd_test_set_hw_route`
 (-1 the default, -2 off, else a kmin) and `imd_test_set_hw_own` (every HWGEMM call through here).
