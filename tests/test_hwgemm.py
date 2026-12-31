@@ -1144,6 +1144,16 @@ def suite_narrow(lib, cuda, rng, ab, quick, verbose, cc_major):
         n += run_case(lib, cuda, "last round 1600x1600x1024", A, B, Cd, abn[:2], rng, verbose=verbose)
         if sms == 132 and NARROW_SEEN[-1][1:] != (0, 320, 2):
             raise Fail(f"last round, rest on 64x64: {NARROW_SEEN[-1]}")
+        # slabs of 512 are too short to split, whatever k is (the plan only, no run)
+        A, B, Cd = gemm_case(1536, 1536, 2048, 1, "r", "c", "r")
+        for slab, want in ((0, 128), (512, 0)):
+            st, plan = lib.plan_create(A.t, B.t, Cd.t, 14, mode=HWGEMM, k_slab=slab)
+            if st != "SUCCESS":
+                raise Fail(f"last round, k_slab {slab}: plan {st}")
+            got = plan_narrow(lib, plan)
+            lib.plan_destroy(plan)
+            if sms == 132 and got != want:
+                raise Fail(f"last round, k_slab {slab}: {got} narrow columns, want {want}")
     # the rule (hook -1) never splits where the only tile is 64 wide
     A, B, Cd = gemm_case(128, 700, 64, 3, "r", "c", "r", batch=True)
     n += run_case(lib, cuda, "narrow rule 128x700x64 b3", A, B, Cd, abn[:1], rng, verbose=verbose)

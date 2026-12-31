@@ -365,6 +365,15 @@ def test_last_round(lib):
         m, n = (int(rng.uniform(64, 4200)) for _ in range(2))
         split += launches(m, n, rng.choice((1, 1, 1, 2, 5)), rng.choice((512, 1024, 2048, 3000)))[2] == 4
     check(split >= 20, f"random shapes split {split} times")
+    # not split: a staged C (K0, one GEMM, one copy), and slabs of 512, whatever k (8 GEMMs); the tile rule's 64x128 in both, where
+    # the split would take 128x128 and a second launch
+    check(rule_launches(256, 640, 16, 1024, 132)[:2] == rule_launches(1536, 1536, 1, 4096, 132)[:2] == (0, 128), "both would split")
+    for spec, ext, slab, tile, want in (("lik,ljk->ijl", dict(l=16, i=256, j=640, k=1024), 0, rule_tile(256, 640, 16, 132, 1024), 3),
+                                        ("ik,jk->ij", dict(i=1536, j=1536, k=4096), 512, rule_tile(1536, 1536, 1, 132, 512), 8)):
+        lw = host.lowering(spec, ext, table_id=1, sm_count=132, k_slab=slab, **kw)
+        pr = host.predict(spec, ext, regime="BURST", calib=cal, k_slab=slab, **kw)
+        check(lw.kernel_launches == pr.kernel_launches == want and pr.hw_tile == tile,
+              f"{spec} slab {slab}: launches {lw.kernel_launches} / {pr.kernel_launches}, want {want}; tile {pr.hw_tile}, want {tile}")
     print(f"ok    last round ({split} of 400 random shapes with a second launch on 32x64)")
 
 
@@ -475,6 +484,9 @@ def test_stage(lib):
     # beta != 0 and two slabs: the copy runs per slab and group, the GEMM writes PC only
     pr = host.predict(spec, ext, N=8, mode="HWGEMM", regime="BURST", beta=True, k_slab=512, lib=lib)
     check(pr.phase("HWGEMM copy C").launches == 2, f"slabbed copy {pr.phase('HWGEMM copy C').launches}")
+    # one product of 16 x 9600 x 1280 would be staged in blocks of 128 rows, each a small GEMM: a stays a batch (hw_one_product)
+    lw = host.lowering("lik,lakj->iajl", dict(l=16, i=9600, a=10, j=128, k=320), N=8, mode="HWGEMM", lib=lib)
+    check((lw.b, lw.m, lw.n, lw.k) == (160, 9600, 128, 320), f"staged C, one product: b m n k {(lw.b, lw.m, lw.n, lw.k)}")
     print(f"ok    staged C ({staged} of 200 random shapes staged)")
 
 

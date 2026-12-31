@@ -6790,12 +6790,13 @@ The RN κ policy (§3.2) does not apply. **[spec: IndexMap]**
   - *When not* (issue 75; `hw_one_product`). If the call as one product packs at least one operand and every such pack is cheap, nothing moves. *Why:* `jbad,kicd->ijkabc`, a call of (T)
     (the triples correction of coupled-cluster theory), is one product of 37800 × 17640 × 1470, and ran as 420 products of 1260 × 1260: 2.8 % more tiles, 19 of 100 of them partly empty, and operands read
     again for every batch. On an H200 that is 4 to 5 % slower than a call of the same size and flops that has no such choice. Each packed element takes part in
-    u = n · b / b_X multiply-adds (m for the GEMM's B), so the pack costs 96 / u of the call and has k / u of C's size. The limits: k ≥ 256, u ≥ 9600 (1 % of the call)
-    and u ≥ 8 k (1/8 of C). Below k = 256 a pack costs more than 96 per element, and a plain C can use the short store (§6i.7). It is one decision for the whole call:
-    if one operand's pack is dear, if nothing would be packed, or if an operand would be read in an order that moves C's neighbours apart (*Row orders* below), the *Choice* decides as if there were no such rule. On an H200, one product with the
+    u = n · b / b_X multiply-adds (m for the GEMM's B), so the pack costs 96 / u of the call and has k / u of C's size. The limits: k ≥ 256, u ≥ 9600 (1 % of the call),
+    u ≥ 8 k (1/8 of C) and b m n k ≥ 2³⁴ (the pack and K0 are up to two more launches of about 3 µs, 1 % of a call of that size). Below k = 256 a pack costs more than 96 per element, and a plain C can use the short store (§6i.7). It is one decision for the whole call:
+    if one operand's pack is dear, if nothing would be packed, if an operand would be read in an order that moves C's neighbours apart (*Row orders* below), or if a staged C would be cut into blocks of rows (each block is a small GEMM with a mostly empty last round), the *Choice* decides as if there were no such rule. On an H200, one product with the
     pack against the batches: +7 % on that call and on its mirror image +9 %, +9 % on 21168 × 163296 × 591 (the same labels, 108³ × 14³ with 591 values of d), and +2 % on
     37800 × 9600 × 700, right at the limit. The same bits. In place, without the pack, the gain was 0 to 5 %; why the packed call is faster still is not known. Not measured: the H100, and
-    a call with two packs near the limits.
+    a call with two packs near the limits. *Memory:* such a call now needs a pack of up to 1/8 of C per operand, 445 MB instead of 74 KB of vectors for the call above. A caller with
+    little memory sets `k_slab`, or `IMD_PERF_HW_FIT_SLAB` in `imd_perf_rank`; no option brings the batches back.
   - *Candidates.* For an operand X that is not in place in C's order: the labels that stay are a contiguous run
     of X in its own order, the others move to the batch; X must then be in place.
   - *Order.* The old batch labels come first, unchanged, then the moved ones by C's strides. K keeps the order it
