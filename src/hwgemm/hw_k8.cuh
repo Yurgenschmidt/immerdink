@@ -179,7 +179,7 @@ IMD_K8_DV void mma16(double* c, const double* a, const double* b) {
 }
 IMD_K8_DV void count_interior() {}  // the CPU check counts interior steps: without any, a pass would mean little
 IMD_K8_DV void count_lean(int) {}   // ... and the blocks and pairs that took a path of IMD_K8_LEAN
-IMD_K8_DV void count_short() {}     // ... and the threads that took store_whole
+IMD_K8_DV void count_short() {}     // ... and the threads that took store_whole or store_whole_ab
 }  // namespace k8
 #else
 #define IMD_K8_DV inline
@@ -221,7 +221,7 @@ struct HwK8 {
     int tiles_n, lg_strip;              // column tiles; the strip width (log2, hw_order.cuh)
     double alpha, beta;
     bool vec2;                          // columns (j, j + 1), j even, are neighbours in C
-    bool c_plain;                       // plain_c(): whole tiles take store_whole
+    int c_plain;                        // plain_c(): whole tiles take store_whole (2) or store_whole_ab (1)
   };
 
   // The tile of this block (HwTileOrder::get_tile_offset, from the special registers each time)
@@ -367,21 +367,46 @@ struct HwK8 {
     return p.beta == 0.0 ? e : __fma_rn(p.beta, c, e);
   }
 
-  // C = A B into a C without tables, whose columns are contiguous and whose pairs of columns are all on 16-byte boundaries.
-  static bool plain_c(const Params& p) {
-    return p.vec2 && !p.c_row && !p.c_col && !p.c_bat && p.c_sj == 1 && p.c_si % 2 == 0 && p.c_bs % 2 == 0 && p.j0 % 2 == 0 &&
-           (reinterpret_cast<uintptr_t>(p.C) & 15) == 0 && p.alpha == 1.0 && p.beta == 0.0;
+  // 2: C = A B into a C without tables, whose columns are contiguous and whose pairs of columns are all on 16-byte boundaries.
+  // 1: such a C with alpha or beta. 0: any other.
+  static int plain_c(const Params& p) {
+    if (!(p.vec2 && !p.c_row && !p.c_col && !p.c_bat && p.c_sj == 1 && p.c_si % 2 == 0 && p.c_bs % 2 == 0 && p.j0 % 2 == 0 &&
+          (reinterpret_cast<uintptr_t>(p.C) & 15) == 0)) return 0;
+    return p.alpha == 1.0 && p.beta == 0.0 ? 2 : 1;
   }
-  // store() for a whole tile of such a C: 2 MI rows of NJ pairs per thread, one row address that advances.
-  IMD_K8_DV static void store_whole(const Params& p, const double (&acc)[NJ][MI][4], int64_t lam) {
+  // The address of a thread's first pair of columns in a whole tile of such a C.
+  IMD_K8_DV static double* first_pair(const Params& p, int64_t lam) {
     const int tid = k8::tid_(), g = tid >> 2 & 7, t = tid & 3, w = tid >> 5;
     const int i0 = m0(p) + w % (TM / WM) * WM, j0 = n0(p) + w / (TM / WM) * WN;
-    double* d = p.C + (lam - p.c_lam0) * p.c_bs + int64_t{i0 - p.c_i0 + (AK ? g : 2 * g)} * p.c_si + j0 + 2 * t;
+    return p.C + (lam - p.c_lam0) * p.c_bs + int64_t{i0 - p.c_i0 + (AK ? g : 2 * g)} * p.c_si + j0 + 2 * t;
+  }
+  // store() for a whole tile with c_plain 2: 2 MI rows of NJ pairs per thread, one row address that advances.
+  IMD_K8_DV static void store_whole(const Params& p, const double (&acc)[NJ][MI][4], int64_t lam) {
+    double* d = first_pair(p, lam);
 #pragma unroll
     for (int e = 0; e < 2 * MI; ++e) {  // e = 2 mi + x
 #pragma unroll
       for (int nj = 0; nj < NJ; ++nj)
         *reinterpret_cast<double2*>(d + 8 * nj) = {acc[nj][e / 2][e % 2 * 2], acc[nj][e / 2][e % 2 * 2 + 1]};
+      if (e + 1 < 2 * MI) d += (AK ? 8 : e % 2 ? 15 : 1) * p.c_si;
+    }
+  }
+  // The same for c_plain 1. All old values of a row are read before the first is written: one wait for memory per row, not per pair.
+  IMD_K8_DV static void store_whole_ab(const Params& p, const double (&acc)[NJ][MI][4], int64_t lam) {
+    double* d = first_pair(p, lam);
+#pragma unroll
+    for (int e = 0; e < 2 * MI; ++e) {  // e = 2 mi + x
+      double2 o[NJ];
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj) o[nj] = {0.0, 0.0};
+      if (p.beta != 0.0) {
+#pragma unroll
+        for (int nj = 0; nj < NJ; ++nj) o[nj] = *reinterpret_cast<const double2*>(d + 8 * nj);
+      }
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj)
+        *reinterpret_cast<double2*>(d + 8 * nj) = {out(p, acc[nj][e / 2][e % 2 * 2], o[nj].x),
+                                                   out(p, acc[nj][e / 2][e % 2 * 2 + 1], o[nj].y)};
       if (e + 1 < 2 * MI) d += (AK ? 8 : e % 2 ? 15 : 1) * p.c_si;
     }
   }
@@ -392,33 +417,49 @@ struct HwK8 {
     const int wm = w % (TM / WM), wn = w / (TM / WM);
     const int i0 = m0(p) + wm * WM, j0 = n0(p) + wn * WN;
     const int64_t cb = p.c_bat ? p.c_bat[lam] : (lam - p.c_lam0) * p.c_bs;
+    int64_t cj[NJ][2];  // the offsets of this thread's columns, read once
 #pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
+    for (int x = 0; x < 2 * NJ; ++x) {
+      const int j = j0 + 8 * (x / 2) + 2 * t + x % 2;
+      cj[x / 2][x % 2] = j >= p.n ? 0 : p.c_col ? p.c_col[j] : j * p.c_sj;  // the table ends at n
+    }
 #pragma unroll
-      for (int x = 0; x < 2; ++x) {
-        const int i = i0 + 16 * mi + (AK ? 8 * x + g : 2 * g + x);
-        if (i >= p.m) continue;
-        const int64_t ci = cb + (p.c_row ? p.c_row[i] : int64_t{i - p.c_i0} * p.c_si);
+    for (int e = 0; e < 2 * MI; ++e) {
+      const int mi = e / 2, x = e % 2, i = i0 + 16 * mi + (AK ? 8 * x + g : 2 * g + x);
+      if (i >= p.m) continue;
+      double* const row = p.C + cb + (p.c_row ? p.c_row[i] : int64_t{i - p.c_i0} * p.c_si);
+      const auto pair = [&](int nj) {  // both elements at once
+        return p.vec2 && j0 + 8 * nj + 2 * t + 1 < p.n && (reinterpret_cast<uintptr_t>(row + cj[nj][0]) & 15) == 0;
+      };
+      double2 o[NJ];  // the row's old values, as in store_whole_ab
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj) o[nj] = {0.0, 0.0};
+      if (p.beta != 0.0) {
 #pragma unroll
         for (int nj = 0; nj < NJ; ++nj) {
           const int j = j0 + 8 * nj + 2 * t;  // even; the pair is (j, j + 1)
-          if (j >= p.n) continue;             // before c_col[j]: the table ends at n
-          const double d0 = acc[nj][mi][2 * x], d1 = acc[nj][mi][2 * x + 1];
-          double* const dst = p.C + ci + (p.c_col ? p.c_col[j] : j * p.c_sj);
-          if (p.vec2 && j + 1 < p.n && (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
-            double2 o = {0.0, 0.0};
-            if (p.beta != 0.0) o = *reinterpret_cast<const double2*>(dst);
-            o.x = out(p, d0, o.x), o.y = out(p, d1, o.y);
-            *reinterpret_cast<double2*>(dst) = o;
+          if (j >= p.n) continue;
+          if (pair(nj)) {
+            o[nj] = *reinterpret_cast<const double2*>(row + cj[nj][0]);
             continue;
           }
-          *dst = out(p, d0, p.beta == 0.0 ? 0.0 : *dst);
-          if (j + 1 < p.n) {
-            double* const d2 = p.C + ci + (p.c_col ? p.c_col[j + 1] : (j + 1) * p.c_sj);
-            *d2 = out(p, d1, p.beta == 0.0 ? 0.0 : *d2);
-          }
+          o[nj].x = row[cj[nj][0]];
+          if (j + 1 < p.n) o[nj].y = row[cj[nj][1]];
         }
       }
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj) {
+        const int j = j0 + 8 * nj + 2 * t;
+        if (j >= p.n) continue;
+        const double2 v = {out(p, acc[nj][mi][2 * x], o[nj].x), out(p, acc[nj][mi][2 * x + 1], o[nj].y)};
+        if (pair(nj)) {
+          *reinterpret_cast<double2*>(row + cj[nj][0]) = v;
+          continue;
+        }
+        row[cj[nj][0]] = v.x;
+        if (j + 1 < p.n) row[cj[nj][1]] = v.y;
+      }
+    }
   }
 
 #if IMD_K8_LOOP == 2
@@ -728,11 +769,16 @@ struct HwK8 {
       else steps<Odd>(p, acc, wa, wb, g, t, sf, wr, fetch_step);
       k8::wait_group<0>();
       if constexpr (kPdl == 2) k8::grid_trigger();
-      if (IMD_K8_SHORT && !PART && p.c_plain && interior(p)) {
+      const int64_t lam = p.z0 + k8::cz_();
+      const int plain = IMD_K8_SHORT && !PART && interior(p) ? p.c_plain : 0;
+      if (plain == 2) {
         k8::count_short();
-        store_whole(p, acc, p.z0 + k8::cz_());
+        store_whole(p, acc, lam);
+      } else if (plain) {
+        k8::count_short();
+        store_whole_ab(p, acc, lam);
       } else {
-        store(p, acc, p.z0 + k8::cz_());
+        store(p, acc, lam);
       }
       return;
     }

@@ -7124,10 +7124,28 @@ with k = 256 from 8.06 to 7.18; 512 × 512 with k = 500, which has no short star
 The shipped time tables have no rates for this mode (§6i.5), so their predictions do not change.
 *The short store* (`IMD_K8_SHORT` 1, the default on every tile of the stream loop). *What:* a whole tile writes its sums to C with one row address that
 advances, instead of the general `store()`. *Why:* `store()` tests bounds, offset tables, alignment, alpha and beta for every pair of elements; at k = 128
-that was almost half of the instructions a warp of a 128×128 tile runs (3149, now 1801). *When:* alpha = 1, beta = 0, and a C without offset tables whose
-columns are contiguous and whose pairs of columns all start on 16-byte boundaries (`plain_c`); every other call and every partial tile keeps `store()`. The sums, and so the bits, are the same.
+that was almost half of the instructions a warp of a 128×128 tile runs (3149, now 1801). *When:* a C without offset tables whose
+columns are contiguous and whose pairs of columns all start on 16-byte boundaries (`plain_c`); every other call and every partial tile keeps `store()`. Calls with
+alpha ≠ 1 or beta ≠ 0 have a short store of their own, see below. The sums, and so the bits, are the same.
 On an H200, 16384 products of 128 × 1200 with k = 128 went from 30.0 to 32.8 TFLOPS on 128×128 and from 29.3 to 33.4 on 128×64, 2048² and 4096² with
 k = 128 gained 4 and 7 %, and k = 256 and 512 gained 2 to 6 %. Cases that looked up to 2 % slower in two passes were not slower in six. Not measured: the H100.
+*Adding to C* (beta ≠ 0: the call computes C = alpha A B + beta C, so it must read C first). *What:* a thread reads all old values that it needs from one row
+of C, then writes that row. The general `store()` does this, and whole tiles of a plain C have a short store for it, `store_whole_ab`, which also takes calls with
+alpha ≠ 1. `store()` now also reads the table of column offsets once per thread instead of once per row. *Why:* the kernel read one pair of elements, waited for it,
+wrote it, and went on to the next: 32 waits per thread on a 128×128 tile, now 4. The waits hardly depend on k (for one 2048² product about 25 µs at k = 16 and 64 and
+32 µs at k = 128; CUTLASS's kernel needs about 4 at k = 16 and 64), so short k suffered most. The sums, and so the bits, are the same. On an H200, beta = 0.5, TFLOPS:
+
+| C | k | before | after | CUTLASS's kernel |
+|---|---|---|---|---|
+| 2048² | 128 | 17.3 | 29.9 | 28.1 |
+| 4096² | 128 | 16.0 | 26.8 | 25.0 |
+| 8192 products of 128 × 1200 | 128 | 17.4 | 26.6 | 25.0 |
+| 1024² | 1024 | 45.5 | 48.7 | 43.0 |
+
+A C with a table of columns gained 10 % at k = 64 without beta and 32 % at k = 128 with it. *What it costs:* calls without beta stayed within 1 % from k = 64 on;
+2048² with k = 16 lost about 2 % on the 128×128 tile, which the library takes only from k = 128 on. *What did not work:* the same short store as a branch inside the
+plain short store made calls without beta up to 10 % slower with almost the same number of instructions (+0.4 %); why the place matters is not known. A function that
+only stores took up to twice as long, probably because its sums go through memory. Not measured: the H100.
 
 *Routing (issue 75 step 2).* A fully affine call (A, B and C all plain strided matrices, so stage 1's
 CUTLASS kernel, m16n8k4, could run it unchanged) runs through this loop instead when the plan's rule
