@@ -180,7 +180,7 @@ imd_status_t hwgemm_enqueue(const HwGemmCall& call, cudaStream_t stream) {
   DevInfo di;
   if (!dev_info(&di)) return IMD_STATUS_CUDA_ERROR;
   const bool sm90 = sm90_here(di);
-  if (!sm90 && di.major < 8) return IMD_STATUS_NOT_SUPPORTED;
+  if (!hw_fp64_class(di.major)) return IMD_STATUS_NOT_SUPPORTED;
   HwNorm c{call.m, call.n, call.k, call.b, call.A, call.B, call.C, call.ldc, call.c_bstride,
            call.alpha, call.beta, call.tile};
   if (!call.c_j_contig) {  // C^T = B^T A^T: row-major C^T, same K order
@@ -221,7 +221,7 @@ imd_status_t hwgemm_own_enqueue(const HwOwnCall& call, cudaStream_t stream) {
   DevInfo di;
   if (!dev_info(&di)) return IMD_STATUS_CUDA_ERROR;
   const bool sm90 = sm90_here(di);
-  if (!sm90 && di.major < 8) return IMD_STATUS_NOT_SUPPORTED;
+  if (!hw_fp64_class(di.major)) return IMD_STATUS_NOT_SUPPORTED;
   HwOwnCall c = call;
   if (c.tile < 0) c.tile = hwgemm_tile(c.m, c.n, c.b, sm90 ? 9 : 8, di.sms);
   if (!sm90 && c.tile != kHw64x64) return IMD_STATUS_INVALID_VALUE;

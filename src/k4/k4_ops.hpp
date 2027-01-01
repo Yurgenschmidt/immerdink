@@ -9,6 +9,12 @@
 
 #include <cuda_runtime_api.h>
 
+// The lowest architecture (10 x compute capability) K4 is compiled for (k4_cfg.cuh) and plans are accepted on
+// (device_state.cpp): 80, or 75 in the test build (CMake IMMERDINK_SM75_TEST_BUILD, DESIGN §6h.7).
+#ifndef IMD_ARCH_FLOOR
+#  define IMD_ARCH_FLOOR 80
+#endif
+
 namespace imd::detail {
 
 // One launch's kernel parameters (K4Gemm<...>::Params, trivially copyable), type-erased so

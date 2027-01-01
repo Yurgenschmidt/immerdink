@@ -43,6 +43,24 @@ class Options(C.Structure):
         super().__init__(C.sizeof(type(self)), *args, **kw)
 
 
+# The K4 configurations (IMD_K4_*: 128x256, 128x128, 64x128, 64x64) by their shared memory per block, in KB, written
+# independently of src/host/k4_config.hpp (DESIGN §4 "K4 configurations", §6h.7).
+K4_SMEM_KB = (72, 48, 48, 32)
+
+
+def k4_configs(cc, smem_max):
+    """The K4 configurations a device of compute capability cc = (major, minor) with at most smem_max bytes of shared
+    memory per block can run. All four on a supported card: the tests' coverage there must not shrink unnoticed."""
+    fit = [c for c, kb in enumerate(K4_SMEM_KB) if kb * 1024 <= smem_max]
+    assert cc < (8, 0) or len(fit) == len(K4_SMEM_KB), f"K4 configurations {fit} on compute capability {cc}"
+    return fit
+
+
+def k4_plan_config(rule, configs):
+    """The configuration a plan runs: the selection rule's if the device can (configs: k4_configs), else the first that can."""
+    return rule if rule in configs else configs[0]
+
+
 def make_tensor(extent, stride, label):
     """An imd_tensor_t whose arrays stay alive as attributes of the returned object."""
     r = len(extent)
@@ -637,6 +655,18 @@ class Cuda:
 
     def memset(self, p, value, nbytes):
         self.check(self.rt.cudaMemset(p, value, nbytes), "cudaMemset")
+
+    def device_attr(self, attr):
+        """cudaDeviceGetAttribute of the current device; attr is a cudaDeviceAttr value."""
+        dev, v = C.c_int(), C.c_int()
+        self.check(self.rt.cudaGetDevice(C.byref(dev)), "cudaGetDevice")
+        self.check(self.rt.cudaDeviceGetAttribute(C.byref(v), attr, dev), f"cudaDeviceGetAttribute {attr}")
+        return v.value
+
+    def k4_configs(self):
+        """The K4 configurations the current device can run (cudaDevAttrComputeCapabilityMajor / Minor,
+        MaxSharedMemoryPerBlockOptin)."""
+        return k4_configs((self.device_attr(75), self.device_attr(76)), self.device_attr(97))
 
     def mem_info(self):
         free, total = C.c_size_t(0), C.c_size_t(0)

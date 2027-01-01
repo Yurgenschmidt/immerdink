@@ -17,6 +17,10 @@ enum HwTile : int32_t { kHw128x128 = 0, kHw64x128 = 1, kHw64x64 = 2, kHwTileCoun
 constexpr bool hw_sm90_class(int cc_major) { return cc_major == 9; }
 static_assert(hw_sm90_class(9) && !hw_sm90_class(8) && !hw_sm90_class(10) && !hw_sm90_class(12));
 
+// Whether the card has FP64 tensor-core instructions at all (mma.sync m8n8k4 .f64: sm_80, PTX ISA). Without
+// them IMD_HWGEMM is refused at plan creation (DESIGN §6h.7).
+constexpr bool hw_fp64_class(int cc_major) { return cc_major >= 8; }
+
 // The provisional tile rule (NOTES-HWGEMM §4.3 gate, 6 shapes on H100; the per-shape rule is
 // a deliverable of the tuning step): 64x64 when a 64-row tile already covers m or n, else
 // 64x128 when 128x128 tiles would fill fewer than half the SMs, else 128x128. sm90 = false

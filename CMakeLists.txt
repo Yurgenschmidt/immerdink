@@ -63,11 +63,13 @@ option(IMMERDINK_K4_TCGEN05 "B200 (tcgen05) K4 backend (issue 109, Step 5): sm_1
 set(IMMERDINK_KL_TIMERS 0 CACHE STRING "Issue 23 (docs/NOTES-23.md): clock64() section timers inside the KL pack kernel, read back by imd_test_kl_timers (needs IMMERDINK_BUILD_TESTS): 0 = off (default; no shipped kernel changes), 1 = sections, 2 = also the emit and store of the modulus loop separately (perturbs that loop). Diagnostic builds only")
 set_property(CACHE IMMERDINK_KL_TIMERS PROPERTY STRINGS 0 1 2)
 option(IMMERDINK_PROFILE "Benchmark-only per-phase event timing hooks (src/profile.hpp)" OFF)
+option(IMMERDINK_SM75_TEST_BUILD "Test only (DESIGN 6h.7): build for compute capability 7.5 to run the correctness tests there; not a supported card" OFF)
 set(IMMERDINK_CUTLASS_DIR "${PROJECT_SOURCE_DIR}/third_party/cutlass"
     CACHE PATH "CUTLASS v4.8.0 source tree (default: the git submodule)")
 
 if(NOT IMMERDINK_HOST_ONLY)
   find_package(CUDAToolkit REQUIRED)
+  include("${PROJECT_SOURCE_DIR}/src/k4/check_archs.cmake")
 endif()
 find_package(Python3 COMPONENTS Interpreter)
 
@@ -284,6 +286,9 @@ if(NOT IMMERDINK_SEQ_TWINS)
 endif()
 if(NOT IMMERDINK_KL_TIMERS STREQUAL "0")
   target_compile_definitions(immerdink PRIVATE IMD_KL_TIMERS=${IMMERDINK_KL_TIMERS})
+endif()
+if(IMMERDINK_SM75_TEST_BUILD)
+  target_compile_definitions(immerdink PRIVATE IMD_ARCH_FLOOR=75)  # src/k4/k4_ops.hpp
 endif()
 if(IMMERDINK_PROFILE)
   target_sources(immerdink PRIVATE src/profile.cpp)
